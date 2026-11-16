@@ -12,6 +12,21 @@ the screen; since then the M50 has the HUD controls, Custom LUT, Live LUT
 preview, film grain, the 65:24 JPEG and the 65:24 live picture, all tested
 on the camera. Read from "EVF screen" down for the current design.
 
+## Known limitations (for users)
+
+* **Film grain and Halation are not applied with RAW+JPG or CRAW+JPG.** They
+  run in Canon's creative-filter stage, which Canon allows only for JPEG-only
+  shots; while a RAW format is chosen XPan switches that filter off, so the
+  JPG of a RAW+JPG shot has the LUT and the 65:24 crop but no grain or
+  halation (Film grain's menu row says "Paused while a RAW format is
+  chosen"). Choose JPG to get them. (Running them in Canon's JPEG task
+  instead hung the camera in November; see "RAW and Film grain".)
+* **Playback of a RAW+JPG shot shows the full 3:2 picture**, not the 65:24
+  JPG: Canon plays back the preview inside the RAW file, which is 3:2. The
+  saved JPG is cropped as usual.
+* **Halation takes extra time per photo** (in Canon's filter stage, on both
+  CPUs, within the grain's time limits).
+
 ## Building
 
 ```
