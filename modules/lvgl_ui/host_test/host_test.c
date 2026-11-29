@@ -26,6 +26,10 @@
 #define SCREEN_W 720
 #define SCREEN_H 480
 
+// Help scroll timing, keep in sync with lvgl_menu.c
+#define HELP_HOLD_MS 2500
+#define HELP_STEP_MS 1200
+
 // Copy of indexed2rgbLUT[] from src/bmp.c, used to write the PPMs
 static const uint32_t ml_lut[80] = {
     0x00000000, 0xffebebeb, 0xff000000, 0x00000000, 0xffa33800, // 0
@@ -56,8 +60,13 @@ uint8_t *bmp_vram(void)
     return vram;
 }
 
+// >= 0: fake time for get_ms_clock(), to test time based behaviour
+static int fake_ms = -1;
+
 int get_ms_clock(void)
 {
+    if (fake_ms >= 0)
+        return fake_ms;
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
@@ -117,6 +126,7 @@ struct fake_info
     const char *warning;
     const char *rinfo;
     int custom_drawing;
+    int choice;          // current index into entry->choices
 };
 
 static struct menu_renderer *renderer = NULL;
@@ -179,6 +189,21 @@ void menu_get_entry_help(struct menu_entry *entry,
 {
     snprintf(help1, MENU_MAX_HELP_LEN, "%s", entry->help ? entry->help : "");
     snprintf(help2, MENU_MAX_HELP_LEN, "%s", entry->help2 ? entry->help2 : "");
+}
+
+// Simplified: only entries with a choices[] list
+int menu_get_entry_choices(struct menu_entry *entry, int *selected)
+{
+    struct fake_info *f = entry->priv;
+    if (entry->choices == NULL || f == NULL)
+        return 0;
+    *selected = f->choice;
+    return entry->max - entry->min + 1;
+}
+
+void menu_get_choice_string(struct menu_entry *entry, int index, char *buf, int len)
+{
+    snprintf(buf, len, "%s", entry->choices[index]);
 }
 
 // ---- a menu tree that looks like ML's ----
@@ -315,6 +340,18 @@ static void build_menus(void)
         snprintf(values[i], sizeof(values[i]), "%d", i * 37);
         add_entry(m_debug, names[i], values[i], i % 3 == 0, "A long list, to check scrolling.");
     }
+    // a long choices list, to check the pick list window
+    static char fps_names[25][8];
+    static const char *fps_choices[25];
+    for (int i = 0; i < 25; i++)
+    {
+        snprintf(fps_names[i], sizeof(fps_names[i]), "%d fps", i + 1);
+        fps_choices[i] = fps_names[i];
+    }
+    m_debug->entries[4].choices = fps_choices;
+    m_debug->entries[4].max = 24;
+    m_debug->infos[4].choice = 17;
+    m_debug->infos[4].value = "18 fps";
 
     m_modules = add_menu("Modules", 0);
     add_entry(m_modules, "mlv_lite", "Loaded", 1, "Module mlv_lite: 14-bit RAW video recorder.");
@@ -328,7 +365,10 @@ static void build_menus(void)
     e->shidden = 1;
 
     m_sub_zebras = add_menu("Zebras", 1);
-    add_entry(m_sub_zebras, "Color space", "Luma", 0, "Luma: zebras are computed from Y channel only.");
+    e = add_entry(m_sub_zebras, "Color space", "Luma", 0, "Luma: zebras are computed from Y channel only.");
+    static const char *zebra_spaces[] = { "Luma", "RGB", "Luma Fast" };
+    e->choices = zebra_spaces;
+    e->max = 2;
     add_entry(m_sub_zebras, "Underexposure", "5%", 1, "Underexposure threshold.");
     add_entry(m_sub_zebras, "Overexposure", "95%", 1, "Overexposure threshold.");
     add_entry(m_sub_zebras, "When recording", "Show", 0, "You can hide zebras when recording.");
@@ -534,7 +574,33 @@ int main(int argc, char **argv)
     view.audio_meters = 1;
     frame(dir, "13c_long_help_meters", 0, 0);
     view.audio_meters = 0;
+
+    // help scrolling: the help + help2 above don't fit in 3 lines
+    // once there's a warning too; check the scroll position over time
+    m_expo->infos[2].warning_level = MENU_WARN_NOT_WORKING;
+    m_expo->infos[2].warning = "Shutter speed is automatic - cannot adjust manually.";
+    fake_ms = 100000;
+    frame(dir, "13d_help_scroll_0s", 0, 0);     // text changed: top
+    fake_ms = 100000 + HELP_HOLD_MS + 100;
+    frame(dir, "13e_help_scroll_down", 0, 0);   // one line down
+    fake_ms = 100000 + HELP_HOLD_MS + 20 * HELP_STEP_MS;
+    frame(dir, "13f_help_scroll_bottom", 0, 0); // held at the bottom
+    fake_ms = -1;
+    m_expo->infos[2].warning_level = MENU_WARN_NONE;
+    m_expo->infos[2].warning = NULL;
     select_entry(m_expo, 0);
+
+    // pick lists in edit mode: short one, and a long one (windowed)
+    set_view(m_overlay, m_sub_zebras, 1);
+    select_entry(m_sub_zebras, 0);
+    frame(dir, "13g_pick_short", 0, 0);
+    set_view(m_debug, NULL, 1);
+    select_entry(m_debug, 4);
+    frame(dir, "13h_pick_long", 0, 0);
+    set_view(m_debug, NULL, 0);
+    frame(dir, "13i_pick_closed", 0, 0);
+    select_entry(m_debug, 0);
+    select_entry(m_sub_zebras, 1);
 
     // custom drawn menu: must hand the frame to classic
     set_view(m_file_man, NULL, 0);
