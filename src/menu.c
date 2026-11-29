@@ -2676,6 +2676,67 @@ static void display_customize_marker(struct menu_entry * entry, int x, int y)
         batsu(x+4, y, junkie_mode ? COLOR_ORANGE : COLOR_RED);
 }
 
+// Picks the two help lines shown for the selected entry.  Shared by
+// the classic menu and menu_get_entry_help(), so all renderers show
+// the same help.  info must be fresh from the entry's update().
+//
+// help1 / help2 are set to NULL, or point into entry, info, or
+// buf1 / buf2 (MENU_MAX_HELP_LEN each).
+// Returns non-zero if help2 is the default list of choices.
+static int entry_help_lines(struct menu_entry *entry,
+                            struct menu_display_info *info,
+                            char *buf1, char *buf2,
+                            char **help1, char **help2)
+{
+    int help2_is_choices = 0;
+
+    /* overriden help will go in first free slot */
+    if (entry->help)
+    {
+        /* if there are multiple help lines, pick the one that matches current choice */
+        *help1 = menu_help_get_line(entry->help, SELECTED_INDEX(entry), buf1);
+    }
+    else
+    {
+        /* no help1? put overriden help (via MENU_SET_HELP) here */
+        *help1 = info->help;
+    }
+
+    *help2 = NULL;
+    if (info->help != NULL
+        && info->help[0] != '\0'
+        && *help1 != info->help)
+    {
+        /* help1 already used for something else?
+         * put overriden help (via MENU_SET_HELP) here */
+        *help2 = info->help;
+    }
+    else if (entry->help2)
+    {
+        /* pick help line according to selected choice */
+        *help2 = menu_help_get_line(entry->help2, SELECTED_INDEX(entry), buf2);
+    }
+
+    if (!*help2 || !(*help2)[0]) // default help just list the choices
+    {
+        int num = NUM_CHOICES(entry);
+        if (num > 2 && num < 10)
+        {
+            buf2[0] = 0;
+            for (int i = entry->min; i <= entry->max; i++)
+            {
+                int len = bmp_string_width(FONT_MED, buf2);
+                if (len > 700) break;
+                snprintf(buf2 + strlen(buf2), MENU_MAX_HELP_LEN - strlen(buf2), "%s%s",
+                         pickbox_string(entry, i), i < entry->max ? " / " : ".");
+            }
+            help2_is_choices = 1;
+            *help2 = buf2;
+        }
+    }
+    return help2_is_choices;
+}
+
 static void print_help_line(int color, int x, int y, char* msg)
 {
     int fnt = FONT(FONT_MED, color, MENU_BG_COLOR_HEADER_FOOTER);
@@ -2940,57 +3001,19 @@ skip_name:
     {
         char help1_buf[MENU_MAX_HELP_LEN];
         char help2_buf[MENU_MAX_HELP_LEN];
+        char *help1;
+        char *help2;
         int help_color = 70;
-        
-        /* overriden help will go in first free slot */
-        char* help1 = (char*)entry->help;
-        if (entry->help)
-        {
-            /* if there are multiple help lines, pick the one that matches current choice */
-            help1 = menu_help_get_line(entry->help, SELECTED_INDEX(entry), help1_buf);
-        }
-        else
-        {
-            /* no help1? put overriden help (via MENU_SET_HELP) here */
-            help1 = info->help;
-        }
+        int help2_is_choices = entry_help_lines(entry, info, help1_buf, help2_buf,
+                                                &help1, &help2);
 
         if (help1)
         {
             print_help_line(help_color, 10, MENU_HELP_Y_POS, help1);
         }
 
-        char* help2 = NULL;
-        if (info->help != NULL
-            && info->help[0] != '\0'
-            && help1 != info->help)
-        {
-            /* help1 already used for something else?
-             * put overriden help (via MENU_SET_HELP) here */
-            help2 = info->help;
-        }
-        else if (entry->help2)
-        {
-            /* pick help line according to selected choice */
-            help2 = menu_help_get_line(entry->help2, SELECTED_INDEX(entry), help2_buf);
-        }
-        
-        if (!help2 || !help2[0]) // default help just list the choices
-        {
-            int num = NUM_CHOICES(entry);
-            if (num > 2 && num < 10)
-            {
-                help2_buf[0] = 0;
-                for (int i = entry->min; i <= entry->max; i++)
-                {
-                    int len = bmp_string_width(FONT_MED, help2_buf);
-                    if (len > 700) break;
-                    STR_APPEND(help2_buf, "%s%s", pickbox_string(entry, i), i < entry->max ? " / " : ".");
-                }
-                help_color = 50;
-                help2 = help2_buf;
-            }
-        }
+        if (help2_is_choices)
+            help_color = 50;
 
         /* only show the second help line if there are no audio meters */
         if (help2 && !audio_meters_are_drawn())
@@ -4733,6 +4756,11 @@ static int menu_renderer_drew_last = 0; // did the renderer draw the previous fr
 
 int menu_renderer_register(struct menu_renderer *renderer)
 {
+#ifdef CONFIG_VXWORKS
+    // The bitmap buffer is 4 bits per pixel here (see
+    // bmp_putpixel_fast()), renderers assume 8.  Classic only.
+    return -1;
+#endif
     if (renderer == NULL || renderer->redraw == NULL)
         return -1;
     if (menu_renderer != NULL)
@@ -4776,6 +4804,9 @@ static void menu_renderer_close()
 //
 // Upside down and external monitors are handled by the classic
 // DOUBLE_BUFFERING copy (bmp_flip(), bmp_zoom()), which renderers skip.
+//
+// The first-run warning screen is drawn by classic on top of the
+// menu, so it needs classic too.
 static int menu_renderer_draws_frame(int drew_last)
 {
     int drew = 0;
@@ -4784,6 +4815,8 @@ static int menu_renderer_draws_frame(int drew_last)
     if (menu_lv_transparent_mode || customize_mode)
         goto out;
     if (menu_upside_down || EXT_MONITOR_CONNECTED)
+        goto out;
+    if (beta_should_warn())
         goto out;
     drew = menu_renderer->redraw(!drew_last) == 0;
 out:
@@ -4804,6 +4837,7 @@ void menu_get_view_state(struct menu_view_state *state)
     state->junkie = junkie_mode;
     state->help_active = menu_help_active;
     state->customize_mode = customize_mode;
+    state->audio_meters = audio_meters_are_drawn();
 }
 
 // Note entry_default_display_info() uses static storage for strings;
@@ -4819,6 +4853,19 @@ void menu_get_entry_display_info(struct menu_entry *entry,
     info->can_custom_draw = 0; // renderers can't use bmp custom drawing
     if (entry->update)
         entry->update(entry, info);
+}
+
+void menu_get_entry_help(struct menu_entry *entry,
+                         struct menu_display_info *info,
+                         char *help1, char *help2)
+{
+    char buf1[MENU_MAX_HELP_LEN];
+    char buf2[MENU_MAX_HELP_LEN];
+    char *h1;
+    char *h2;
+    entry_help_lines(entry, info, buf1, buf2, &h1, &h2);
+    snprintf(help1, MENU_MAX_HELP_LEN, "%s", h1 ? h1 : "");
+    snprintf(help2, MENU_MAX_HELP_LEN, "%s", h2 ? h2 : "");
 }
 
 int menu_entry_is_visible(struct menu_entry *entry)

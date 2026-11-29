@@ -466,6 +466,7 @@ struct menu_view_state
     int junkie;              // junkie menu mode
     int help_active;
     int customize_mode;
+    int audio_meters;        // ML audio meters cover the bottom ~25 px
 };
 void menu_get_view_state(struct menu_view_state *state);
 
@@ -479,5 +480,14 @@ void menu_get_entry_display_info(struct menu_entry *entry,
 
 // Is the entry visible in the current mode (hidden, advanced, etc)?
 int menu_entry_is_visible(struct menu_entry *entry);
+
+// The two help lines for an entry, as classic shows them: picks the
+// line for the current choice, falls back to MENU_SET_HELP() text,
+// or lists the choices.  Call right after menu_get_entry_display_info()
+// with the same entry and info.  help1 / help2 must have room for
+// MENU_MAX_HELP_LEN chars.  Either may be set to "".
+void menu_get_entry_help(struct menu_entry *entry,
+                         struct menu_display_info *info,
+                         char *help1, char *help2);
 
 #endif
