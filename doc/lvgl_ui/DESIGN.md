@@ -157,6 +157,8 @@ struct menu_renderer
     int  (*open)(void);   // menu shown; non-zero = refuse
     void (*close)(void);  // menu hidden
     int  (*redraw)(int full_redraw); // non-zero = not handled, classic draws
+    int  (*frame_delay)(void);  // optional: ms to next animation frame
+    int  (*animate)(void);      // optional: draw animations only
 };
 int  menu_renderer_register(struct menu_renderer *renderer);
 void menu_renderer_unregister(struct menu_renderer *renderer);
@@ -182,8 +184,29 @@ pick list in edit mode.
 `menu_view_state.audio_meters` tells renderers that ML's audio meters
 cover the bottom of the screen; classic then shows only one help line.
 lvgl_ui shows help, warning and help2 in a window that ends above the
-meters, and scrolls it a line at a time when the text doesn't fit
-(timed from the clock, so ML's 500 ms menu redraws are enough).
+meters, and scrolls it smoothly when the text doesn't fit.
+
+**Frame timing.**  menu.c redraws on key presses and every 500 ms;
+each redraw runs every visible entry's `update()`, which is what makes
+a menu redraw expensive.  Animations need frames in between, but not
+the updates.  So after each `redraw()` the core asks `frame_delay()`,
+and `menu_redraw_task` waits for whichever comes first: a redraw
+request, or that delay (capped to 20 ms min, i.e. 50 fps).  When the
+delay runs out it calls `animate()`, which only runs LVGL's timers
+and renders what they changed.  Everything stays in
+`menu_redraw_task`, so LVGL needs no locking against other tasks and
+menu.c's locking is unchanged.  With nothing animating the renderer
+returns 0 and the task waits 500 ms as before: no idle cost.
+
+lvgl_ui uses it for the help scroll (endless animation while the
+text doesn't fit; between moves LVGL renders nothing) and the
+selection bar sliding between rows (120 ms).
+
+**Stats log.**  lvgl_ui appends one line per menu session to
+`ML/LOGS/LVGL_UI.LOG`: time open, CPU share, and for full redraws,
+update redraws and animation frames the count, average and max time
+and average pixels flushed.  So a cam test needs no notes, and ARM /
+Thumb or Digic generations can be compared from the files.
 
 `menu_open()` calls the renderer's `open()` before setting
 `menu_shown`: `piggyback_canon_menu()` floods redraws for 200 ms, and
@@ -228,7 +251,7 @@ register a renderer at all (4-bit BMP, see risks).
   fall onto the gray ramp, which is dense, so they look smooth on
   gray backgrounds.  Accent-coloured edges are coarser.
 
-RAM budget while the menu is open: module code (149..217 kB) +
+RAM budget while the menu is open: module code (154..222 kB) +
 LVGL pool 64 kB + draw buffer 69 kB + LUT 4 kB.  While closed, the
 draw buffer is freed.
 
@@ -256,8 +279,8 @@ without changing the menu API for existing users:
 ```
 cd modules/lvgl_ui
 ./fetch_lvgl.sh          # clones LVGL v9.6.0 into ./lvgl (gitignored)
-make                     # ARM, 217 kB
-make LVGL_UI_THUMB=y     # Thumb, 150 kB, see 5.1
+make                     # ARM, 222 kB
+make LVGL_UI_THUMB=y     # Thumb, 154 kB, see 5.1
 ```
 
 Then copy `build/lvgl_ui.mo` to `ML/modules/` on the card and enable
@@ -302,8 +325,8 @@ in RAM while the module is loaded:
 
 | build                    | code   |
 |--------------------------|--------|
-| `make` (ARM, default)    | 217 kB |
-| `make LVGL_UI_THUMB=y`   | 150 kB |
+| `make` (ARM, default)    | 222 kB |
+| `make LVGL_UI_THUMB=y`   | 154 kB |
 
 The 67 kB saved is about a quarter of what the module needs with
 the menu open (code, 64 kB LVGL heap, 69 kB draw buffer), which may
@@ -479,4 +502,11 @@ Run the same key sequence with and without `LVGL_UI.EN` and compare.
 5. Move remaining classic-only screens over: help, transparent mode,
    customize, junkie.
 6. Optional LVGL custom-draw API for entries; runtime fonts; HDMI.
+6b. Efficient display use, in order (see the stats log first):
+   renderer driven frame timing (done); on Digic 6+ render straight
+   into the RGBA OSD buffer and convert only dirty areas, instead of
+   `refresh_yuv_from_rgb()` converting 720x480 per refresh; a UI
+   palette on Digic 4 / 5 while the menu is open; EDMAC fills /
+   copies through an LVGL draw unit; NEON blending needs an ARMv7
+   module build.
 7. Vendor LVGL, human rewrite / review per LLM policy, PR to dev.
