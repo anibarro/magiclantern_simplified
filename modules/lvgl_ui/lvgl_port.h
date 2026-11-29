@@ -39,6 +39,15 @@ void lvgl_port_invalidate_all(void);
 // so the screen never shows a half drawn area (no flicker).
 void lvgl_port_set_double_buffered(int double_buffered);
 
+#ifdef LVGL_UI_L8
+// TEMPORARY: one line to ML/LOGS/LVGLDIAG.LOG, written at once (see
+// lvgl_port.c); capped per boot
+void lvgl_port_diag(const char *what, uint32_t a, uint32_t b, uint32_t c, uint32_t d);
+#define LVGL_DIAG(what, a, b, c, d) lvgl_port_diag(what, a, b, c, d)
+#else
+#define LVGL_DIAG(what, a, b, c, d)
+#endif
+
 // Render what changed, now.  Returns ms until LVGL wants the next frame
 // (animations), 0 if nothing is pending.
 int lvgl_port_refresh(void);

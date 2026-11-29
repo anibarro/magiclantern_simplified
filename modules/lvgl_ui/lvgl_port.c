@@ -335,7 +335,7 @@ static int diag_lines = 0;
 static int diag_refreshes = 0;   // in this menu session
 static int diag_retargets = 0;   // since boot
 
-static void diag(const char *what, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+void lvgl_port_diag(const char *what, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 {
     if (diag_lines >= DIAG_MAX_LINES)
         return;
@@ -413,7 +413,7 @@ int lvgl_port_display_start(void)
     draw_buf = NULL;
     display_started = 1;
     diag_refreshes = 0;
-    diag("start", double_buffered, (uintptr_t)bmp_vram(),
+    lvgl_port_diag("start", double_buffered, (uintptr_t)bmp_vram(),
          (uintptr_t)bmp_vram_real(), (uintptr_t)bmp_vram_idle());
     return 0;
 #endif
@@ -463,7 +463,7 @@ int lvgl_port_refresh(void)
     {
         diag_retargets++;
         if (diag_retargets <= 20 || diag_retargets % 64 == 0)
-            diag("retarget", diag_retargets, (uintptr_t)vram,
+            lvgl_port_diag("retarget", diag_retargets, (uintptr_t)vram,
                  (uintptr_t)bmp_vram_real(), (uintptr_t)draw_buf);
         lv_display_set_buffers_with_stride(lvgl_display, vram, NULL,
                                            BMPPITCH * LVGL_PORT_H, BMPPITCH,
@@ -473,7 +473,7 @@ int lvgl_port_refresh(void)
     }
     int diag_n = ++diag_refreshes;
     if (diag_n <= 6)
-        diag("refr<", diag_n, (uintptr_t)vram, (uintptr_t)bmp_vram_real(), port_stats.px);
+        lvgl_port_diag("refr<", diag_n, (uintptr_t)vram, (uintptr_t)bmp_vram_real(), port_stats.px);
 #endif
     // runs LVGL's timers: animations, deferred deletes etc.  Returns
     // ms until the next one is due; nothing due when nothing animates
@@ -491,7 +491,7 @@ int lvgl_port_refresh(void)
     port_stats.render_us += (t1 - t0) - (port_stats.flush_us - flush_us);
 #ifdef LVGL_UI_L8
     if (diag_n <= 6 || t1 - t0 > 300000)
-        diag(diag_n <= 6 ? "refr>" : "slow", diag_n, t1 - t0,
+        lvgl_port_diag(diag_n <= 6 ? "refr>" : "slow", diag_n, t1 - t0,
              port_stats.px, port_stats.l8_unhandled);
 #endif
     // LVGL's anim timer only pauses on the run after the last
