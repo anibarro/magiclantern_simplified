@@ -80,3 +80,6 @@ syntax: regexp
 
 # lvgl_ui: fetched by fetch_lvgl.sh, not vendored yet
 modules/lvgl_ui/lvgl
+modules/lvgl_ui/host_test/build
+modules/lvgl_ui/host_test/out
+modules/lvgl_ui/host_test/build.log

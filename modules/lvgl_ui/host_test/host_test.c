@@ -1,0 +1,578 @@
+/**
+ * Host (PC) test for the lvgl_ui module.
+ *
+ * Builds lvgl_menu.c, lvgl_port.c and LVGL for the host, against
+ * small stubs of the ML headers (stub/) and a fake menu.c (below),
+ * then drives the renderer through the same calls the real menu.c
+ * makes, and saves the 8-bit ML screen buffer as PPM, using the
+ * palette from src/bmp.c.
+ *
+ * This checks layout, palette use and redraw logic without a cam or
+ * qemu.  It does not check anything ARM, cam or DryOS specific:
+ * module loading, Thumb interworking, speed on a real CPU.
+ */
+
+#include <stdio.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <string.h>
+#include <time.h>
+
+#include <dryos.h>
+#include <bmp.h>
+#include <menu.h>
+#include <module.h>
+
+#define SCREEN_W 720
+#define SCREEN_H 480
+
+// Copy of indexed2rgbLUT[] from src/bmp.c, used to write the PPMs
+static const uint32_t ml_lut[80] = {
+    0x00000000, 0xffebebeb, 0xff000000, 0x00000000, 0xffa33800, // 0
+    0xff20bbd9, 0xff009900, 0xff01ad01, 0xffea0001, 0xff0042d4, // 5
+    0xffb9bb8c, 0xff1c237e, 0xffc80000, 0xff0000a8, 0xffc9009a, // 10
+    0xffd1c000, 0xffe800e8, 0xffd95e4c, 0xff003e4b, 0xffe76d00, // 15
+    0xffe800e8, 0xffe800e8, 0xffe800e8, 0xffe800e8, 0xffe800e8, // 20
+    0xffe800e8, 0xffe800e8, 0xffe800e8, 0xffe800e8, 0xffe800e8, // 25
+    0xffe800e8, 0xffe800e8, 0xffe800e8, 0xffe800e8, 0xffe800e8, // 30
+    0xffe800e8, 0xffe800e8, 0xffe800e8, 0xff090909, 0xff121212, // 35
+    0xff1b1b1b, 0xff242424, 0xff292929, 0xff2e2e2e, 0xff323232, // 40
+    0xff373737, 0xff3b3b3b, 0xff404040, 0xff454545, 0xff494949, // 45
+    0xff525252, 0xff5c5c5c, 0xff656565, 0xff6e6e6e, 0xff757575, // 50
+    0xff777777, 0xff7c7c7c, 0xff818181, 0xff858585, 0xff8a8a8a, // 55
+    0xff8e8e8e, 0xff939393, 0xff989898, 0xff9c9c9c, 0xffa1a1a1, // 60
+    0xffa5a5a5, 0xffaaaaaa, 0xffafafaf, 0xffb3b3b3, 0xffb8b8b8, // 65
+    0xffbcbcbc, 0xffc1c1c1, 0xffc6c6c6, 0xffcacaca, 0xffcfcfcf, // 70
+    0xffd3d3d3, 0xffd8d8d8, 0xffdddddd, 0xffe1e1e1, 0xffe6e6e6  // 75
+};
+
+// The ML bitmap buffer: BMPPITCH wide, like the real one
+static uint8_t vram[BMPPITCH * SCREEN_H];
+
+// ---- stubs for core functions the module uses ----
+
+uint8_t *bmp_vram(void)
+{
+    return vram;
+}
+
+int get_ms_clock(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+}
+
+struct semaphore { int count; };
+static struct semaphore host_sem;
+
+struct semaphore *create_named_semaphore(const char *name, int initial)
+{
+    (void)name;
+    host_sem.count = initial;
+    return &host_sem;
+}
+
+int take_semaphore(struct semaphore *sem, int timeout)
+{
+    (void)timeout;
+    if (sem->count != 1)
+    {
+        printf("FAIL: semaphore taken twice\n");
+        exit(1);
+    }
+    sem->count = 0;
+    return 0;
+}
+
+int give_semaphore(struct semaphore *sem)
+{
+    sem->count = 1;
+    return 0;
+}
+
+static int asserts_seen = 0;
+
+void DryosDebugMsg(int class, int level, const char *fmt, ...)
+{
+    (void)class;
+    (void)level;
+    va_list ap;
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    printf("\n");
+    if (strstr(fmt, "assert"))
+        asserts_seen++;
+}
+
+// ---- fake menu.c ----
+
+// What a real update() callback would put in menu_display_info
+struct fake_info
+{
+    const char *value;
+    int enabled;
+    int warning_level;
+    const char *warning;
+    const char *rinfo;
+    int custom_drawing;
+};
+
+static struct menu_renderer *renderer = NULL;
+static struct menu_view_state view;
+
+int menu_renderer_register(struct menu_renderer *r)
+{
+    renderer = r;
+    return 0;
+}
+
+void menu_renderer_unregister(struct menu_renderer *r)
+{
+    if (renderer == r)
+        renderer = NULL;
+}
+
+void menu_get_view_state(struct menu_view_state *state)
+{
+    *state = view;
+}
+
+int menu_entry_is_visible(struct menu_entry *entry)
+{
+    return !entry->shidden;
+}
+
+void menu_get_entry_display_info(struct menu_entry *entry,
+                                 struct menu_display_info *info)
+{
+    // Like menu.c: static buffers, overwritten by the next call
+    static char name[MENU_MAX_NAME_LEN];
+    static char value[MENU_MAX_VALUE_LEN];
+    static char help[MENU_MAX_HELP_LEN];
+    static char warning[MENU_MAX_WARNING_LEN];
+    static char rinfo[MENU_MAX_RINFO_LEN];
+    struct fake_info *f = entry->priv;
+
+    memset(info, 0, sizeof(*info));
+    info->name = name;
+    info->value = value;
+    info->help = help;
+    info->warning = warning;
+    info->rinfo = rinfo;
+    snprintf(rinfo, sizeof(rinfo), "%s", f && f->rinfo ? f->rinfo : "");
+    snprintf(name, sizeof(name), "%s", entry->name);
+    snprintf(value, sizeof(value), "%s", f && f->value ? f->value : "");
+    help[0] = '\0'; // only MENU_SET_HELP() fills this
+    snprintf(warning, sizeof(warning), "%s", f && f->warning ? f->warning : "");
+    info->enabled = f ? f->enabled : 0;
+    info->warning_level = f ? f->warning_level : MENU_WARN_NONE;
+    info->custom_drawing = f ? f->custom_drawing : CUSTOM_DRAW_DISABLE;
+}
+
+// Simplified: the real one also picks per-choice lines and lists
+// choices, which needs more of menu.c than we fake here.
+void menu_get_entry_help(struct menu_entry *entry,
+                         struct menu_display_info *info,
+                         char *help1, char *help2)
+{
+    snprintf(help1, MENU_MAX_HELP_LEN, "%s", entry->help ? entry->help : "");
+    snprintf(help2, MENU_MAX_HELP_LEN, "%s", entry->help2 ? entry->help2 : "");
+}
+
+// ---- a menu tree that looks like ML's ----
+
+#define MAX_ENTRIES 24
+
+struct fake_menu
+{
+    struct menu menu;
+    struct menu_entry entries[MAX_ENTRIES];
+    struct fake_info infos[MAX_ENTRIES];
+    int n;
+};
+
+static struct fake_menu menus[16];
+static int n_menus = 0;
+
+static struct fake_menu *add_menu(const char *name, int submenu)
+{
+    struct fake_menu *m = &menus[n_menus++];
+    m->menu.name = name;
+    m->menu.icon = submenu ? ICON_ML_SUBMENU : 0;
+    if (!submenu)
+    {
+        // link top level menus, like menu_add() does
+        for (int i = n_menus - 2; i >= 0; i--)
+        {
+            if (menus[i].menu.icon != ICON_ML_SUBMENU)
+            {
+                menus[i].menu.next = &m->menu;
+                m->menu.prev = &menus[i].menu;
+                break;
+            }
+        }
+    }
+    return m;
+}
+
+static struct menu_entry *add_entry(struct fake_menu *m, const char *name,
+                                    const char *value, int enabled,
+                                    const char *help)
+{
+    int i = m->n++;
+    struct menu_entry *e = &m->entries[i];
+    e->name = name;
+    e->help = help;
+    e->priv = &m->infos[i];
+    e->parent_menu = &m->menu;
+    m->infos[i].value = value;
+    m->infos[i].enabled = enabled;
+    if (i == 0)
+        m->menu.children = e;
+    else
+    {
+        m->entries[i - 1].next = e;
+        e->prev = &m->entries[i - 1];
+    }
+    return e;
+}
+
+static void select_entry(struct fake_menu *m, int index)
+{
+    for (int i = 0; i < m->n; i++)
+        m->entries[i].selected = (i == index);
+}
+
+static struct fake_menu *m_audio, *m_expo, *m_overlay, *m_movie, *m_shoot;
+static struct fake_menu *m_focus, *m_display, *m_prefs, *m_debug, *m_modules;
+static struct fake_menu *m_help, *m_empty, *m_sub_zebras, *m_file_man;
+
+static void build_menus(void)
+{
+    m_audio = add_menu("Audio", 0);
+    add_entry(m_audio, "Analog Gain", "0 dB", 0, "Gain applied to both inputs in analog domain.");
+    add_entry(m_audio, "Headphone Mon.", "OFF", 0, "Monitoring via A/V connector.");
+
+    m_expo = add_menu("Expo", 0);
+    add_entry(m_expo, "WhiteBalance", "Auto", 0, "Adjust Kelvin white balance and GM/BA WBShift.");
+    add_entry(m_expo, "ISO", "Auto", 0, "Adjust and fine-tune ISO.");
+    add_entry(m_expo, "Shutter", "1/50, 216 deg", 1, "Fine-tune shutter value.");
+    add_entry(m_expo, "Aperture", "f/2.8", 1, "Adjust aperture.");
+    m_expo->infos[3].rinfo = "Av3.0";
+
+    m_overlay = add_menu("Overlay", 0);
+    struct menu_entry *e;
+    e = add_entry(m_overlay, "Global Draw", "Allow, cfg 1", 1, "Enable/disable ML overlay graphics.");
+    e->help2 = "Press INFO to switch between overlay presets.";
+    e = add_entry(m_overlay, "Zebras", "Luma, 5..95%", 1, "Zebra stripes: show overexposed or underexposed areas.");
+    e->children = (struct menu_entry *)1; // has a submenu
+    e = add_entry(m_overlay, "Focus Peak", "OFF", 0, "Show which parts of the image are in focus.");
+    e->children = (struct menu_entry *)1;
+    e = add_entry(m_overlay, "Magic Zoom", "", 0, "Zoom box for checking focus.");
+    e->children = (struct menu_entry *)1;
+    e = add_entry(m_overlay, "Cropmarks", "OFF", 0, "Cropmarks or custom grids for framing.");
+    m_overlay->infos[4].warning_level = MENU_WARN_ADVICE;
+    m_overlay->infos[4].warning = "No cropmarks found on card: ML/CROPMKS";
+    e = add_entry(m_overlay, "Ghost image", "OFF", 0, "Shows a transparent overlay of a previous image.");
+    e = add_entry(m_overlay, "Spotmeter", "Percent", 1, "Exposure aid: display brightness from a small spot.");
+    e = add_entry(m_overlay, "False color", "OFF", 0, "Exposure aid: each brightness level is color-coded.");
+    m_overlay->infos[7].warning_level = MENU_WARN_NOT_WORKING;
+    m_overlay->infos[7].warning = "This feature only works in LiveView.";
+    e = add_entry(m_overlay, "Histogram", "RAW RGB, Log", 1, "Exposure aid: shows the distribution of brightness levels.");
+    e = add_entry(m_overlay, "Waveform", "OFF", 0, "Exposure aid: useful for checking overall brightness.");
+    e = add_entry(m_overlay, "Vectorscope", "OFF", 0, "Shows color distribution as U-V plot.");
+    (void)e;
+
+    m_movie = add_menu("Movie", 0);
+    add_entry(m_movie, "RAW video", "ON, 1920x1080", 1, "Record 14-bit RAW video.");
+    add_entry(m_movie, "Bit Rate", "CBR 1.0x", 0, "Change H.264 bitrate.");
+    add_entry(m_movie, "FPS override", "OFF", 0, "Changes FPS.");
+
+    m_shoot = add_menu("Shoot", 0);
+    add_entry(m_shoot, "Advanced Bracket", "OFF", 0, "Exposure bracketing.");
+    add_entry(m_shoot, "Intervalometer", "OFF", 0, "Take pictures at fixed intervals.");
+
+    m_focus = add_menu("Focus", 0);
+    add_entry(m_focus, "Trap Focus", "OFF", 0, "Takes a picture when the subject comes into focus.");
+
+    m_display = add_menu("Display", 0);
+    add_entry(m_display, "LV brightness", "Normal", 0, "LiveView display brightness.");
+
+    m_prefs = add_menu("Prefs", 0);
+    add_entry(m_prefs, "Config files", "", 0, "Config auto save, manual save, restore defaults...");
+
+    m_debug = add_menu("Debug", 0);
+    static char names[20][32];
+    static char values[20][16];
+    for (int i = 0; i < 20; i++)
+    {
+        snprintf(names[i], sizeof(names[i]), "Debug option %d", i + 1);
+        snprintf(values[i], sizeof(values[i]), "%d", i * 37);
+        add_entry(m_debug, names[i], values[i], i % 3 == 0, "A long list, to check scrolling.");
+    }
+
+    m_modules = add_menu("Modules", 0);
+    add_entry(m_modules, "mlv_lite", "Loaded", 1, "Module mlv_lite: 14-bit RAW video recorder.");
+
+    m_help = add_menu("Help", 0);
+    add_entry(m_help, "About Magic Lantern", "", 0, "Version info.");
+
+    // empty top level menu: must not appear as a tab
+    m_empty = add_menu("Empty", 0);
+    e = add_entry(m_empty, "hidden", "", 0, "");
+    e->shidden = 1;
+
+    m_sub_zebras = add_menu("Zebras", 1);
+    add_entry(m_sub_zebras, "Color space", "Luma", 0, "Luma: zebras are computed from Y channel only.");
+    add_entry(m_sub_zebras, "Underexposure", "5%", 1, "Underexposure threshold.");
+    add_entry(m_sub_zebras, "Overexposure", "95%", 1, "Overexposure threshold.");
+    add_entry(m_sub_zebras, "When recording", "Show", 0, "You can hide zebras when recording.");
+
+    m_file_man = add_menu("File Manager", 0);
+    add_entry(m_file_man, "A:/DCIM", "", 0, "");
+    m_file_man->infos[0].custom_drawing = CUSTOM_DRAW_THIS_MENU;
+
+    for (int i = 0; i < n_menus; i++)
+        select_entry(&menus[i], 0);
+}
+
+static void set_view(struct fake_menu *selected, struct fake_menu *submenu,
+                     int edit_mode)
+{
+    for (int i = 0; i < n_menus; i++)
+        menus[i].menu.selected = (&menus[i] == selected);
+    memset(&view, 0, sizeof(view));
+    view.root = &menus[0].menu;
+    view.selected_menu = &selected->menu;
+    view.submenu = submenu ? &submenu->menu : NULL;
+    view.submenu_level = submenu ? 1 : 0;
+    view.edit_mode = edit_mode;
+}
+
+// ---- checks and output ----
+
+static int failures = 0;
+
+static void save_ppm(const char *dir, const char *name)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s.ppm", dir, name);
+    FILE *f = fopen(path, "wb");
+    if (f == NULL)
+    {
+        printf("FAIL: can't write %s\n", path);
+        failures++;
+        return;
+    }
+    fprintf(f, "P6\n%d %d\n255\n", SCREEN_W, SCREEN_H);
+    for (int y = 0; y < SCREEN_H; y++)
+    {
+        for (int x = 0; x < SCREEN_W; x++)
+        {
+            uint8_t i = vram[y * BMPPITCH + x];
+            uint32_t c = i < COUNT(ml_lut) ? ml_lut[i] : 0xffe800e8;
+            fputc((c >> 16) & 0xff, f);
+            fputc((c >> 8) & 0xff, f);
+            fputc(c & 0xff, f);
+        }
+    }
+    fclose(f);
+}
+
+// Every pixel must be an index that is stable on all cams; see
+// ml_palette[] in lvgl_port.c for which those are.
+static void check_palette(const char *name)
+{
+    int bad = 0;
+    int first_bad = -1;
+    for (int y = 0; y < SCREEN_H; y++)
+    {
+        for (int x = 0; x < SCREEN_W; x++)
+        {
+            uint8_t i = vram[y * BMPPITCH + x];
+            int ok = (i == 1 || i == 2 || (i >= 4 && i <= 0x13 && i != 0x10)
+                      || (i >= 0x26 && i <= 0x4f));
+            if (!ok)
+            {
+                if (first_bad < 0)
+                    first_bad = i;
+                bad++;
+            }
+        }
+    }
+    if (bad)
+    {
+        printf("FAIL: %s: %d pixels with unstable palette index (first 0x%02x)\n",
+               name, bad, first_bad);
+        failures++;
+    }
+    // the area beyond 720 in each line must never be touched
+    for (int y = 0; y < SCREEN_H; y++)
+    {
+        for (int x = SCREEN_W; x < BMPPITCH; x++)
+        {
+            if (vram[y * BMPPITCH + x] != 0xee)
+            {
+                printf("FAIL: %s: wrote outside 720 px at %d,%d\n", name, x, y);
+                failures++;
+                return;
+            }
+        }
+    }
+}
+
+static double now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+static uint8_t prev_vram[sizeof(vram)];
+
+// One frame, as menu_redraw_do() would ask for it.  Returns the
+// renderer's return value: 0 = drawn by LVGL, non-zero = classic.
+static int frame(const char *dir, const char *name, int full_redraw,
+                 int expect_rc)
+{
+    memcpy(prev_vram, vram, sizeof(vram));
+    double t0 = now_ms();
+    int rc = renderer->redraw(full_redraw);
+    double t1 = now_ms();
+
+    int changed = 0;
+    for (size_t i = 0; i < sizeof(vram); i++)
+        changed += (vram[i] != prev_vram[i]);
+
+    printf("%-22s rc=%d full=%d  %7.3f ms  %6d px changed\n",
+           name, rc, full_redraw, t1 - t0, changed);
+    if (rc != expect_rc)
+    {
+        printf("FAIL: %s: rc %d, expected %d\n", name, rc, expect_rc);
+        failures++;
+    }
+    if (rc == 0)
+    {
+        check_palette(name);
+        save_ppm(dir, name);
+    }
+    return rc;
+}
+
+extern host_module_info_t host_module_info;
+
+int main(int argc, char **argv)
+{
+    const char *dir = argc > 1 ? argv[1] : ".";
+
+    // 0xee marks "never written"; it's not a valid index for us
+    memset(vram, 0xee, sizeof(vram));
+
+    build_menus();
+    if (host_module_info.init() != 0 || renderer == NULL)
+    {
+        printf("FAIL: module init\n");
+        return 1;
+    }
+
+    // menu_open(): open, then the first frame is a full redraw
+    renderer->open();
+
+    set_view(m_overlay, NULL, 0);
+    frame(dir, "01_overlay", 1, 0);
+    // same state again: nothing should change
+    frame(dir, "02_overlay_again", 0, 0);
+
+    select_entry(m_overlay, 1);
+    frame(dir, "03_overlay_down", 0, 0);
+
+    select_entry(m_overlay, 4);
+    frame(dir, "04_overlay_advice", 0, 0);
+
+    select_entry(m_overlay, 7);
+    frame(dir, "05_overlay_not_working", 0, 0);
+
+    // audio meters cover the bottom: warning moves to line 1
+    view.audio_meters = 1;
+    frame(dir, "05b_audio_meters", 0, 0);
+    view.audio_meters = 0;
+
+    select_entry(m_overlay, 2);
+    set_view(m_overlay, NULL, 1);
+    frame(dir, "06_overlay_edit", 0, 0);
+
+    set_view(m_overlay, m_sub_zebras, 0);
+    select_entry(m_sub_zebras, 1);
+    frame(dir, "07_submenu", 0, 0);
+
+    set_view(m_overlay, m_sub_zebras, 1);
+    frame(dir, "08_submenu_edit", 0, 0);
+
+    set_view(m_debug, NULL, 0);
+    select_entry(m_debug, 0);
+    frame(dir, "09_debug_top", 0, 0);
+    select_entry(m_debug, 12);
+    frame(dir, "10_debug_scrolled", 0, 0);
+    select_entry(m_debug, 19);
+    frame(dir, "11_debug_bottom", 0, 0);
+
+    set_view(m_help, NULL, 0);
+    frame(dir, "12_last_tab", 0, 0);
+
+    set_view(m_audio, NULL, 0);
+    frame(dir, "13_first_tab", 0, 0);
+
+    // custom drawn menu: must hand the frame to classic
+    set_view(m_file_man, NULL, 0);
+    frame(dir, "14_file_man", 0, 1);
+
+    // classic drew in between, so core asks for a full redraw
+    memset(vram, 0x26, SCREEN_W); // scribble, like classic would
+    set_view(m_expo, NULL, 0);
+    frame(dir, "15_after_classic", 1, 0);
+
+    // help and junkie modes are not handled yet
+    view.help_active = 1;
+    frame(dir, "16_help", 0, 1);
+    view.help_active = 0;
+
+    // Timing: one step down, the most common redraw
+    double t0 = now_ms();
+    int n = 200;
+    for (int i = 0; i < n; i++)
+    {
+        select_entry(m_overlay, i % 9);
+        set_view(m_overlay, NULL, 0);
+        renderer->redraw(0);
+    }
+    double t_step = (now_ms() - t0) / n;
+    t0 = now_ms();
+    for (int i = 0; i < n; i++)
+        renderer->redraw(1);
+    double t_full = (now_ms() - t0) / n;
+    printf("host timing: step %.3f ms, full redraw %.3f ms\n", t_step, t_full);
+
+    // close / reopen, like leaving and entering the ML menu
+    renderer->close();
+    renderer->open();
+    set_view(m_overlay, NULL, 0);
+    frame(dir, "17_reopened", 1, 0);
+    renderer->close();
+
+    if (asserts_seen)
+    {
+        printf("FAIL: %d LVGL asserts\n", asserts_seen);
+        failures++;
+    }
+    host_module_info.deinit();
+    if (renderer != NULL)
+    {
+        printf("FAIL: renderer still registered after deinit\n");
+        failures++;
+    }
+
+    printf(failures ? "FAILED (%d)\n" : "PASS\n", failures);
+    return failures ? 1 : 0;
+}
