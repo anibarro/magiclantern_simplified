@@ -287,7 +287,14 @@ Upstream qemu-eos (`reticulatedpines/qemu-eos`, branch
 - Put `ML/LOGS/ROM0.BIN` and `ROM1.BIN` (full size) on the card image,
   else ML's first-boot ROM backup reads unmapped 0xF0000000 and qemu
   aborts.
-- `ML/SETTINGS/LVGL_UI.EN` enables the module.
+- `ML/SETTINGS/LVGL_UI.EN` enables the module.  Use a fresh card
+  image after a crash: ML skips loading modules after a crash during
+  load, and the next run silently shows classic.
+- Debugging: `-d int` logs exceptions (DryOS then stops the task
+  silently, the GUI just freezes); `-d in_asm,nochain -dfilter
+  ADDR+LEN` shows the code and the ARM / Thumb state at a PC.  The
+  idle task waits in ROM at 0xff341660 with IRQs masked; seeing PC
+  there means idle, not a hang.
 - Keys: `m` (Canon menu), then `delete` (Trash, opens ML menu),
   arrows, `spc` (SET).  Screens via the monitor's `screendump`.
 
@@ -309,12 +316,33 @@ Run the same key sequence with and without `LVGL_UI.EN` and compare.
    helpers are linked into the module, but function pointer
    interworking (core ARM code calling module Thumb callbacks via
    `blx`) must be verified in qemu.  Hence default ARM.
-   **qemu result (EOS M): Thumb does not work as is.**  The module
-   loads, then the cam faults in ARM state in core code (PC 0xa2800 in
-   that CONFIG_QEMU build, LR in the module) with an ARM instruction
-   word (`0xe59ff014`, `ldr pc, [pc, #20]`) in R1: looks like a bad
-   relocation or a missing interworking veneer.  Not investigated
-   further; ARM (217 kB) is the default and works.
+   **qemu result (EOS M): Thumb works after four fixes**, found in
+   this order:
+   1. The Thumb libgcc brings an `.ARM.exidx` unwind table.  ML's TCC
+      is built without `TCC_ARM_EABI`, skips that section, then
+      dereferences NULL for its `.rel.ARM.exidx` and crashes in
+      `tcc_load_object_file()`.  Module: strip exidx / extab after the
+      gc link.  TCC: fail the load cleanly instead.
+   2. TCC rewrote every `BX Rm` marked `R_ARM_V4BX` into `MOV PC, Rm`
+      (an ARMv4 workaround).  On ARMv5 that breaks returns from ARM
+      libgcc code to Thumb callers.  TCC now keeps BX for
+      `TCC_ARM_VERSION >= 5` (all ML cams); for ARM callers the two
+      are equivalent (lua.mo has these relocs and still loads, runs).
+   3. Core `strlen` / `strcpy` come from dietlibc's ARM asm, which
+      returns with `mov pc, lr`: on ARMv5 a Thumb caller resumes in
+      ARM state.  41 core functions tail call `strcpy` (menu update
+      functions among them), so Thumb modules can't avoid it by not
+      calling `strcpy` themselves.  Core now takes both from newlib
+      (ARMv4T, `bx lr`), like memcpy / memset already.  Remaining
+      `mov pc, lr` returns in core: newlib `setjmp` / `longjmp`, not
+      reachable from menu code.
+   4. The module links the toolchain's Thumb newlib for its own libc
+      calls (strlen, memcpy...), +1 kB.
+   ARMv7 cams (Digic 6+) aren't affected by 2 and 3: there `mov pc`
+   in ARM state interworks.  After the fixes the Thumb and ARM builds
+   give identical screens for the same key sequence in qemu (EOS M),
+   with lua loaded too.  Default stays ARM (217 kB) until Thumb
+   (150 kB) runs on a physical cam.
 3. Render speed on Digic 4 (ARM926): a full 720x480 frame is
    ~350 k pixels through the SW renderer plus conversion.  Partial
    updates should make normal navigation cheap, but first open and
@@ -345,7 +373,8 @@ Run the same key sequence with and without `LVGL_UI.EN` and compare.
 2. qemu bring-up on one Digic 4 and one Digic 6+ cam; timing; fix
    what breaks.  Decide ARM vs Thumb.  Done on EOS M (Digic 5) only,
    see 5.2 and risk 1; Digic 4 / 6+ need ROMs with working GUI
-   emulation.  ARM kept; Thumb crashes (risk 2).
+   emulation.  Thumb works after core / TCC fixes (risk 2); ARM stays
+   default until a physical cam test.
 3. Physical cam test (one D4/5 and one D6+), battery of menus,
    modules with menus (mlv_lite, dual_iso, file_man fallback).
 4. Value widgets (switch / bar), submenu transitions, My Menu marks.
