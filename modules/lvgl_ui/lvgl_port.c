@@ -33,6 +33,7 @@
 #define LVGL_PORT_BUF_LINES 48
 
 static int lvgl_port_initialised = 0;
+static uint32_t flushed_px = 0; // for stats, see lvgl_port_take_flushed_px()
 static lv_display_t *lvgl_display = NULL;
 static void *draw_buf = NULL;
 
@@ -143,6 +144,7 @@ static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
     }
 
     const uint16_t *src = (const uint16_t *)px_map;
+    flushed_px += (area->x2 - area->x1 + 1) * (area->y2 - area->y1 + 1);
     for (int32_t y = area->y1; y <= area->y2; y++)
     {
         uint8_t *dst = bvram + y * BMPPITCH + area->x1;
@@ -238,10 +240,25 @@ void lvgl_port_invalidate_all(void)
     lv_obj_invalidate(lv_display_get_screen_active(lvgl_display));
 }
 
-void lvgl_port_refresh(void)
+int lvgl_port_refresh(void)
 {
     if (lvgl_display == NULL || draw_buf == NULL)
-        return;
-    lv_timer_handler(); // anims, deferred deletes etc
+        return 0;
+    // runs LVGL's timers: animations, deferred deletes etc.  Returns
+    // ms until the next one is due; nothing due when nothing animates
+    // (the anim timer pauses itself, and we paused the refresh timer).
+    uint32_t next = lv_timer_handler();
     lv_refr_now(lvgl_display); // render dirty areas now
+    // LVGL's anim timer only pauses on the run after the last
+    // animation ends; don't ask for a frame just for that.
+    if (next == LV_NO_TIMER_READY || lv_anim_count_running() == 0)
+        return 0;
+    return MAX(1, (int)next);
+}
+
+uint32_t lvgl_port_take_flushed_px(void)
+{
+    uint32_t px = flushed_px;
+    flushed_px = 0;
+    return px;
 }

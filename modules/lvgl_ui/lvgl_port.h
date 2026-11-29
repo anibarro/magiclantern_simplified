@@ -10,6 +10,7 @@
 #define _lvgl_port_h_
 
 #include <stddef.h>
+#include <stdint.h>
 
 // Called by LV_MEM_POOL_ALLOC, once, from lv_init()
 void *lvgl_port_pool_alloc(size_t size);
@@ -28,7 +29,10 @@ void lvgl_port_display_stop(void);
 // Marks the whole screen dirty, e.g. if Canon has drawn over us
 void lvgl_port_invalidate_all(void);
 
-// Render everything dirty, now
-void lvgl_port_refresh(void);
+// Render what changed, now.  Returns ms until LVGL wants the next frame
+// (animations), 0 if nothing is pending.
+int lvgl_port_refresh(void);
+// Pixels flushed to the screen since the last call (for stats)
+uint32_t lvgl_port_take_flushed_px(void);
 
 #endif // _lvgl_port_h_

@@ -50,12 +50,22 @@ MODULE_CFLAGS += $(LVGL_CFLAGS) -ffunction-sections -fdata-sections
 # returns with "mov pc, lr" (strlen, strcpy, setjmp, longjmp).  On
 # ARMv5 (Digic 4 / 5) that doesn't switch back to Thumb, so a Thumb
 # caller continues in ARM state and crashes; seen in qemu, EOS M.
-# Check the module .dep after changing this: newlib must not add
-# imports that core doesn't export.
+# Only these objects are taken from it, not the whole libc.a: with
+# the archive, the link also took newlib's snprintf, which pulls in
+# stdio, malloc and OS hooks (_sbrk, _write...) that core doesn't
+# export, so the module would fail to load.  snprintf etc. come from
+# core, which is fine: only the dietlibc functions were the problem.
+# Check the module .dep after changing this.
 LVGL_UI_THUMB ?= n
+# In this Thumb multilib memcpy / strlen live in the -stub objects
+# (memcpy.o / strlen.o are the empty ARMv7 asm versions)
+LVGL_UI_LIBC_MEMBERS = libc_a-memcpy-stub.o libc_a-memmove.o libc_a-memset.o \
+                       libc_a-strcmp.o libc_a-strlen-stub.o
+LVGL_UI_LIBC_OBJS = $(addprefix $(BUILD_DIR)/libc/,$(LVGL_UI_LIBC_MEMBERS))
 ifeq ($(LVGL_UI_THUMB),y)
     MODULE_CFLAGS += -mthumb -mthumb-interwork
-    LVGL_UI_LIBS = $(shell $(CC) -march=$(MODULE_ARCH) -mthumb -print-file-name=libc.a) \
+    LVGL_UI_LIBC_A = $(shell $(CC) -march=$(MODULE_ARCH) -mthumb -print-file-name=libc.a)
+    LVGL_UI_LIBS = $(LVGL_UI_LIBC_OBJS) \
                    $(shell $(CC) -march=$(MODULE_ARCH) -mthumb -print-libgcc-file-name)
 endif
 
@@ -80,7 +90,11 @@ $(LVGL_UI_OBJS): $(BUILD_DIR)/module_strings.h | $(BUILD_DIR)
 # ML has no unwinder, and the module loader (TCC, built without
 # TCC_ARM_EABI) can't load these sections, so drop them.  Only the
 # Thumb build links libgcc, but this is harmless otherwise.
-$(BUILD_DIR)/lvgl_ui_gc.o: $(LVGL_UI_OBJS) | $(BUILD_DIR)
+$(LVGL_UI_LIBC_OBJS): | $(BUILD_DIR)
+	@mkdir -p $(BUILD_DIR)/libc
+	cd $(BUILD_DIR)/libc && $(AR) x $(LVGL_UI_LIBC_A) $(LVGL_UI_LIBC_MEMBERS)
+
+$(BUILD_DIR)/lvgl_ui_gc.o: $(LVGL_UI_OBJS) $(LVGL_UI_LIBS) | $(BUILD_DIR)
 	$(LD) -r --gc-sections $(LVGL_UI_GC_ROOTS) -o $@ $(LVGL_UI_OBJS) $(LVGL_UI_LIBS)
 	$(OBJCOPY) --remove-section=.ARM.exidx* --remove-section=.rel.ARM.exidx* \
 	           --remove-section=.ARM.extab* --remove-section=.rel.ARM.extab* $@

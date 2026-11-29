@@ -33,12 +33,18 @@
 #define RINFO_W_MAX  160 // e.g. "Av4.0", "ISO 100 f/5.6"
 #define AUDIO_METERS_Y 456 // ML's audio meters may cover y >= this
 
-// Help text that doesn't fit is scrolled a line at a time: wait at
-// the top, step down, wait at the bottom, step back up.  Computed from
-// the clock on each redraw; menu.c redraws an open menu every 500 ms,
-// so no LVGL animation (and no faster refresh) is needed.
-#define HELP_HOLD_MS 2500
-#define HELP_STEP_MS 1200
+// Help text that doesn't fit scrolls smoothly: wait at the top, scroll
+// down, wait at the bottom, scroll back up, repeat.  An LVGL animation;
+// menu.c gives us frames for it (struct menu_renderer, animate()).
+#define HELP_HOLD_MS      2500
+#define HELP_SCROLL_PX_S  25   // about one line per second
+
+// The selection bar slides to the new row instead of jumping
+#define HIGHLIGHT_MS      120
+
+// Per menu session frame timing, appended to this file on close, so
+// cam tests need no notes.  Small: one line per time the menu opens.
+#define STATS_LOG "ML/LOGS/LVGL_UI.LOG"
 
 // Pick list shown when editing an entry with more than two choices,
 // like classic's pickbox.  Classic shows up to 11 around the current
@@ -84,10 +90,34 @@ static struct
     lv_obj_t *help_box;      // clips help_inner, the visible lines
     lv_obj_t *help_inner;    // column of help_lines, moved to scroll
     lv_obj_t *help_lines[3]; // help, warning, help2
-    int help_t0;             // when the help text last changed, ms
+    int help_changed;        // text changed since the scroll was set up
+    int32_t help_view_h;     // the scroll was set up for these sizes
+    int32_t help_extra_h;
+    lv_obj_t *highlight;     // selection bar, behind the rows
+    int32_t highlight_y;     // where it is going, -1: hidden
     lv_obj_t *pick;          // pick list panel
     lv_obj_t *pick_items[PICK_MAX];
 } ui;
+
+// Frame timing for STATS_LOG
+enum { STATS_FULL, STATS_UPDATE, STATS_ANIM, STATS_KINDS };
+// 32 bit us: fine for menu sessions up to ~71 minutes, and avoids
+// 64 bit division helpers in the module.
+static struct
+{
+    uint32_t open_us;
+    uint32_t count[STATS_KINDS];
+    uint32_t total_us[STATS_KINDS];
+    uint32_t max_us[STATS_KINDS];
+    uint32_t px[STATS_KINDS];
+} stats;
+
+static uint32_t now_us(void)
+{
+    return (uint32_t)get_us_clock();
+}
+
+static int next_frame_ms = 0; // from the last lvgl_port_refresh()
 
 enum { HELP_LINE_HELP, HELP_LINE_WARNING, HELP_LINE_HELP2 };
 
@@ -196,13 +226,23 @@ static void build_ui(void)
     ui.body = create_box(ui.screen, THEME_BG);
     lv_obj_set_size(ui.body, 720, ROW_H * ROWS_MAX);
     lv_obj_set_pos(ui.body, 0, TOPBAR_H);
+
+    // Selection bar: one box behind the (transparent) rows, so it can
+    // slide between them; see update_highlight()
+    ui.highlight = create_box(ui.body, THEME_ROW_SEL);
+    lv_obj_set_size(ui.highlight, 704, ROW_H - 4);
+    lv_obj_set_x(ui.highlight, 8);
+    lv_obj_set_style_radius(ui.highlight, 8, LV_PART_MAIN);
+    lv_obj_set_hidden(ui.highlight, true);
+    ui.highlight_y = -1;
+
     for (int i = 0; i < ROWS_MAX; i++)
     {
         struct menu_row *row = &ui.rows[i];
         row->obj = create_box(ui.body, THEME_BG);
+        lv_obj_set_style_bg_opa(row->obj, LV_OPA_TRANSP, LV_PART_MAIN);
         lv_obj_set_size(row->obj, 704, ROW_H - 4);
         lv_obj_set_pos(row->obj, 8, i * ROW_H + 2);
-        lv_obj_set_style_radius(row->obj, 8, LV_PART_MAIN);
 
         // Flex row: indicator, name, value, rinfo, submenu arrow.
         // Everything is one line; the name takes the space left and
@@ -356,23 +396,18 @@ static int set_help_line(int line, const char *text, uint32_t rgb)
 {
     set_text_colour_if_changed(ui.help_lines[line], rgb);
     set_hidden(ui.help_lines[line], text[0] == '\0');
-    return set_text_if_changed(ui.help_lines[line], text);
+    int changed = set_text_if_changed(ui.help_lines[line], text);
+    ui.help_changed |= changed; // scroll_help() restarts from the top
+    return changed;
 }
 
-// Line offset (in lines) of the help text at time t (ms since the text
-// changed), for n_extra lines that don't fit: hold at the top, step
-// down a line at a time, hold at the bottom, step back up, repeat.
-static int help_scroll_lines(int t, int n_extra)
+static void anim_set_y(void *obj, int32_t y)
 {
-    int half = HELP_HOLD_MS + n_extra * HELP_STEP_MS;
-    t %= 2 * half;
-    if (t < half)
-        return t < HELP_HOLD_MS ? 0 : MIN(n_extra, (t - HELP_HOLD_MS) / HELP_STEP_MS + 1);
-    t -= half;
-    return t < HELP_HOLD_MS ? n_extra : MAX(0, n_extra - ((t - HELP_HOLD_MS) / HELP_STEP_MS + 1));
+    lv_obj_set_y(obj, y);
 }
 
-// Scroll the help column if it's taller than the visible window.
+// Scroll the help column if it's taller than the visible window: an
+// endless animation, set up again only when the text or sizes change.
 // The window ends above AUDIO_METERS_Y when the meters are drawn.
 static void scroll_help(struct menu_view_state *state)
 {
@@ -385,15 +420,59 @@ static void scroll_help(struct menu_view_state *state)
 
     lv_obj_update_layout(ui.help_inner);
     int32_t extra_h = lv_obj_get_height(ui.help_inner) - view_h;
-    int32_t y = 0;
-    if (extra_h > 0)
+    if (!ui.help_changed && view_h == ui.help_view_h && extra_h == ui.help_extra_h)
+        return; // keep the running animation, if any
+    ui.help_changed = 0;
+    ui.help_view_h = view_h;
+    ui.help_extra_h = extra_h;
+
+    lv_anim_delete(ui.help_inner, anim_set_y);
+    lv_obj_set_y(ui.help_inner, 0); // new text starts at the top
+    if (extra_h <= 0)
+        return;
+
+    uint32_t scroll_ms = extra_h * 1000 / HELP_SCROLL_PX_S;
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, ui.help_inner);
+    lv_anim_set_exec_cb(&a, anim_set_y);
+    lv_anim_set_values(&a, 0, -extra_h);
+    lv_anim_set_delay(&a, HELP_HOLD_MS);
+    lv_anim_set_duration(&a, scroll_ms);
+    lv_anim_set_reverse_delay(&a, HELP_HOLD_MS);
+    lv_anim_set_reverse_duration(&a, scroll_ms);
+    lv_anim_set_repeat_delay(&a, HELP_HOLD_MS);
+    lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
+    lv_anim_start(&a);
+}
+
+// Slide the selection bar to row_i (-1: no selection, hide it).
+// Jumps instead when it wasn't shown, or the list scrolled under it.
+static void update_highlight(int row_i, int jump)
+{
+    int32_t y = row_i < 0 ? -1 : row_i * ROW_H + 2;
+    if (y == ui.highlight_y)
+        return;
+    lv_anim_delete(ui.highlight, anim_set_y);
+    set_hidden(ui.highlight, y < 0);
+    if (y < 0 || ui.highlight_y < 0 || jump)
     {
-        int n_extra = (extra_h + line_h - 1) / line_h;
-        int lines = help_scroll_lines(get_ms_clock() - ui.help_t0, n_extra);
-        y = -MIN(lines * line_h, extra_h);
+        if (y >= 0)
+            lv_obj_set_y(ui.highlight, y);
+        ui.highlight_y = y;
+        return;
     }
-    if (lv_obj_get_y(ui.help_inner) != y)
-        lv_obj_set_y(ui.help_inner, y);
+
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, ui.highlight);
+    lv_anim_set_exec_cb(&a, anim_set_y);
+    lv_anim_set_values(&a, lv_obj_get_y(ui.highlight), y);
+    lv_anim_set_duration(&a, HIGHLIGHT_MS);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_start(&a);
+    ui.highlight_y = y;
 }
 
 // Same text and colours as classic (see menu.c display help): help,
@@ -414,12 +493,9 @@ static void update_help(struct menu_view_state *state, struct menu_entry *entry,
     else if (info->warning_level == MENU_WARN_NOT_WORKING)
         warn = THEME_ACCENT;
 
-    int changed = 0;
-    changed |= set_help_line(HELP_LINE_HELP, help1, THEME_TEXT_DIM);
-    changed |= set_help_line(HELP_LINE_WARNING, info->warning, warn);
-    changed |= set_help_line(HELP_LINE_HELP2, help2, THEME_TEXT_DIM);
-    if (changed)
-        ui.help_t0 = get_ms_clock(); // new text starts at the top
+    set_help_line(HELP_LINE_HELP, help1, THEME_TEXT_DIM);
+    set_help_line(HELP_LINE_WARNING, info->warning, warn);
+    set_help_line(HELP_LINE_HELP2, help2, THEME_TEXT_DIM);
 }
 
 // Pick list for the selected entry in edit mode, placed so the
@@ -513,7 +589,6 @@ static int update_rows(struct menu_view_state *state)
 
         struct menu_row *row = &ui.rows[row_i++];
         set_hidden(row->obj, 0);
-        set_bg_if_changed(row->obj, e->selected ? THEME_ROW_SEL : THEME_BG);
         set_bg_if_changed(row->indicator, indicator_colour(&info));
         set_text_if_changed(row->name, info.name);
 
@@ -554,15 +629,76 @@ static int update_rows(struct menu_view_state *state)
         for (int line = 0; line < COUNT(ui.help_lines); line++)
             set_help_line(line, "", THEME_TEXT_DIM);
     }
+
+    // Slide the bar only when moving within the same view; if the
+    // menu changed or the list scrolled, the rows moved under it.
+    static struct menu *last_menu = NULL;
+    static int last_first = -1;
+    int jump = (menu != last_menu || first != last_first);
+    last_menu = menu;
+    last_first = first;
+    update_highlight(sel_entry != NULL ? sel_row : -1, jump);
+
     scroll_help(state);
     update_pick(state, sel_entry, sel_row);
     return 0;
 }
 
+static void stats_add(int kind, uint32_t t0_us)
+{
+    uint32_t us = now_us() - t0_us;
+    stats.count[kind]++;
+    stats.total_us[kind] += us;
+    stats.max_us[kind] = MAX(stats.max_us[kind], us);
+    stats.px[kind] += lvgl_port_take_flushed_px();
+}
+
+// One line per menu session in STATS_LOG, e.g.
+// "12345 ms open, cpu 3.1%: full 2 x 41.2 ms (max 60.1) 345600 px; ..."
+// Called from menu_task with a copy of the stats, outside our lock.
+static void stats_write(uint32_t end_us)
+{
+    static const char *names[STATS_KINDS] = { "full", "update", "anim" };
+    char line[320];
+    uint32_t open_ms = MAX((end_us - stats.open_us) / 1000, 1);
+    uint32_t busy_us = 0;
+    for (int k = 0; k < STATS_KINDS; k++)
+        busy_us += stats.total_us[k];
+    // permille of CPU time, from busy us / open ms
+    uint32_t permille = busy_us / open_ms;
+    // ML's snprintf has no %u; values here fit in an int
+    int len = snprintf(line, sizeof(line), "%d ms open, cpu %d.%d%%:",
+                       (int)open_ms,
+                       (int)(permille / 10), (int)(permille % 10));
+    for (int k = 0; k < STATS_KINDS; k++)
+    {
+        uint32_t n = MAX(stats.count[k], 1);
+        uint32_t avg_us = stats.total_us[k] / n;
+        len += snprintf(line + len, sizeof(line) - len,
+                        " %s %d x %d.%d ms (max %d.%d) %d px;",
+                        names[k], (int)stats.count[k],
+                        (int)(avg_us / 1000), (int)(avg_us / 100 % 10),
+                        (int)(stats.max_us[k] / 1000), (int)(stats.max_us[k] / 100 % 10),
+                        (int)(stats.px[k] / n));
+    }
+    len += snprintf(line + len, sizeof(line) - len, "\n");
+
+    FILE *f = FIO_CreateFileOrAppend(STATS_LOG);
+    if (f == NULL)
+        return;
+    FIO_WriteFile(f, line, len);
+    FIO_CloseFile(f);
+}
+
 static int lvgl_ui_open(void)
 {
     // menu_task context: just note it, redraw() does the work
+    take_semaphore(lvgl_ui_sem, 0);
+    memset(&stats, 0, sizeof(stats));
+    stats.open_us = now_us();
     display_wanted = 1;
+    next_frame_ms = 0;
+    give_semaphore(lvgl_ui_sem);
     return 0;
 }
 
@@ -570,12 +706,20 @@ static void lvgl_ui_close(void)
 {
     take_semaphore(lvgl_ui_sem, 0);
     display_wanted = 0;
+    next_frame_ms = 0;
     lvgl_port_display_stop();
+    int frames = stats.count[STATS_FULL] + stats.count[STATS_UPDATE];
     give_semaphore(lvgl_ui_sem);
+
+    // file IO after releasing the lock; menu_redraw_task won't touch
+    // the stats again until the next open()
+    if (frames > 0)
+        stats_write(now_us());
 }
 
 static int lvgl_ui_redraw(int full_redraw)
 {
+    uint32_t t0 = now_us();
     struct menu_view_state state;
     menu_get_view_state(&state);
 
@@ -585,6 +729,7 @@ static int lvgl_ui_redraw(int full_redraw)
 
     int rc = 1;
     take_semaphore(lvgl_ui_sem, 0);
+    next_frame_ms = 0;
     if (!display_wanted)
         goto out;
     if (lvgl_port_init() != 0)
@@ -594,16 +739,42 @@ static int lvgl_ui_redraw(int full_redraw)
     if (lvgl_port_display_start() != 0)
         goto out;
     if (full_redraw)
+    {
         lvgl_port_invalidate_all();
+        ui.highlight_y = -1; // nothing to slide from
+    }
 
     update_tabs(&state);
     if (update_rows(&state) != 0)
         goto out; // classic draws; core sets full_redraw next time
-    lvgl_port_refresh();
+    next_frame_ms = lvgl_port_refresh();
+    stats_add(full_redraw ? STATS_FULL : STATS_UPDATE, t0);
     rc = 0;
 out:
     give_semaphore(lvgl_ui_sem);
     return rc;
+}
+
+// ms until LVGL wants another frame (animations), 0 for none
+static int lvgl_ui_frame_delay(void)
+{
+    return next_frame_ms;
+}
+
+// Animation frame: no menu updates, just LVGL's timers and rendering
+static int lvgl_ui_animate(void)
+{
+    uint32_t t0 = now_us();
+    take_semaphore(lvgl_ui_sem, 0);
+    next_frame_ms = 0;
+    if (display_wanted && ui.built)
+    {
+        next_frame_ms = lvgl_port_refresh();
+        stats_add(STATS_ANIM, t0);
+    }
+    int delay = next_frame_ms;
+    give_semaphore(lvgl_ui_sem);
+    return delay;
 }
 
 static struct menu_renderer lvgl_renderer = {
@@ -611,6 +782,8 @@ static struct menu_renderer lvgl_renderer = {
     .open = lvgl_ui_open,
     .close = lvgl_ui_close,
     .redraw = lvgl_ui_redraw,
+    .frame_delay = lvgl_ui_frame_delay,
+    .animate = lvgl_ui_animate,
 };
 
 static unsigned int lvgl_ui_init()
