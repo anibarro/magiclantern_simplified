@@ -419,4 +419,65 @@ int menu_set_str_value_from_script(const char* name, const char* entry_name, cha
 extern void gui_stop_menu( void );
 extern void gui_open_menu( void );
 
+/* Alternative menu renderers.
+ *
+ * menu.c always owns the menu model and navigation: the menu tree,
+ * which entry is selected, submenu / edit mode, and all key handling
+ * (which is cam specific, see gui.h for each cam).  A renderer only
+ * draws that state.  This means a renderer works with every cam and
+ * every existing menu definition, including those from modules,
+ * without knowing about buttons.
+ *
+ * The intended user is the lvgl_ui module, see doc/lvgl_ui/DESIGN.md,
+ * but nothing here is LVGL specific.
+ *
+ * open() and close() are called from menu_task, redraw() from
+ * menu_redraw_task.  Keep open() / close() cheap (set flags) and do
+ * real work in redraw(), so the renderer has a single owning task.
+ *
+ * If redraw() returns non-zero, the classic renderer draws that frame
+ * instead; use this for anything the renderer can't handle yet
+ * (e.g. entries that request custom drawing).
+ */
+struct menu_renderer
+{
+    const char *name;
+    int  (*open)(void);   // called when ML menu is shown; non-zero = refuse, classic is used
+    void (*close)(void);  // called when ML menu is hidden
+    // non-zero = not handled, classic draws this frame.
+    // full_redraw is set when the screen content is not what the
+    // renderer last drew (first frame, or classic drew in between).
+    int  (*redraw)(int full_redraw);
+};
+
+// Only one renderer can be registered.  Returns 0 on success.
+int menu_renderer_register(struct menu_renderer *renderer);
+void menu_renderer_unregister(struct menu_renderer *renderer);
+
+// Read-only snapshot of navigation state, for renderers
+struct menu_view_state
+{
+    struct menu *root;          // first top level menu, follow ->next
+    struct menu *selected_menu; // the top level menu (tab) that is selected
+    struct menu *submenu;       // NULL if no submenu is open
+    int submenu_level;
+    int edit_mode;
+    int lv_transparent_mode;
+    int junkie;              // junkie menu mode
+    int help_active;
+    int customize_mode;
+};
+void menu_get_view_state(struct menu_view_state *state);
+
+// Fills info as the classic renderer would see it, including
+// calling entry->update().  info must point to caller storage,
+// but the strings it points to are static inside menu.c and are
+// overwritten by the next call: copy what you need.
+// Only valid from within menu_renderer redraw().
+void menu_get_entry_display_info(struct menu_entry *entry,
+                                 struct menu_display_info *info);
+
+// Is the entry visible in the current mode (hidden, advanced, etc)?
+int menu_entry_is_visible(struct menu_entry *entry);
+
 #endif

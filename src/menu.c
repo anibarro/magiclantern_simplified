@@ -4726,11 +4726,116 @@ static void menu_make_sure_selection_is_valid()
 
 CONFIG_INT("menu.upside.down", menu_upside_down, 0);
 
+// Alternative renderer support, see struct menu_renderer in menu.h
+static struct menu_renderer *menu_renderer = NULL;
+static int menu_renderer_refused = 0; // open() failed, use classic until next open
+static int menu_renderer_drew_last = 0; // did the renderer draw the previous frame?
+
+int menu_renderer_register(struct menu_renderer *renderer)
+{
+    if (renderer == NULL || renderer->redraw == NULL)
+        return -1;
+    if (menu_renderer != NULL)
+        return -1; // only one at a time; we don't expect more than one to exist
+    menu_renderer_refused = 0;
+    menu_renderer = renderer;
+    return 0;
+}
+
+void menu_renderer_unregister(struct menu_renderer *renderer)
+{
+    if (menu_renderer == renderer)
+        menu_renderer = NULL;
+}
+
+static void menu_renderer_open()
+{
+    menu_renderer_refused = 0;
+    menu_renderer_drew_last = 0;
+    if (menu_renderer == NULL || menu_renderer->open == NULL)
+        return;
+    if (menu_renderer->open() != 0)
+        menu_renderer_refused = 1;
+}
+
+static void menu_renderer_close()
+{
+    if (menu_renderer == NULL || menu_renderer->close == NULL)
+        return;
+    if (!menu_renderer_refused)
+        menu_renderer->close();
+}
+
+// Returns 1 if an alternative renderer drew this frame.
+// drew_last: did it draw the previous frame?  If not, the screen holds
+// something else and the renderer must redraw everything.
+//
+// Transparent mode (LV behind the menu, used for ISO, WB etc) and
+// customize mode stay classic for now, they mix menu drawing with
+// overlays in ways that need more thought.
+//
+// Upside down and external monitors are handled by the classic
+// DOUBLE_BUFFERING copy (bmp_flip(), bmp_zoom()), which renderers skip.
+static int menu_renderer_draws_frame(int drew_last)
+{
+    int drew = 0;
+    if (menu_renderer == NULL || menu_renderer_refused)
+        goto out;
+    if (menu_lv_transparent_mode || customize_mode)
+        goto out;
+    if (menu_upside_down || EXT_MONITOR_CONNECTED)
+        goto out;
+    drew = menu_renderer->redraw(!drew_last) == 0;
+out:
+    menu_renderer_drew_last = drew;
+    return drew;
+}
+
+void menu_get_view_state(struct menu_view_state *state)
+{
+    if (state == NULL)
+        return;
+    state->root = menus;
+    state->selected_menu = get_selected_toplevel_menu();
+    state->submenu = submenu_level ? get_current_submenu() : NULL;
+    state->submenu_level = submenu_level;
+    state->edit_mode = edit_mode;
+    state->lv_transparent_mode = menu_lv_transparent_mode;
+    state->junkie = junkie_mode;
+    state->help_active = menu_help_active;
+    state->customize_mode = customize_mode;
+}
+
+// Note entry_default_display_info() uses static storage for strings;
+// this is safe because renderers are only called from menu_redraw_task,
+// same as the classic menu drawing code.
+void menu_get_entry_display_info(struct menu_entry *entry,
+                                 struct menu_display_info *info)
+{
+    entry_default_display_info(entry, info);
+    info->x = 0;
+    info->y = 0;
+    info->x_val = 0;
+    info->can_custom_draw = 0; // renderers can't use bmp custom drawing
+    if (entry->update)
+        entry->update(entry, info);
+}
+
+int menu_entry_is_visible(struct menu_entry *entry)
+{
+    return is_visible(entry);
+}
+
 static void
 menu_redraw_do()
 {
     menu_damage = 0;
     //~ g_submenu_width = 720;
+
+    // Whenever we don't let the renderer draw, the screen may change
+    // under it, so it must redraw everything next time.
+    int renderer_drew_last = menu_renderer_drew_last;
+    menu_renderer_drew_last = 0;
 
     if (!DISPLAY_IS_ON)
         return;
@@ -4746,6 +4851,12 @@ menu_redraw_do()
     }
     else
     {
+        // Renderers draw directly to the front buffer: they don't
+        // clear-then-draw, so they don't need DOUBLE_BUFFERING
+        // to avoid flicker.
+        if (menu_renderer_draws_frame(renderer_drew_last))
+            goto renderer_done;
+
         if (!lv)
             menu_lv_transparent_mode = 0;
         if (menu_lv_transparent_mode && edit_mode)
@@ -4858,6 +4969,7 @@ menu_redraw_do()
         lens_display_set_dirty();
     }
     
+renderer_done:
     bmp_on();
 
 #ifdef FEATURE_COLOR_SCHEME  
@@ -5699,6 +5811,7 @@ static void menu_open()
 #if !defined(CONFIG_XF605)
     CancelDateTimer();
 #endif
+    menu_renderer_open();
     menu_redraw_full();
 }
 
@@ -5713,6 +5826,7 @@ static void menu_close()
 
     lens_focus_stop();
     menu_lv_transparent_mode = 0;
+    menu_renderer_close();
     
     close_canon_menu();
     canon_gui_enable_front_buffer(0);
