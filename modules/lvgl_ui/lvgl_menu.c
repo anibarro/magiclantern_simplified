@@ -113,6 +113,7 @@ static struct
     uint32_t heap_peak;      // LVGL heap, peak use since init
     uint32_t heap_total;
     uint32_t l8_unhandled;   // blends not in palette space, should be 0
+    uint32_t overdrawn;      // redraws that found others' pixels over ours
     uint32_t buf_addr;       // draw buffer and BMP VRAM, to see
     uint32_t vram_addr;      // if they are cacheable
     uint32_t count[STATS_KINDS];
@@ -749,6 +750,7 @@ static void stats_add(int kind, uint32_t t0_us)
     stats.flush_us[kind] += port.flush_us;
     stats.lut_us += port.lut_us;
     stats.l8_unhandled += port.l8_unhandled;
+    stats.overdrawn += port.overdrawn;
 }
 
 // "12.3" from us, as ms with one decimal; ML's snprintf has no
@@ -780,11 +782,11 @@ static void stats_write(uint32_t end_us)
     // No "%%": Canon's vsnprintf takes an argument for it, which
     // shifts all later ones (ML code passes a dummy 0 instead)
     int len = snprintf(line, sizeof(line),
-                       "%d ms open, cpu %d.%d%s, init %s (lut %s), heap %d / %d, l8 unhandled %d, vram %x, buf %x:",
+                       "%d ms open, cpu %d.%d%s, init %s (lut %s), heap %d / %d, l8 unhandled %d, overdrawn %d, vram %x, buf %x:",
                        (int)open_ms,
                        (int)(permille / 10), (int)(permille % 10), "%",
                        fmt_ms(t[0], stats.init_us), fmt_ms(t[1], stats.lut_us),
-                       (int)stats.heap_peak, (int)stats.heap_total, (int)stats.l8_unhandled,
+                       (int)stats.heap_peak, (int)stats.heap_total, (int)stats.l8_unhandled, (int)stats.overdrawn,
                        (int)stats.vram_addr, (int)stats.buf_addr);
     // libc snprintf returns the untruncated length; keep within line
     len = MIN(len, (int)sizeof(line) - 1);
@@ -865,6 +867,8 @@ static int lvgl_ui_redraw(int full_redraw)
         stats.init_us = now_us() - t_init;
     }
     lvgl_port_set_double_buffered(state.double_buffered);
+    // ML's audio meters draw over the bottom rows on the Audio tab
+    lvgl_port_set_foreign_rows(state.audio_meters ? AUDIO_METERS_Y : 480);
     if (lvgl_port_display_start() != 0)
         goto out;
     stats.vram_addr = (uint32_t)(uintptr_t)bmp_vram();
@@ -877,7 +881,7 @@ static int lvgl_ui_redraw(int full_redraw)
     update_tabs(&state);
     if (update_rows(&state) != 0)
         goto out; // classic draws; core sets full_redraw next time
-    next_frame_ms = lvgl_port_refresh(1); // whole frame: wipes what others drew over us
+    next_frame_ms = lvgl_port_refresh(1); // and check others didn't draw over us
     stats_add(full_redraw ? STATS_FULL : STATS_UPDATE, t0);
     rc = 0;
 out:

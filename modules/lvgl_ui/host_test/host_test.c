@@ -714,6 +714,27 @@ int main(int argc, char **argv)
             printf("FAIL: pixels drawn over the menu not wiped by a redraw\n");
             failures++;
         }
+
+        // Audio meters: their rows are theirs while shown (not wiped),
+        // and ours again, redrawn, once they go
+        view.audio_meters = 1;
+        renderer->redraw(0); // layout changes for the meters
+        memcpy(prev_vram, vram, sizeof(vram));
+        for (int y = 456; y < 480; y++)
+            memset(vram + y * BMPPITCH, 0x05, SCREEN_W);
+        renderer->redraw(0);
+        if (vram[470 * BMPPITCH + 100] != 0x05)
+        {
+            printf("FAIL: audio meters wiped while shown\n");
+            failures++;
+        }
+        view.audio_meters = 0;
+        renderer->redraw(0);
+        if (vram[470 * BMPPITCH + 100] == 0x05)
+        {
+            printf("FAIL: audio meter rows not redrawn after the meters went\n");
+            failures++;
+        }
     }
 
     // help and junkie modes are not handled yet

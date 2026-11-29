@@ -39,10 +39,15 @@ void lvgl_port_invalidate_all(void);
 void lvgl_port_set_double_buffered(int double_buffered);
 
 // Render what changed, now.  Returns ms until LVGL wants the next frame
-// (animations), 0 if nothing is pending.  whole_frame: when double
-// buffered, copy the whole frame to the screen, not just what changed
-// (for menu redraws; wipes what others drew over us).
-int lvgl_port_refresh(int whole_frame);
+// (animations), 0 if nothing is pending.  check_overdraw: when double
+// buffered, also check whether others drew over the visible screen,
+// and if so copy our whole frame again (for menu redraws).
+int lvgl_port_refresh(int check_overdraw);
+
+// Rows from y down are drawn by others (ML's audio meters): not
+// checked for overdraw, not copied by a whole frame copy.  480: none.
+// Moving it down redraws the rows given back.
+void lvgl_port_set_foreign_rows(int y);
 // Work done since the last lvgl_port_take_stats(), for the stats log
 struct lvgl_port_stats
 {
@@ -52,6 +57,7 @@ struct lvgl_port_stats
     uint32_t flush_us;  // copying finished areas to the screen
     uint32_t lut_us;    // palette tables, once, on first init
     uint32_t l8_unhandled; // blends not done in palette space, should be 0
+    uint32_t overdrawn; // others drew over the visible screen, whole frame copied
 };
 void lvgl_port_take_stats(struct lvgl_port_stats *stats);
 

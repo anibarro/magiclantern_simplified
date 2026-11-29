@@ -864,10 +864,17 @@ or flips its frame).
   In direct mode LVGL redraws only what changed in its own frame (the
   idle buffer) and copied only that; anything others drew on the
   visible buffer (ML's audio meters, clears while the menu opens)
-  stayed.  Classic copies the whole screen each redraw.  Now menu
-  redraws copy the whole frame too (~11-16 ms on EOS M); animation
-  frames still copy only what changed.  Host test checks it.  On
-  Digic 6+ (no idle buffer) the same problem would remain: TODO.
+  stayed.  Who draws there: Canon, because `menu_redraw_flood()`
+  (right after opening) re-enables Canon's front buffer on each pass
+  and leaves it enabled; classic hides that by repainting the whole
+  screen on every redraw.  Fix, without repainting: each menu redraw
+  compares a 16 x 16 grid of the visible buffer with our frame and
+  copies the whole frame only when they differ (`overdrawn` in the
+  stats log counts it); the audio meter rows are left out of the check
+  while the meters are shown, and redrawn once when they go.  Host test
+  covers both.  (A first fix copied the whole frame on every redraw,
+  ~11-16 ms each: dropped.)  On Digic 6+ (no idle buffer) overdraw is
+  not detected: TODO.
 - ML's symbol codes 0x7F-0x9F (`SYM_*`: degree, micro, times,
   warning...) are not UTF-8; LVGL showed placeholder boxes.  They are
   now mapped to glyphs the font has (degree, bullet, warning and play
