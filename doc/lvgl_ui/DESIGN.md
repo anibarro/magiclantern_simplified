@@ -604,3 +604,102 @@ Run the same key sequence with and without `LVGL_UI.EN` and compare.
    copies through an LVGL draw unit; NEON blending needs an ARMv7
    module build.
 7. Vendor LVGL, human rewrite / review per LLM policy, PR to dev.
+
+## 8. Goal revised: LVGL as the whole ML UI
+
+Ultimate goal (user, 2026-11-29): LVGL replaces all of ML's UI, not
+only the menu.  That changes the memory accounting: what counts is
+the whole UI stack, and LVGL must not duplicate anything ML keeps.
+
+### 8.1 What ML's UI costs today (EOS M build, ARM)
+
+| part | size | notes |
+|---|---|---|
+| menu drawing in menu.c | ~7 kB | `menu_display`, icons, selection bar, scroll bar, help lines, parts of `menu_redraw_do`; the other ~35 kB of menu.o is model, editing, keys, and stays |
+| menuhelp.c | 2.4 kB | help browser |
+| text / bitmap stack | ~22 kB | bmp.o 7.2 kB code + 4.4 kB bss, rbf_font.o 4.1, font_direct 1.1, chdk-gui_draw 0.9, ico.o 3.4 (icons) |
+| info bars, notify, console | ~25 kB | flexinfo 6 kB code + 9.5 kB bss, lvinfo 3.9, notify_box 0.8, console 3.9 |
+| RBF fonts in RAM | ~55 kB | term12 1.8, term20 5.4, argnor23 12 (1100D: arghlf22 11.5), argnor28 14.6, argnor32 20.7; loaded at boot |
+| Digic 6+ only: indexed OSD buffer | 518 kB | `bmp_vram_indexed`, 960x540, `malloc` in bmp.c, converted to RGBA up to 20x/s by `refresh_yuv_from_rgb()` |
+
+So about 110 kB on Digic 4 / 5, plus 518 kB on Digic 6+.
+
+The fonts are not menu-only: every size has many users outside menu.c
+(FONT_MED 369 uses in 69 files, FONT_LARGE 206 in 49, even FONT_MED_LARGE
+is used by the LV info bars, Lua, module list, movtweaks).  Replacing
+only the menu frees no font.  Montserrat in the module is pure
+duplication.
+
+Not UI in this sense, and they stay direct-to-VRAM whatever happens:
+raster tools that compute pixels (zebras, peaking, false colour,
+histogram / waveform / vectorscope plots, cropmarks, ghost; zebra.o
+alone is 43 kB).  LVGL is not meant for per-pixel overlays, and an
+LVGL canvas would cost a buffer.  LVGL owns widgets and text; raster
+tools keep drawing into the same 8-bit buffer as today.
+
+### 8.2 Consequences for the design
+
+- One font set for everything.  Either LVGL reads ML's RBF fonts
+  through an LVGL font driver (zero extra font RAM, today's look, the
+  per-cam choice in `_load_fonts()` carries over, `bmp_printf()` /
+  Lua / modules unchanged), or RBF is replaced by LVGL fonts loaded
+  from card (`lv_binfont`): 1 bpp costs about the same RAM as RBF,
+  2 bpp (anti-aliased) about 2x, 4 bpp about 4x, and `bmp_printf()`
+  must then be reimplemented on them.  Start with the RBF driver.
+- No RGB565 draw buffer.  LVGL can render 8 bit L8, and its RGB to L8
+  conversion maps gray `v` to exactly `v` (77 + 151 + 28 = 256,
+  `lv_color_luminance()`), so a theme colour given as gray(i) renders
+  as ML palette index i.  Full-opacity fills and 1 bpp glyphs copy the
+  value as is.  Only partial-opacity pixels (anti-aliased edges,
+  translucent fills) would mix indices; LVGL lets us replace exactly
+  those blends (`LV_USE_DRAW_SW_ASM` = `LV_DRAW_SW_ASM_CUSTOM`, macros
+  `LV_DRAW_SW_COLOR_BLEND_TO_L8_WITH_MASK` etc.) with a palette-aware
+  mix: index -> RGB (1 kB table), mix, RGB444 -> index (the 4 kB table
+  we already have).  With direct render mode and the BMP pitch as
+  stride (`lv_display_set_buffers_with_stride()`), LVGL draws straight
+  into `bmp_vram()`: no 69 kB buffer, no flush conversion (~13 ms per
+  key press on EOS M), same path on Digic 4 / 5 (Canon BMP) and 6+
+  (ML's indexed buffer).  Unknowns: layers (widget opacity, transforms)
+  would need L8 image blends too, so avoid them; tearing as classic
+  (could use Canon's idle buffer on Digic 4 / 5).
+- In core, not a module, once it is the whole UI: needed from boot,
+  one LVGL instance and heap for all screens.  Check autoexec.bin
+  size / load area limits per cam first (low-mem 1100D especially).
+  Core is ARM today; Thumb for LVGL objects in core would need the
+  interworking care of 5.1.
+- Layout from font metrics, not fixed pixels.  With the cam's font
+  choice (1100D: `CONFIG_LOW_RESOLUTION_DISPLAY` already picks
+  arghlf22) the UI then scales to 320x240-class LCDs by itself.
+- Animations stay a compile-time option: ~4 kB code, CPU only while
+  something moves.
+- Digic 6+ later: LVGL could render ARGB8888 straight into Canon's
+  RGBA layer, and the 518 kB indexed buffer could go once the raster
+  tools also draw RGBA.  That is the one place the full replacement
+  can save memory overall.
+
+### 8.3 Estimated cost, Digic 4 / 5
+
+| | today's ML UI | LVGL, as on this branch | LVGL, lean (8.2) |
+|---|---|---|---|
+| code + const | ~55 kB | +212 kB ARM / +147 Thumb (incl. 22 kB font) | ~150-165 kB ARM / ~105-115 Thumb, replacing ~30-40 kB of ML UI code |
+| fonts | 55 kB | 55 + 22 kB | 55 kB (shared) |
+| buffers | none | 69 kB while drawing | none (palette tables 5 kB) |
+| heap | - | 64 kB | sized from the cam log, ~40 kB guess |
+| net vs today | - | ~+350 kB with menu open | ~+150 kB ARM / ~+100 kB Thumb |
+
+Lean savings that are estimates until built: no RGB565 blend code
+(~4 kB), no Montserrat (22 kB), rounded corners optional (~18 kB),
+no default theme (~7 kB).
+
+### 8.4 Next steps, in order, each reporting its memory cost
+
+1. Host test prototype of 8-bit indexed direct rendering: compare
+   pixels with the RGB565 path, check every blend LVGL uses goes
+   through our hooks.  No cam needed.
+2. LVGL font driver over ML's RBF fonts; drop Montserrat.
+3. Layout from font metrics; host test with 1100D fonts, 320x240
+   simulation.
+4. Heap size from the cam log.
+5. Then plan the move into core (`CONFIG_LVGL_UI`, per cam), the
+   `bmp_printf()` / info bar / notify box migration, and what stays
+   direct-to-VRAM.
