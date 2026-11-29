@@ -3,6 +3,7 @@
 #define _dryos_h_
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,5 +18,10 @@ int take_semaphore(struct semaphore *sem, int timeout);
 int give_semaphore(struct semaphore *sem);
 
 void DryosDebugMsg(int class, int level, const char *fmt, ...);
+
+// src/fio-ml.h
+FILE *FIO_CreateFileOrAppend(const char *name);
+int FIO_WriteFile(FILE *stream, const void *ptr, size_t count);
+void FIO_CloseFile(FILE *stream);
 
 #endif

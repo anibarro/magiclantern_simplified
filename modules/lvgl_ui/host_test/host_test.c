@@ -26,9 +26,9 @@
 #define SCREEN_W 720
 #define SCREEN_H 480
 
-// Help scroll timing, keep in sync with lvgl_menu.c
+// Animation timing, keep in sync with lvgl_menu.c
 #define HELP_HOLD_MS 2500
-#define HELP_STEP_MS 1200
+#define HIGHLIGHT_MS 120
 
 // Copy of indexed2rgbLUT[] from src/bmp.c, used to write the PPMs
 static const uint32_t ml_lut[80] = {
@@ -70,6 +70,34 @@ int get_ms_clock(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+}
+
+uint64_t get_us_clock(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+// The module's stats log goes to <out dir>/LVGL_UI.LOG
+static const char *out_dir = ".";
+
+FILE *FIO_CreateFileOrAppend(const char *name)
+{
+    char path[512];
+    const char *base = strrchr(name, '/');
+    snprintf(path, sizeof(path), "%s/%s", out_dir, base ? base + 1 : name);
+    return fopen(path, "ab");
+}
+
+int FIO_WriteFile(FILE *stream, const void *ptr, size_t count)
+{
+    return fwrite(ptr, 1, count, stream);
+}
+
+void FIO_CloseFile(FILE *stream)
+{
+    fclose(stream);
 }
 
 struct semaphore { int count; };
@@ -504,11 +532,29 @@ static int frame(const char *dir, const char *name, int full_redraw,
     return rc;
 }
 
+// An animation frame, as menu_redraw_task calls it when the wait
+// from frame_delay() runs out with no redraw pending
+static void anim_frame(const char *dir, const char *name)
+{
+    memcpy(prev_vram, vram, sizeof(vram));
+    double t0 = now_ms();
+    int next = renderer->animate();
+    double t1 = now_ms();
+    int changed = 0;
+    for (size_t i = 0; i < sizeof(vram); i++)
+        changed += (vram[i] != prev_vram[i]);
+    printf("%-22s anim, next %4d ms  %7.3f ms  %6d px changed\n",
+           name, next, t1 - t0, changed);
+    check_palette(name);
+    save_ppm(dir, name);
+}
+
 extern host_module_info_t host_module_info;
 
 int main(int argc, char **argv)
 {
     const char *dir = argc > 1 ? argv[1] : ".";
+    out_dir = dir;
 
     // 0xee marks "never written"; it's not a valid index for us
     memset(vram, 0xee, sizeof(vram));
@@ -581,13 +627,33 @@ int main(int argc, char **argv)
     m_expo->infos[2].warning = "Shutter speed is automatic - cannot adjust manually.";
     fake_ms = 100000;
     frame(dir, "13d_help_scroll_0s", 0, 0);     // text changed: top
-    fake_ms = 100000 + HELP_HOLD_MS + 100;
-    frame(dir, "13e_help_scroll_down", 0, 0);   // one line down
-    fake_ms = 100000 + HELP_HOLD_MS + 20 * HELP_STEP_MS;
-    frame(dir, "13f_help_scroll_bottom", 0, 0); // held at the bottom
-    fake_ms = -1;
+    if (renderer->frame_delay() <= 0)
+    {
+        printf("FAIL: help scroll: no animation frame requested\n");
+        failures++;
+    }
+    fake_ms += HELP_HOLD_MS + 500;
+    anim_frame(dir, "13e_help_scroll_mid");     // part way down
+    fake_ms += 10000;
+    anim_frame(dir, "13f_help_scroll_bottom");  // held at the bottom
     m_expo->infos[2].warning_level = MENU_WARN_NONE;
     m_expo->infos[2].warning = NULL;
+
+    // selection bar slides between rows, then animations stop
+    select_entry(m_expo, 0);
+    frame(dir, "13f2_fits_again", 0, 0);
+    select_entry(m_expo, 1);
+    frame(dir, "13f3_slide_start", 0, 0);
+    fake_ms += HIGHLIGHT_MS / 2;
+    anim_frame(dir, "13f4_slide_mid");
+    fake_ms += HIGHLIGHT_MS;
+    anim_frame(dir, "13f5_slide_end");
+    if (renderer->frame_delay() > 0)
+    {
+        printf("FAIL: still asking for frames with nothing animating\n");
+        failures++;
+    }
+    fake_ms = -1;
     select_entry(m_expo, 0);
 
     // pick lists in edit mode: short one, and a long one (windowed)
@@ -638,6 +704,23 @@ int main(int argc, char **argv)
     set_view(m_overlay, NULL, 0);
     frame(dir, "17_reopened", 1, 0);
     renderer->close();
+
+    // close() appends one stats line per menu session
+    char log_path[512];
+    snprintf(log_path, sizeof(log_path), "%s/LVGL_UI.LOG", dir);
+    FILE *log = fopen(log_path, "r");
+    if (log == NULL)
+    {
+        printf("FAIL: no stats log written\n");
+        failures++;
+    }
+    else
+    {
+        char line[400];
+        while (fgets(line, sizeof(line), log))
+            printf("log: %s", line);
+        fclose(log);
+    }
 
     if (asserts_seen)
     {

@@ -5,5 +5,6 @@
 #include <stdint.h>
 
 int get_ms_clock(void);
+uint64_t get_us_clock(void);
 
 #endif
