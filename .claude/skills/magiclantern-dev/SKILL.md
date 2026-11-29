@@ -87,6 +87,12 @@ old code in the tree, follow these: much old code predates them.
   and friends (FATAL_WARNINGS default).  New code must add no warnings,
   on gcc 12+ and for both ARMv5 and ARMv7 cams.  Third party code may
   get `-w` locally in its own Makefile rule rather than being patched.
+- `snprintf` / `printf` are Canon's `vsnprintf` from ROM, not libc
+  (src/stdio.c): no floats, no `%u`, and `%%` takes an argument,
+  shifting every later one (existing code passes a dummy `0` for it;
+  seen on EOS M in qemu).  Don't trust its return value to be within
+  the buffer (libc returns the untruncated length): clamp before using
+  it as an offset.
 
 ## 3. Comments
 
