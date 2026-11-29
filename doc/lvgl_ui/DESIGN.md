@@ -244,7 +244,7 @@ without changing the menu API for existing users:
 cd modules/lvgl_ui
 ./fetch_lvgl.sh          # clones LVGL v9.6.0 into ./lvgl (gitignored)
 make                     # ARM, 217 kB
-make LVGL_UI_THUMB=y     # Thumb, 149 kB, see risks
+make LVGL_UI_THUMB=y     # Thumb, 150 kB, see 5.1
 ```
 
 Then copy `build/lvgl_ui.mo` to `ML/modules/` on the card and enable
@@ -255,8 +255,91 @@ this is experimental.  For merge, vendor a trimmed copy (only `src/`,
 `include/`, `lvgl.h`, licence), like `tcc/`, so builds stay offline and
 not tied to GitHub.
 
+### 5.1 ARM or Thumb build
 
-### 5.1 Host test (no cam, no qemu)
+The CPU in every ML cam can run two instruction sets, and switch
+between them at run time:
+
+- **ARM**: 32 bit instructions.  16 registers, conditional execution,
+  shifts folded into other instructions.  Bigger code, usually
+  faster.
+- **Thumb**: 16 bit instructions (Thumb-1).  Mostly r0-r7, few
+  conditions, so a task often takes more instructions, but the code
+  is about 30% smaller.  ARMv7 adds Thumb-2, which mixes 16 and 32
+  bit instructions and is almost as fast as ARM.
+
+The CPU knows which one it is running from bit 0 of the address it
+jumps to: odd is Thumb, even is ARM.  `BX`, `BLX` and loading PC
+from memory (`LDM` / `POP {pc}`) switch state; on ARMv5,
+`MOV PC, LR` does not.  Calling between the two correctly is called
+interworking.
+
+| cams                         | CPU arch | can run              | ML core built as |
+|------------------------------|----------|----------------------|------------------|
+| Digic 4, 5 (550D, 5D3, EOS M) | ARMv5TE  | ARM, Thumb-1         | ARM              |
+| Digic 6+ (80D, 200D, M50, R)  | ARMv7    | ARM, Thumb-1, Thumb-2 | Thumb-2          |
+
+Modules are built once, for ARMv5TE, so one `.mo` runs on all cams.
+That limits a module to ARM or Thumb-1; ARMv7 runs both unchanged.
+A Thumb-2 build would need a second `.mo` for Digic 6+, against the
+one-module-for-all-cams rule.
+
+**Why it matters for lvgl_ui.**  LVGL is big, and module code stays
+in RAM while the module is loaded:
+
+| build                    | code   |
+|--------------------------|--------|
+| `make` (ARM, default)    | 217 kB |
+| `make LVGL_UI_THUMB=y`   | 150 kB |
+
+The 67 kB saved is about a quarter of what the module needs with
+the menu open (code, 64 kB LVGL heap, 69 kB draw buffer), which may
+decide whether it fits on low memory cams.  The cost is speed on
+Digic 4 / 5: the hot paths are LVGL's pixel blending and
+`flush_cb()`.  Not measured yet; qemu timing is meaningless, it
+needs a physical cam.
+
+**Which to use.**  ARM is the default: it is how every other module
+is built, and it is the faster one.  Use Thumb when memory matters
+more.  Thumb needed core and TCC fixes for ARMv5 interworking (risk 2
+in section 6); it works in qemu (EOS M), but hasn't run on a
+physical cam yet.
+
+**What the Thumb build does differently** (`modules/lvgl_ui/Makefile`):
+
+- compiles with `-mthumb -mthumb-interwork`;
+- links the toolchain's Thumb libgcc, for helpers Thumb-1 code calls
+  (`__gnu_thumb1_case_*` for switch tables, 64 bit multiply and
+  divide) that core doesn't export;
+- links the toolchain's Thumb newlib, so the module's own `strlen`,
+  `memcpy` etc. don't depend on core's libc;
+- strips the `.ARM.exidx` / `.extab` unwind tables those libraries
+  bring, which TCC can't load.
+
+**Switching between them**: the build doesn't notice the flag
+changing, so clean first:
+
+```
+make clean && make LVGL_UI_THUMB=y   # Thumb
+make clean && make                   # back to ARM
+```
+
+**Telling them apart**: Thumb function symbols have bit 0 set.
+
+```
+arm-none-eabi-nm build/lvgl_ui.mo | grep ' lvgl_ui_init'
+00000001 t lvgl_ui_init     # Thumb
+00000000 t lvgl_ui_init     # ARM
+```
+
+**Possible later: mixed.**  Interworking works now, so the few
+speed-critical files (LVGL's software blending, `lvgl_port.c`) could
+be built ARM and the rest of LVGL, most of the code and rarely run,
+Thumb.  That keeps most of the size saving and little of the speed
+cost.  Decide after timing both builds on a Digic 4 / 5 cam.
+
+
+### 5.2 Host test (no cam, no qemu)
 
 `modules/lvgl_ui/host_test/` builds the module and LVGL for the PC,
 against stubbed ML headers and a fake `menu.c` with an ML-like menu
@@ -271,7 +354,7 @@ cd modules/lvgl_ui/host_test
 make && ./build/host_test out    # PASS / FAILED, PPMs in out/
 ```
 
-### 5.2 qemu (EOS M, Digic 5)
+### 5.3 qemu (EOS M, Digic 5)
 
 Upstream qemu-eos (`reticulatedpines/qemu-eos`, branch
 `qemu-eos-v4.2.1`) emulates the EOS M GUI with these extras:
@@ -372,7 +455,7 @@ Run the same key sequence with and without `LVGL_UI.EN` and compare.
    list view.  Builds for all cams; module builds ARM and Thumb.
 2. qemu bring-up on one Digic 4 and one Digic 6+ cam; timing; fix
    what breaks.  Decide ARM vs Thumb.  Done on EOS M (Digic 5) only,
-   see 5.2 and risk 1; Digic 4 / 6+ need ROMs with working GUI
+   see 5.3 and risk 1; Digic 4 / 6+ need ROMs with working GUI
    emulation.  Thumb works after core / TCC fixes (risk 2); ARM stays
    default until a physical cam test.
 3. Physical cam test (one D4/5 and one D6+), battery of menus,
