@@ -853,6 +853,68 @@ the first-run warning; menus with `CUSTOM_DRAW_THIS_MENU` (e.g.
 file_man); HDMI / RCA output and the upside-down menu (classic scales
 or flips its frame).
 
+**Fixed after the first L8 cam use (2026-11-29):**
+- The row indicator was yellow for entries with an advice warning
+  (e.g. livecomp's Dark frame ON) and red when not working.  Classic
+  keeps the on / off icon and shows advice only as yellow help text;
+  it dims "not working" icons.  The indicator now does the same
+  (green / gray, dim green when on but not working).
+- After the first open, the screen stayed empty (with the audio
+  meters) until a tab change, and meter remnants stayed at the bottom.
+  In direct mode LVGL redraws only what changed in its own frame (the
+  idle buffer) and copied only that; anything others drew on the
+  visible buffer (ML's audio meters, clears while the menu opens)
+  stayed.  Classic copies the whole screen each redraw.  Now menu
+  redraws copy the whole frame too (~11-16 ms on EOS M); animation
+  frames still copy only what changed.  Host test checks it.  On
+  Digic 6+ (no idle buffer) the same problem would remain: TODO.
+- ML's symbol codes 0x7F-0x9F (`SYM_*`: degree, micro, times,
+  warning...) are not UTF-8; LVGL showed placeholder boxes.  They are
+  now mapped to glyphs the font has (degree, bullet, warning and play
+  icons) or plain text (micro as "u" for now).
+
+### 8.8 LVGL fonts for all of ML, instead of RBF?
+
+Possible, and not more RAM than today, if the fonts are made for ML
+instead of LVGL's stock ones.  Measured (ARM objects, 4 bpp, LVGL's
+stock Montserrat: ASCII plus ~60 FontAwesome icons of which we use
+one or two):
+
+| font | whole file | ASCII glyph bitmaps |
+|---|---|---|
+| Montserrat 12 | 11.2 kB | 2.7 kB |
+| Montserrat 20 | 21.3 kB | 6.5 kB |
+| Montserrat 24 | 28.0 kB | 9.2 kB |
+| Montserrat 28 | 36.4 kB | 12.4 kB |
+| Montserrat 32 | 44.8 kB | 15.7 kB |
+| unscii 16 (1 bpp, monospace) | 2.5 kB | 1.7 kB |
+
+ML's five RBF fonts are ~55 kB (1 bpp, but fixed size cells for 256
+codes; argnor32 alone is 20.7 kB).  The same five sizes as LVGL fonts
+with only what ML uses (ASCII, Latin-1 if wanted, the ~25 `SYM_*`
+glyphs, a few icons), made with lv_font_conv:
+4 bpp ~60-65 kB, 2 bpp ~35-40 kB (anti-aliased, and our palette blend
+handles it), 1 bpp ~20 kB.  Loaded from the card (`lv_binfont`) they
+cost no autoexec.bin space, only RAM, like RBF today.
+
+What it takes:
+- `bmp_printf()` and friends (hundreds of calls in core, modules and
+  the Lua API) draw with RBF today.  A compatibility layer can render
+  them with LVGL's font engine straight into the 8 bit buffer (glyph
+  bitmap + the palette blend we already have), no widgets needed.
+  Then rbf_font.c, font_direct and the RBF files go.
+- Same nominal sizes and metrics for FONT_SMALL / MED / MED_LARGE /
+  LARGE, or layouts written for RBF widths break.  The two terminal
+  fonts (term12 / term20, FONT_SMALL is used ~90 times) are
+  monospaced; they need a monospaced replacement (e.g. a DejaVu Sans
+  Mono / unscii style font), Montserrat is proportional.
+- The `SYM_*` codes map to Unicode code points in the new fonts.
+- Per cam size choice (1100D, 320x240 class LCD) as `_load_fonts()`
+  does today.
+- Anti-aliased text costs more CPU than RBF bit copies; fine for
+  menus and info bars, to be measured for the LiveView overlays drawn
+  several times a second.
+
 ### 8.7 Next steps, in order, each reporting its memory cost
 
 1. Done: L8 is the only path, `LV_MEM_SIZE` 40 kB (64 kB in the 64 bit host test).

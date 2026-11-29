@@ -44,6 +44,7 @@ static lv_display_t *lvgl_display = NULL;
 static int display_started = 0;
 static int double_buffered = 0; // see lvgl_port_set_double_buffered()
 static void *draw_buf = NULL;   // where LVGL draws: bmp_vram() or the idle buffer
+static int copy_all = 0;        // this refresh copies the whole frame, see below
 
 // Reference RGB for the portable ML palette indices.  This mirrors
 // indexed2rgbLUT[] in src/bmp.c, which in turn emulates the Canon
@@ -223,7 +224,7 @@ static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
     uint32_t t0 = (uint32_t)get_us_clock();
     uint8_t *real = bmp_vram_real();
-    if (double_buffered && real != NULL && (void *)real != draw_buf)
+    if (double_buffered && !copy_all && real != NULL && (void *)real != draw_buf)
     {
         int w = lv_area_get_width(area);
         for (int32_t y = area->y1; y <= area->y2; y++)
@@ -312,7 +313,27 @@ void lvgl_port_invalidate_all(void)
     lv_obj_invalidate(lv_display_get_screen_active(lvgl_display));
 }
 
-int lvgl_port_refresh(void)
+// Copies the whole frame from the idle buffer to the visible one.
+// LVGL only redraws what changed, but others write to the visible
+// buffer too: ML's audio meters on the Audio tab, screen clears while
+// the menu opens.  Classic copies the whole screen on every redraw,
+// which wipes those; so do we, on full menu redraws (not animation
+// frames).  ~11-16 ms on EOS M.
+static void copy_whole_frame(void)
+{
+    uint8_t *real = bmp_vram_real();
+    if (real == NULL || (void *)real == draw_buf)
+        return;
+    uint32_t t0 = (uint32_t)get_us_clock();
+    for (int y = 0; y < LVGL_PORT_H; y++)
+    {
+        uint32_t offset = y * BMPPITCH;
+        memcpy(real + offset, (uint8_t *)draw_buf + offset, LVGL_PORT_W);
+    }
+    port_stats.flush_us += (uint32_t)get_us_clock() - t0;
+}
+
+int lvgl_port_refresh(int whole_frame)
 {
     if (lvgl_display == NULL || !display_started)
         return 0;
@@ -339,12 +360,16 @@ int lvgl_port_refresh(void)
     // lv_display.c), so lv_timer_handler() may already render, when
     // its period is up.  Either way it's this task, and the stats
     // count both calls as render time.
+    copy_all = double_buffered && whole_frame;
     uint32_t t0 = (uint32_t)get_us_clock();
     uint32_t flush_us = port_stats.flush_us;
     uint32_t next = lv_timer_handler();
     lv_refr_now(lvgl_display); // render what's still dirty, now
     uint32_t t1 = (uint32_t)get_us_clock();
     port_stats.render_us += (t1 - t0) - (port_stats.flush_us - flush_us);
+    if (copy_all)
+        copy_whole_frame();
+    copy_all = 0;
     // LVGL's anim timer only pauses on the run after the last
     // animation ends; don't ask for a frame just for that.
     if (next == LV_NO_TIMER_READY || lv_anim_count_running() == 0)

@@ -66,7 +66,9 @@
 #define THEME_OFF         0x525252
 #define THEME_WARN        0xd1c000 // COLOR_YELLOW
 #define THEME_INFO        0x009900 // COLOR_GREEN1
-#define THEME_NOT_WORKING 0xea0001 // COLOR_RED
+// On, but can't work right now; classic uses a dark green that lives in
+// the runtime-modified palette range, so the nearest stable one
+#define THEME_ON_DIM      0x009900 // COLOR_GREEN1
 
 struct menu_row
 {
@@ -143,8 +145,80 @@ static lv_color_t ui_colour(uint32_t rgb)
 }
 
 // Returns 1 if the text changed
+// ML strings use byte codes 0x7F..0x9F for glyphs of its own RBF fonts
+// (SYM_* in bmp.h).  They are not UTF-8, so LVGL would show a
+// placeholder box.  Replace them with what our font has: real glyphs
+// where it has one (degree, bullet, warning and play icons), plain
+// text otherwise.  With a font generated for ML, mu, plus-minus, times
+// and infinity could become real glyphs too.
+static const char *ml_symbol_text(unsigned char c)
+{
+    switch (c)
+    {
+        case 0x7F: return "...";            // SYM_DOTS
+        case 0x80: return "ISO";            // SYM_ISO
+        case 0x81: return "f/";             // SYM_F_SLASH
+        case 0x82: return "1/";             // SYM_1_SLASH
+        case 0x83: return "\xC2\xB0";       // SYM_DEGREE, U+00B0
+        case 0x84: return "u";              // SYM_MICRO
+        case 0x85: return "+/-";            // SYM_PLUSMINUS
+        case 0x86: return "LV";             // SYM_LV
+        case 0x87: return "\xE2\x80\xA2";   // SYM_BULLET, U+2022
+        case 0x88: return "x";              // SYM_TIMES
+        case 0x89: return "c";              // SYM_SMALL_C
+        case 0x8A: return "m";              // SYM_SMALL_M
+        case 0x8B: return "inf";            // SYM_INFTY
+        case 0x8C: return LV_SYMBOL_WARNING;// SYM_WARNING
+        case 0x8D: return "(c)";            // SYM_COPYRIGHT
+        case 0x8E: return "(R)";            // SYM_REGTRMARK
+        case 0x8F: return "TM";             // SYM_TRADEMARK
+        case 0x90: return "[ ]";            // SYM_THIN_BOX
+        case 0x91: return "[x]";            // SYM_THIN_FBOX
+        case 0x92: return "#";              // SYM_FILLRSQUARE
+        case 0x93: return "\xE2\x80\xA2";   // SYM_FILLCIRCLE
+        case 0x94: return LV_SYMBOL_PLAY;   // SYM_PLAYICON
+        case 0x9E: return "DR";             // SYM_DR
+        case 0x9F: return "ETTR";           // SYM_ETTR
+        default:   return "?";
+    }
+}
+
+// text, with ML symbol codes replaced (see above); static buffer
+static const char *to_lvgl_text(const char *text)
+{
+    static char out[512];
+    int has_symbols = 0;
+    for (const char *p = text; *p; p++)
+        if ((unsigned char)*p >= 0x7F && (unsigned char)*p <= 0x9F)
+            has_symbols = 1;
+    if (!has_symbols)
+        return text;
+
+    int len = 0;
+    for (const char *p = text; *p && len < (int)sizeof(out) - 1; p++)
+    {
+        unsigned char c = *p;
+        if (c >= 0x7F && c <= 0x9F)
+        {
+            const char *s = ml_symbol_text(c);
+            int n = strlen(s);
+            if (len + n >= (int)sizeof(out))
+                break;
+            memcpy(out + len, s, n);
+            len += n;
+        }
+        else
+        {
+            out[len++] = c;
+        }
+    }
+    out[len] = '\0';
+    return out;
+}
+
 static int set_text_if_changed(lv_obj_t *label, const char *text)
 {
+    text = to_lvgl_text(text);
     const char *old = lv_label_get_text(label);
     if (old != NULL && strcmp(old, text) == 0)
         return 0;
@@ -396,15 +470,16 @@ static void update_tabs(struct menu_view_state *state)
         set_hidden(ui.tabs[slot], 1);
 }
 
+// On / off, like classic's icons.  Warnings don't change it: classic
+// shows advice only as yellow text in the help area (as we do), and
+// dims the icon of entries that can't work right now.
 static uint32_t indicator_colour(struct menu_display_info *info)
 {
+    if (!info->enabled)
+        return THEME_OFF;
     if (info->warning_level == MENU_WARN_NOT_WORKING)
-        return THEME_NOT_WORKING;
-    if (info->warning_level == MENU_WARN_ADVICE)
-        return THEME_WARN;
-    if (info->enabled)
-        return THEME_ON;
-    return THEME_OFF;
+        return THEME_ON_DIM;
+    return THEME_ON;
 }
 
 // Returns 1 if the text changed
@@ -802,7 +877,7 @@ static int lvgl_ui_redraw(int full_redraw)
     update_tabs(&state);
     if (update_rows(&state) != 0)
         goto out; // classic draws; core sets full_redraw next time
-    next_frame_ms = lvgl_port_refresh();
+    next_frame_ms = lvgl_port_refresh(1); // whole frame: wipes what others drew over us
     stats_add(full_redraw ? STATS_FULL : STATS_UPDATE, t0);
     rc = 0;
 out:
@@ -824,7 +899,7 @@ static int lvgl_ui_animate(void)
     next_frame_ms = 0;
     if (display_wanted && ui.built)
     {
-        next_frame_ms = lvgl_port_refresh();
+        next_frame_ms = lvgl_port_refresh(0); // animation: only what changed
         stats_add(STATS_ANIM, t0);
     }
     int delay = next_frame_ms;

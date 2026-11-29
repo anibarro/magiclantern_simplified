@@ -39,8 +39,10 @@ void lvgl_port_invalidate_all(void);
 void lvgl_port_set_double_buffered(int double_buffered);
 
 // Render what changed, now.  Returns ms until LVGL wants the next frame
-// (animations), 0 if nothing is pending.
-int lvgl_port_refresh(void);
+// (animations), 0 if nothing is pending.  whole_frame: when double
+// buffered, copy the whole frame to the screen, not just what changed
+// (for menu redraws; wipes what others drew over us).
+int lvgl_port_refresh(int whole_frame);
 // Work done since the last lvgl_port_take_stats(), for the stats log
 struct lvgl_port_stats
 {

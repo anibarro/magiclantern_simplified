@@ -349,7 +349,7 @@ static void build_menus(void)
     m_overlay->infos[4].warning_level = MENU_WARN_ADVICE;
     m_overlay->infos[4].warning = "No cropmarks found on card: ML/CROPMKS";
     e = add_entry(m_overlay, "Ghost image", "OFF", 0, "Shows a transparent overlay of a previous image.");
-    e = add_entry(m_overlay, "Spotmeter", "Percent", 1, "Exposure aid: display brightness from a small spot.");
+    e = add_entry(m_overlay, "Spotmeter", "45" SYM_DEGREE " 12" SYM_MICRO "s " SYM_TIMES "2 " SYM_WARNING, 1, "Exposure aid: display brightness from a small spot.");
     e = add_entry(m_overlay, "False color", "OFF", 0, "Exposure aid: each brightness level is color-coded.");
     m_overlay->infos[7].warning_level = MENU_WARN_NOT_WORKING;
     m_overlay->infos[7].warning = "This feature only works in LiveView.";
@@ -696,6 +696,25 @@ int main(int argc, char **argv)
     memset(vram, 0x26, SCREEN_W); // scribble, like classic would
     set_view(m_expo, NULL, 0);
     frame(dir, "15_after_classic", 1, 0);
+
+    // Others draw on the visible buffer behind our back (ML's audio
+    // meters, screen clears when the menu opens).  Double buffered, a
+    // menu redraw copies the whole frame, so they must be gone after
+    // one, even with nothing changed in the menu.
+    if (host_double_buffered)
+    {
+        memcpy(prev_vram, vram, sizeof(vram));
+        for (int y = 456; y < 480; y++)
+            memset(vram + y * BMPPITCH, 0x05, SCREEN_W); // "meters"
+        for (int y = 100; y < 150; y++)
+            memset(vram + y * BMPPITCH, 0x02, SCREEN_W); // "clear"
+        renderer->redraw(0);
+        if (memcmp(prev_vram, vram, sizeof(vram)) != 0)
+        {
+            printf("FAIL: pixels drawn over the menu not wiped by a redraw\n");
+            failures++;
+        }
+    }
 
     // help and junkie modes are not handled yet
     view.help_active = 1;
