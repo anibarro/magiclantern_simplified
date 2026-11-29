@@ -323,6 +323,36 @@ static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 }
 #endif // LVGL_UI_L8
 
+#ifdef LVGL_UI_L8
+// TEMPORARY diagnostics for the L8 build (black screen and hang on an
+// EOS M in LiveView, which qemu can't emulate).  Each event is written
+// to the card at once (open, append, close), so the trail survives a
+// hang and a battery pull.  Slow, so only the first events of each
+// menu session, and few lines per boot.
+#define DIAG_LOG "ML/LOGS/LVGLDIAG.LOG"
+#define DIAG_MAX_LINES 120
+static int diag_lines = 0;
+static int diag_refreshes = 0;   // in this menu session
+static int diag_retargets = 0;   // since boot
+
+static void diag(const char *what, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{
+    if (diag_lines >= DIAG_MAX_LINES)
+        return;
+    diag_lines++;
+    static char line[96];
+    // no "%%" (Canon vsnprintf), values as hex, time in ms since boot
+    int len = snprintf(line, sizeof(line), "%d %s %x %x %x %x\n",
+                       (int)get_ms_clock(), what, (int)a, (int)b, (int)c, (int)d);
+    len = MIN(len, (int)sizeof(line) - 1);
+    FILE *f = FIO_CreateFileOrAppend(DIAG_LOG);
+    if (f == NULL)
+        return;
+    FIO_WriteFile(f, line, len);
+    FIO_CloseFile(f);
+}
+#endif
+
 static uint32_t tick_cb(void)
 {
     return (uint32_t)get_ms_clock();
@@ -382,6 +412,9 @@ int lvgl_port_display_start(void)
     // the buffer is bmp_vram(), set in lvgl_port_refresh()
     draw_buf = NULL;
     display_started = 1;
+    diag_refreshes = 0;
+    diag("start", double_buffered, (uintptr_t)bmp_vram(),
+         (uintptr_t)bmp_vram_real(), (uintptr_t)bmp_vram_idle());
     return 0;
 #endif
 
@@ -428,12 +461,19 @@ int lvgl_port_refresh(void)
         return 0; // ML will ask for a redraw later
     if ((void *)vram != draw_buf)
     {
+        diag_retargets++;
+        if (diag_retargets <= 20 || diag_retargets % 64 == 0)
+            diag("retarget", diag_retargets, (uintptr_t)vram,
+                 (uintptr_t)bmp_vram_real(), (uintptr_t)draw_buf);
         lv_display_set_buffers_with_stride(lvgl_display, vram, NULL,
                                            BMPPITCH * LVGL_PORT_H, BMPPITCH,
                                            LV_DISPLAY_RENDER_MODE_DIRECT);
         draw_buf = vram;
         lvgl_port_invalidate_all();
     }
+    int diag_n = ++diag_refreshes;
+    if (diag_n <= 6)
+        diag("refr<", diag_n, (uintptr_t)vram, (uintptr_t)bmp_vram_real(), port_stats.px);
 #endif
     // runs LVGL's timers: animations, deferred deletes etc.  Returns
     // ms until the next one is due; nothing due when nothing animates
@@ -449,6 +489,11 @@ int lvgl_port_refresh(void)
     lv_refr_now(lvgl_display); // render what's still dirty, now
     uint32_t t1 = (uint32_t)get_us_clock();
     port_stats.render_us += (t1 - t0) - (port_stats.flush_us - flush_us);
+#ifdef LVGL_UI_L8
+    if (diag_n <= 6 || t1 - t0 > 300000)
+        diag(diag_n <= 6 ? "refr>" : "slow", diag_n, t1 - t0,
+             port_stats.px, port_stats.l8_unhandled);
+#endif
     // LVGL's anim timer only pauses on the run after the last
     // animation ends; don't ask for a frame just for that.
     if (next == LV_NO_TIMER_READY || lv_anim_count_running() == 0)

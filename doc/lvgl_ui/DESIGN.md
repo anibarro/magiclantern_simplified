@@ -731,11 +731,73 @@ and timing need one.
 With the heap sized from that peak (32 kB instead of 64), the menu
 open costs code + ~32 kB, against code + 133 kB before.
 
-### 8.5 Next steps, in order, each reporting its memory cost
+First EOS M test of the L8 build (2026-11-29): black screen right
+after opening the menu, cam hung, battery pull.  What the card shows:
+no crash log; `magic.cfg` was saved by the new build (a menu close
+completed, most likely the classic beta warning screen, which the
+renderer declines) but `LVGL_UI.LOG` got no line, so no L8 frame ever
+finished in the session that hung.  Not reproduced in qemu, which
+can't enter LiveView on EOS M (`menu.c`: "the emulation doesn't enter
+LiveView"); with the user's settings and modules qemu stops earlier,
+in livecomp's init (undefined instruction, likely hardware qemu lacks),
+so that repro is not valid either.  Cause unknown.  Candidates, none
+yet explaining a hang: in LiveView Canon keeps drawing into its back
+buffer (ML's "idle" buffer) while `canon_gui_disable_front_buffer()`
+only stops the front copy, and `bmp_vram_real()` follows Canon's
+current buffer, so real / idle may swap, each swap making us redraw
+everything.  The build now writes `ML/LOGS/LVGLDIAG.LOG`, one line per
+event written at once (survives a hang): session start with the
+buffer addresses, every change of target buffer, and the start / end
+time of the first 6 refreshes of each session, plus any refresh over
+300 ms.  Remove once understood.
 
-1. Cam test of the L8 build (needs the matching autoexec.bin:
-   `struct menu_view_state` changed).  If good, make it the default
-   and drop the RGB565 path, and size `LV_MEM_SIZE` from the log.
+### 8.6 LVGL's stated requirements vs ours
+
+LVGL's requirements page (v9.6): flash > 64 kB, > 180 kB recommended;
+static RAM ~2 kB; stack > 2 kB, > 8 kB recommended; heap
+(`LV_MEM_SIZE`) > 2 kB, > 48 kB recommended with many widgets; display
+buffer > 1 horizontal line of pixels, > 10 lines recommended; one
+frame buffer (in the MCU or the display controller).
+
+| | LVGL recommends | ours, RGB565 build | ours, L8 build |
+|---|---|---|---|
+| code + const ("flash") | > 180 kB | 212 kB ARM / 147 Thumb | 213 / 148 |
+| static RAM | ~2 kB | 6 kB | 7 kB |
+| stack | > 8 kB | menu_redraw_task's 32 kB (existing) | same |
+| heap | > 48 kB | 64 kB pool, 25 kB peak used (qemu, 32 bit) | same |
+| display buffer | > 10 lines (720 x 10 x 2 = 14 kB) | 48 lines, 69 kB | none |
+| frame buffer | 1 | Canon's BMP buffer (exists anyway) | same |
+
+What accounts for the differences:
+
+- On a cam everything is RAM.  An MCU runs LVGL's code from flash and
+  only counts RAM for data; ML loads the module's code into RAM.  So
+  for us "flash" is RAM too: LVGL's recommended total is ~180 kB
+  flash + ~64 kB RAM, ours is ~350 kB RAM (RGB565, ARM) or ~190 kB
+  (L8, Thumb, pool sized to 32 kB).
+- Code is bigger than "recommended" in the ARM build because ARM
+  instructions are 32 bit, where LVGL's figures assume Cortex-M
+  Thumb-2.  Our Thumb build (Thumb-1, ARMv5) is 30 % smaller and in
+  line with the recommendation; Thumb-1 is less dense than Thumb-2
+  and calls libgcc helpers.  Content-wise: Montserrat 20 at 4 bpp is
+  22 kB of const, the default theme 7 kB, flex 6 kB, masks / shadow /
+  blur / arc ~18 kB, image decoder and fs ~9 kB that the draw core
+  pulls in although we draw no images.  Not used: LTO.
+- Static RAM: LVGL's own is under 1 kB as stated; the rest is ours:
+  the 4 kB palette table (RGB444 -> index), 1 kB index -> RGB table
+  (L8 build), widget pointers and stats.
+- Heap: the 64 kB pool is larger than needed; the menu peaks at 25 kB
+  (about 100 objects: 9 rows x 5, tabs, pick list, help).  32 kB would
+  do, with margin.
+- Display buffer: 48 lines is above the recommended 10 on purpose:
+  on EOS M 12 lines doubled render time.  The L8 build needs none,
+  because it renders into the frame buffer that already exists.
+
+### 8.7 Next steps, in order, each reporting its memory cost
+
+1. Find the L8 hang (diagnostic log above), fix it, cam test.  If
+   good, make L8 the default, drop the RGB565 path, set `LV_MEM_SIZE`
+   to 32 kB.
 2. LVGL font driver over ML's RBF fonts; drop Montserrat.
 3. Layout from font metrics; host test with 1100D fonts, 320x240
    simulation.
