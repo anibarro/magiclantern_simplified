@@ -691,15 +691,54 @@ Lean savings that are estimates until built: no RGB565 blend code
 (~4 kB), no Montserrat (22 kB), rounded corners optional (~18 kB),
 no default theme (~7 kB).
 
-### 8.4 Next steps, in order, each reporting its memory cost
+### 8.4 Prototype: 8 bit indexed direct rendering (`LVGL_UI_L8=y`)
 
-1. Host test prototype of 8-bit indexed direct rendering: compare
-   pixels with the RGB565 path, check every blend LVGL uses goes
-   through our hooks.  No cam needed.
+Build option of the module and the host test (`make LVGL_UI_L8=y`;
+host test: `make LVGL_UI_L8=y BUILD=build_l8`).  Default stays RGB565.
+
+- lv_conf.h: `LV_COLOR_FORMAT_DEFAULT` L8, RGB565 support off, L8 on,
+  `LV_USE_DRAW_SW_ASM` = custom with lvgl_l8_blend.h.
+- lvgl_menu.c gets every colour through `lvgl_port_colour_hex()`:
+  the RGB itself, or gray(nearest ML palette index) in the L8 build.
+- lvgl_l8_blend.h / `lvgl_port_l8_blend()`: colour fills with opacity
+  or mask (glyph and corner edges) are mixed in palette space: index
+  -> RGB (1 kB table), mix, RGB444 -> index (the existing 4 kB table).
+  Over a transparent or unknown index the covering one wins.  Image /
+  layer blends into L8 are counted (`l8 unhandled` in the stats log)
+  and must stay 0: our UI uses no layers or images.
+- Direct render mode with the BMP pitch as stride: LVGL draws only
+  the dirty areas, in place.  Where menu.c double buffers (Digic 4 / 5,
+  new `double_buffered` in `struct menu_view_state`) it renders into
+  Canon's idle BMP buffer and `flush_cb` copies each finished area to
+  the visible one, so no half drawn area is ever shown; on Digic 6+
+  it draws into ML's indexed buffer, like classic.
+
+Results:
+
+| | RGB565 + flush | L8 direct |
+|---|---|---|
+| host test, full redraw / key press | 0.94 / 0.62 ms | 0.28 / 0.18 ms |
+| draw buffer while open | 69 kB | none |
+| code, ARM / Thumb | 212 / 147 kB | 213 / 148 kB |
+| LVGL heap peak (qemu EOS M, 32 bit) | - | 25 kB of 61 kB |
+| differing pixels vs RGB565 | - | ~0.7 %, anti-aliased edges only |
+| unhandled blends | - | 0 |
+
+Same pixels whether double buffered or in place (host test).  Runs in
+qemu (EOS M) with the same look.  Not yet on a physical cam: flicker
+and timing need one.
+
+With the heap sized from that peak (32 kB instead of 64), the menu
+open costs code + ~32 kB, against code + 133 kB before.
+
+### 8.5 Next steps, in order, each reporting its memory cost
+
+1. Cam test of the L8 build (needs the matching autoexec.bin:
+   `struct menu_view_state` changed).  If good, make it the default
+   and drop the RGB565 path, and size `LV_MEM_SIZE` from the log.
 2. LVGL font driver over ML's RBF fonts; drop Montserrat.
 3. Layout from font metrics; host test with 1100D fonts, 320x240
    simulation.
-4. Heap size from the cam log.
-5. Then plan the move into core (`CONFIG_LVGL_UI`, per cam), the
+4. Then plan the move into core (`CONFIG_LVGL_UI`, per cam), the
    `bmp_printf()` / info bar / notify box migration, and what stays
    direct-to-VRAM.

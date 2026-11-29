@@ -22,12 +22,22 @@ void lvgl_port_assert(const char *file, int line);
 // Returns 0 on success.  Safe to call more than once.
 int lvgl_port_init(void);
 
+// 0xRRGGBB to give LVGL for this colour.  The same in the default
+// build; in the LVGL_UI_L8 build, gray(nearest ML palette index).
+// Valid after lvgl_port_init().
+uint32_t lvgl_port_colour_hex(uint32_t rgb);
+
 // Allocates the draw buffer; only needed while the menu is shown.
 int lvgl_port_display_start(void);
 void lvgl_port_display_stop(void);
 
 // Marks the whole screen dirty, e.g. if Canon has drawn over us
 void lvgl_port_invalidate_all(void);
+
+// From menu.c's view state: on Digic 4 / 5 the L8 build renders into
+// Canon's idle BMP buffer and copies finished areas to the visible one,
+// so the screen never shows a half drawn area (no flicker).
+void lvgl_port_set_double_buffered(int double_buffered);
 
 // Render what changed, now.  Returns ms until LVGL wants the next frame
 // (animations), 0 if nothing is pending.
@@ -40,6 +50,7 @@ struct lvgl_port_stats
     uint32_t render_us; // LVGL: timers, animations, drawing into the buffer
     uint32_t flush_us;  // converting and writing to the screen
     uint32_t lut_us;    // palette table, once, on first init
+    uint32_t l8_unhandled; // LVGL_UI_L8: blends not done in palette space
 };
 void lvgl_port_take_stats(struct lvgl_port_stats *stats);
 

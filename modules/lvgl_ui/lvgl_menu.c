@@ -110,6 +110,7 @@ static struct
     uint32_t lut_us;         // part of init_us
     uint32_t heap_peak;      // LVGL heap, peak use since init
     uint32_t heap_total;
+    uint32_t l8_unhandled;   // LVGL_UI_L8: blends not in palette space, should be 0
     uint32_t buf_addr;       // draw buffer and BMP VRAM, to see
     uint32_t vram_addr;      // if they are cacheable
     uint32_t count[STATS_KINDS];
@@ -135,6 +136,12 @@ enum { HELP_LINE_HELP, HELP_LINE_WARNING, HELP_LINE_HELP2 };
 static struct semaphore *lvgl_ui_sem = NULL;
 static int display_wanted = 0;
 
+// Theme colour, as LVGL should get it (see lvgl_port_colour_hex())
+static lv_color_t ui_colour(uint32_t rgb)
+{
+    return lv_color_hex(lvgl_port_colour_hex(rgb));
+}
+
 // Returns 1 if the text changed
 static int set_text_if_changed(lv_obj_t *label, const char *text)
 {
@@ -147,7 +154,7 @@ static int set_text_if_changed(lv_obj_t *label, const char *text)
 
 static void set_bg_if_changed(lv_obj_t *obj, uint32_t rgb)
 {
-    lv_color_t c = lv_color_hex(rgb);
+    lv_color_t c = ui_colour(rgb);
     if (lv_color_eq(lv_obj_get_style_bg_color(obj, LV_PART_MAIN), c))
         return;
     lv_obj_set_style_bg_color(obj, c, LV_PART_MAIN);
@@ -157,7 +164,7 @@ static void set_bg_if_changed(lv_obj_t *obj, uint32_t rgb)
 // same, so compare first, like the other set_*_if_changed()
 static void set_text_colour_if_changed(lv_obj_t *label, uint32_t rgb)
 {
-    lv_color_t c = lv_color_hex(rgb);
+    lv_color_t c = ui_colour(rgb);
     if (lv_color_eq(lv_obj_get_style_text_color(label, LV_PART_MAIN), c))
         return;
     lv_obj_set_style_text_color(label, c, LV_PART_MAIN);
@@ -173,7 +180,7 @@ static void set_hidden(lv_obj_t *obj, int hidden)
 static lv_obj_t *create_label(lv_obj_t *parent, uint32_t rgb)
 {
     lv_obj_t *label = lv_label_create(parent);
-    lv_obj_set_style_text_color(label, lv_color_hex(rgb), LV_PART_MAIN);
+    lv_obj_set_style_text_color(label, ui_colour(rgb), LV_PART_MAIN);
     lv_label_set_long_mode(label, LV_LABEL_LONG_MODE_DOTS);
     lv_label_set_text(label, "");
     return label;
@@ -194,7 +201,7 @@ static lv_obj_t *create_box(lv_obj_t *parent, uint32_t rgb)
     lv_obj_t *obj = lv_obj_create(parent);
     lv_obj_remove_style_all(obj);
     lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(obj, lv_color_hex(rgb), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(obj, ui_colour(rgb), LV_PART_MAIN);
     lv_obj_set_clickable(obj, false);
     lv_obj_set_scrollable(obj, false);
     return obj;
@@ -205,7 +212,7 @@ static void build_ui(void)
     ui.screen = lv_display_get_screen_active(lv_display_get_default());
     lv_obj_remove_style_all(ui.screen);
     lv_obj_set_style_bg_opa(ui.screen, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(ui.screen, lv_color_hex(THEME_BG), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(ui.screen, ui_colour(THEME_BG), LV_PART_MAIN);
     lv_obj_set_scrollable(ui.screen, false);
 
     // Top bar: one tab per top level menu, around the selected one
@@ -311,7 +318,7 @@ static void build_ui(void)
     lv_obj_set_flex_flow(ui.pick, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_radius(ui.pick, 8, LV_PART_MAIN);
     lv_obj_set_style_border_width(ui.pick, 1, LV_PART_MAIN);
-    lv_obj_set_style_border_color(ui.pick, lv_color_hex(THEME_OFF), LV_PART_MAIN);
+    lv_obj_set_style_border_color(ui.pick, ui_colour(THEME_OFF), LV_PART_MAIN);
     lv_obj_set_style_pad_all(ui.pick, 4, LV_PART_MAIN);
     for (int i = 0; i < PICK_MAX; i++)
     {
@@ -666,6 +673,7 @@ static void stats_add(int kind, uint32_t t0_us)
     stats.render_us[kind] += port.render_us;
     stats.flush_us[kind] += port.flush_us;
     stats.lut_us += port.lut_us;
+    stats.l8_unhandled += port.l8_unhandled;
 }
 
 // "12.3" from us, as ms with one decimal; ML's snprintf has no
@@ -697,11 +705,11 @@ static void stats_write(uint32_t end_us)
     // No "%%": Canon's vsnprintf takes an argument for it, which
     // shifts all later ones (ML code passes a dummy 0 instead)
     int len = snprintf(line, sizeof(line),
-                       "%d ms open, cpu %d.%d%s, init %s (lut %s), heap %d / %d, vram %x, buf %x:",
+                       "%d ms open, cpu %d.%d%s, init %s (lut %s), heap %d / %d, l8 unhandled %d, vram %x, buf %x:",
                        (int)open_ms,
                        (int)(permille / 10), (int)(permille % 10), "%",
                        fmt_ms(t[0], stats.init_us), fmt_ms(t[1], stats.lut_us),
-                       (int)stats.heap_peak, (int)stats.heap_total,
+                       (int)stats.heap_peak, (int)stats.heap_total, (int)stats.l8_unhandled,
                        (int)stats.vram_addr, (int)stats.buf_addr);
     // libc snprintf returns the untruncated length; keep within line
     len = MIN(len, (int)sizeof(line) - 1);
@@ -781,6 +789,7 @@ static int lvgl_ui_redraw(int full_redraw)
         build_ui();
         stats.init_us = now_us() - t_init;
     }
+    lvgl_port_set_double_buffered(state.double_buffered);
     if (lvgl_port_display_start() != 0)
         goto out;
     stats.vram_addr = (uint32_t)(uintptr_t)bmp_vram();

@@ -4869,6 +4869,7 @@ void menu_get_view_state(struct menu_view_state *state)
     state->help_active = menu_help_active;
     state->customize_mode = customize_mode;
     state->audio_meters = audio_meters_are_drawn();
+    state->double_buffered = DOUBLE_BUFFERING;
 }
 
 // Note entry_default_display_info() uses static storage for strings;

@@ -57,6 +57,14 @@ MODULE_CFLAGS += $(LVGL_CFLAGS) -ffunction-sections -fdata-sections
 # core, which is fine: only the dietlibc functions were the problem.
 # Check the module .dep after changing this.
 LVGL_UI_THUMB ?= n
+
+# Prototype: LVGL renders 8 bit palette indices straight into
+# bmp_vram(), no RGB565 draw buffer (DESIGN.md 8.2).  Off by default.
+LVGL_UI_L8 ?= n
+ifeq ($(LVGL_UI_L8),y)
+    MODULE_CFLAGS += -DLVGL_UI_L8
+endif
+
 # In this Thumb multilib memcpy / strlen live in the -stub objects
 # (memcpy.o / strlen.o are the empty ARMv7 asm versions)
 LVGL_UI_LIBC_MEMBERS = libc_a-memcpy-stub.o libc_a-memmove.o libc_a-memset.o \

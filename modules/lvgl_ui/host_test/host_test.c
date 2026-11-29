@@ -55,10 +55,27 @@ static uint8_t vram[BMPPITCH * SCREEN_H];
 
 // ---- stubs for core functions the module uses ----
 
+// Canon's idle (back) buffer on Digic 4 / 5
+static uint8_t vram_idle[BMPPITCH * SCREEN_H];
+
 uint8_t *bmp_vram(void)
 {
     return vram;
 }
+
+uint8_t *bmp_vram_real(void)
+{
+    return vram;
+}
+
+uint8_t *bmp_vram_idle(void)
+{
+    return vram_idle;
+}
+
+// HOST_DOUBLE_BUFFERED=1 in the environment: menu.c says the cam
+// double buffers (Digic 4 / 5), like DOUBLE_BUFFERING in menu.c
+static int host_double_buffered = 0;
 
 // >= 0: fake time for get_ms_clock(), to test time based behaviour
 static int fake_ms = -1;
@@ -415,6 +432,7 @@ static void set_view(struct fake_menu *selected, struct fake_menu *submenu,
     for (int i = 0; i < n_menus; i++)
         menus[i].menu.selected = (&menus[i] == selected);
     memset(&view, 0, sizeof(view));
+    view.double_buffered = host_double_buffered;
     view.root = &menus[0].menu;
     view.selected_menu = &selected->menu;
     view.submenu = submenu ? &submenu->menu : NULL;
@@ -555,6 +573,8 @@ int main(int argc, char **argv)
 {
     const char *dir = argc > 1 ? argv[1] : ".";
     out_dir = dir;
+    const char *db = getenv("HOST_DOUBLE_BUFFERED");
+    host_double_buffered = (db != NULL && db[0] == '1');
 
     // 0xee marks "never written"; it's not a valid index for us
     memset(vram, 0xee, sizeof(vram));

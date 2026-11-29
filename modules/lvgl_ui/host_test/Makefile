@@ -5,7 +5,7 @@
 # Needs a native gcc; LVGL must be fetched first (../fetch_lvgl.sh).
 
 HOST_CC ?= gcc
-BUILD = build
+BUILD ?= build
 LVGL_DIR = ../lvgl
 
 ifeq (,$(wildcard $(LVGL_DIR)/lvgl.h))
@@ -15,7 +15,11 @@ endif
 # stub/ comes first, so the module gets stubbed ML headers;
 # stub/menu.h pulls in the real one, it only needs stdint / stdbool.
 INCLUDES = -Istub -I.. -I$(LVGL_DIR)
+# make LVGL_UI_L8=y BUILD=build_l8: the 8 bit direct rendering prototype
 CFLAGS = -O2 -g -DLV_CONF_INCLUDE_SIMPLE $(INCLUDES)
+ifeq ($(LVGL_UI_L8),y)
+    CFLAGS += -DLVGL_UI_L8
+endif
 WARN = -Wall -Wextra -Wno-unused-parameter
 
 LVGL_SRCS = $(shell find $(LVGL_DIR)/src -name '*.c')

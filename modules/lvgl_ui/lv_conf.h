@@ -31,22 +31,38 @@
  * any other task wanting to change the UI must go via menu.c state. */
 #define LV_USE_OS               LV_OS_NONE
 
-/* We render into a small RGB565 partial buffer, the flush callback
- * converts to the ML indexed 8-bit buffer, which every cam has (on
- * FEATURE_VRAM_RGBA cams the core converts that to RGBA).  See lvgl_port.c */
+/* Default build: we render into a small RGB565 partial buffer, the
+ * flush callback converts to the ML indexed 8-bit buffer, which every
+ * cam has (on FEATURE_VRAM_RGBA cams the core converts that to RGBA).
+ *
+ * LVGL_UI_L8 build (prototype, DESIGN.md 8.2): LVGL renders L8 straight
+ * into that 8-bit buffer, with gray levels used as palette indices, and
+ * our hooks blend partial opacity in palette space (lvgl_l8_blend.h).
+ * No draw buffer, no conversion.  See lvgl_port.c */
+#ifdef LVGL_UI_L8
+#define LV_COLOR_FORMAT_DEFAULT LV_COLOR_FORMAT_L8
+#define LV_USE_DRAW_SW_ASM          LV_DRAW_SW_ASM_CUSTOM
+#define LV_DRAW_SW_ASM_CUSTOM_INCLUDE "lvgl_l8_blend.h"
+#else
 #define LV_COLOR_FORMAT_DEFAULT LV_COLOR_FORMAT_RGB565
+#endif
 #define LV_DEF_REFR_PERIOD      40
 #define LV_DPI_DEF              130
 
 /* Only formats we need to render to or decode from */
+#ifdef LVGL_UI_L8
+#define LV_DRAW_SW_SUPPORT_RGB565                0
+#define LV_DRAW_SW_SUPPORT_L8                    1
+#else
 #define LV_DRAW_SW_SUPPORT_RGB565                1
+#define LV_DRAW_SW_SUPPORT_L8                    0
+#endif
 #define LV_DRAW_SW_SUPPORT_RGB565_SWAPPED        0
 #define LV_DRAW_SW_SUPPORT_RGB565A8              0
 #define LV_DRAW_SW_SUPPORT_RGB888                0
 #define LV_DRAW_SW_SUPPORT_XRGB8888              0
 #define LV_DRAW_SW_SUPPORT_ARGB8888              0
 #define LV_DRAW_SW_SUPPORT_ARGB8888_PREMULTIPLIED 0
-#define LV_DRAW_SW_SUPPORT_L8                    0
 #define LV_DRAW_SW_SUPPORT_AL88                  0
 #define LV_DRAW_SW_SUPPORT_A8                    1
 #define LV_DRAW_SW_SUPPORT_I1                    0

@@ -9,5 +9,7 @@
 #define ICON_ML_SUBMENU -100
 
 uint8_t *bmp_vram(void);
+uint8_t *bmp_vram_real(void);
+uint8_t *bmp_vram_idle(void);
 
 #endif
