@@ -1828,7 +1828,12 @@ static MENU_UPDATE_FUNC(module_menu_info_update)
     int y = info->y;
     int x_val = info->x_val;
     if (!x || !y)
+    {
+        /* alternative renderer: have classic draw this page */
+        if (info->for_renderer)
+            info->custom_drawing = CUSTOM_DRAW_THIS_MENU;
         return;
+    }
 
     info->custom_drawing = CUSTOM_DRAW_THIS_MENU;
 

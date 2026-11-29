@@ -69,6 +69,12 @@ struct menu_display_info
     int y; // for custom drawing
     int x_val;
     int can_custom_draw; //do not custom draw in junkie or MyMenu
+    // Non-zero: the info is for an alternative renderer (struct
+    // menu_renderer), which can't show bmp drawing; can_custom_draw is
+    // 0.  Entries that draw a whole page should still set
+    // custom_drawing = CUSTOM_DRAW_THIS_MENU, so the page is drawn by
+    // the classic menu instead of showing up empty.
+    int for_renderer;
     // etc
 };
 

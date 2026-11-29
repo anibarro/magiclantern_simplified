@@ -2531,6 +2531,7 @@ entry_default_display_info(
     info->rinfo = rinfo;
     info->custom_drawing = 0;
     info->can_custom_draw = 1;
+    info->for_renderer = 0;
     info->icon = 0;
     info->icon_arg = 0;
 
@@ -4851,6 +4852,7 @@ void menu_get_entry_display_info(struct menu_entry *entry,
     info->y = 0;
     info->x_val = 0;
     info->can_custom_draw = 0; // renderers can't use bmp custom drawing
+    info->for_renderer = 1;
     if (entry->update)
         entry->update(entry, info);
 }

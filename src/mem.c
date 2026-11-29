@@ -1529,7 +1529,12 @@ static int total_ram_detailed = 0;
 
 static MENU_UPDATE_FUNC(mem_total_display)
 {
-    if (total_ram_detailed && info->can_custom_draw && entry->selected)
+    if (total_ram_detailed && info->for_renderer && entry->selected)
+    {
+        /* alternative renderer: have classic draw this page */
+        info->custom_drawing = CUSTOM_DRAW_THIS_MENU;
+    }
+    else if (total_ram_detailed && info->can_custom_draw && entry->selected)
     {
         info->custom_drawing = CUSTOM_DRAW_THIS_MENU;
         bmp_fill(COLOR_BLACK, 0, 0, 720, 480);
