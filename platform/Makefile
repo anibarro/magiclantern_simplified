@@ -621,6 +621,9 @@ $(BUILD_DIR)/version.c: FORCE | $(BUILD_DIR)
 	@echo '";' >> $(BUILD_DIR)/version.tmp
 	@echo 'const char build_date[] ="'`$(DATE) "+%Y-%m-%d %H:%M:%S %Z"`'";' >> $(BUILD_DIR)/version.tmp
 	@echo 'const char build_user[] = "'`whoami`@`hostname`'";'  >> $(BUILD_DIR)/version.tmp
+	@# Different on every build; ends up in the .sym file too (absolute
+	@# symbol), so the module loader can tell a .sym from another build.
+	@printf '__asm__(".global ml_build_stamp\\n.set ml_build_stamp, %s");\n' `$(DATE) +%s` >> $(BUILD_DIR)/version.tmp
 	mv $(BUILD_DIR)/version.tmp $@
 
 $(BUILD_DIR)/xor_chk: $(BUILD_TOOLS_DIR)/xor_chk.c | $(BUILD_DIR)

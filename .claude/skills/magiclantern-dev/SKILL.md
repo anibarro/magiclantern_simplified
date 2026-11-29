@@ -143,6 +143,12 @@ behaviour.  Explain *why*, and what you observed, generously:
 - Boot / bootloader / installer changes: extensive qemu testing across
   Digic generations before any physical cam.
 - Say honestly in the commit or PR what was and wasn't tested.
+- Installing a core build on a cam means `autoexec.bin` *and*
+  `ML/MODULES/<MODEL>_<FW>.sym` from the same build: modules link to
+  core by the addresses in that file.  A stale one makes module calls
+  jump into the wrong code (hangs, crashes far from the change).  The
+  loader now refuses modules when the file's `ml_build_stamp` doesn't
+  match the running autoexec.bin.
 
 ## 6. LLM policy (must read: LLM_POLICY.md)
 

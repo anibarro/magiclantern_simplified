@@ -11,6 +11,7 @@
 #include "bmp.h"
 #include "lens.h"
 #include "ml-cbr.h"
+#include "version.h"
 
 #ifndef CONFIG_MODULES_MODEL_SYM
 #error Not defined file name with symbols
@@ -47,9 +48,15 @@ static struct msg_queue * module_mq = 0;
 #define MSG_MODULE_LOAD_OFFLINE_STRINGS 3 /* argument: module index in high half (FFFF0000) */
 #define MSG_MODULE_UNLOAD_OFFLINE_STRINGS 4 /* same argument */
 
+// Returns 0 on success, -1 if the symbol file can't be read, -2 if it
+// is from another build than this autoexec.bin.  Module calls into
+// core use these addresses; a stale file makes them jump into the
+// wrong code (seen on EOS M: crashes in Live View, hangs in the menu,
+// after only autoexec.bin was updated).
 static int module_load_symbols(TCCState *s, char *filename)
 {
     uint32_t size = 0;
+    int stamp_ok = 0;
     FILE* file = NULL;
     char *buf = NULL;
     uint32_t count = 0;
@@ -121,12 +128,29 @@ static int module_load_symbols(TCCState *s, char *filename)
         //~ sscanf(address_buf, "%x", &address);
         address = strtoul(address_buf, NULL, 16);
 
+        if (strcmp(symbol_buf, "ml_build_stamp") == 0)
+            stamp_ok = (address == (uint32_t)ml_build_stamp);
+
         tcc_add_symbol(s, symbol_buf, (void*)address);
         count++;
     }
     
     fio_free(buf);
+    if (!stamp_ok)
+    {
+        printf("Error: '%s' is not from this build\n", filename);
+        return -2;
+    }
     return 0;
+}
+
+static void module_symbols_error(int err)
+{
+    if (err == -2)
+        NotifyBox(5000, "Modules not loaded: copy " MAGIC_SYMBOLS "\n"
+                        "from the same build as autoexec.bin");
+    else
+        NotifyBox(2000, "Missing symbol file: " MAGIC_SYMBOLS );
 }
 
 // Modules are invisible if they have a .hid file of their name,
@@ -538,9 +562,10 @@ static void _module_load_all(uint32_t list_only)
     /* initialize linker */
     state = tcc_new();
     tcc_set_options(state, "-nostdlib");
-    if(module_load_symbols(state, MAGIC_SYMBOLS) < 0)
+    int sym_err = module_load_symbols(state, MAGIC_SYMBOLS);
+    if (sym_err < 0)
     {
-        NotifyBox(2000, "Missing symbol file: " MAGIC_SYMBOLS );
+        module_symbols_error(sym_err);
         tcc_delete(state); console_show();
         return;
     }
@@ -945,9 +970,10 @@ void* module_load(char *filename)
     state = tcc_new();
     tcc_set_options(state, "-nostdlib");
 
-    if(module_load_symbols(state, MAGIC_SYMBOLS) < 0)
+    int sym_err = module_load_symbols(state, MAGIC_SYMBOLS);
+    if (sym_err < 0)
     {
-        NotifyBox(2000, "Missing symbol file: " MAGIC_SYMBOLS );
+        module_symbols_error(sym_err);
         tcc_delete(state);
         return NULL;
     }
