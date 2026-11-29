@@ -165,7 +165,17 @@ void menu_get_view_state(struct menu_view_state *state);
 void menu_get_entry_display_info(struct menu_entry *entry,
                                  struct menu_display_info *info);
 int  menu_entry_is_visible(struct menu_entry *entry);
+void menu_get_entry_help(struct menu_entry *entry,
+                         struct menu_display_info *info,
+                         char *help1, char *help2);
 ```
+
+`menu_get_entry_help()` shares the classic help logic (per-choice help
+lines, `MENU_SET_HELP()` override, list of choices) through one static
+helper, so every renderer shows the same help text as classic.
+`menu_view_state.audio_meters` tells renderers that ML's audio meters
+cover the bottom of the screen; classic then shows only one help line,
+and so does lvgl_ui.
 
 `menu_redraw_do()` asks the renderer first; on success it skips
 classic drawing *and* `DOUBLE_BUFFERING`: LVGL never clears-then-draws
@@ -173,9 +183,11 @@ on the visible buffer, it composes in RAM and copies finished pixels,
 so it doesn't flicker and doesn't need a full-screen copy per frame.
 
 Classic still handles, for now: LiveView transparent mode (ISO / WB
-adjust over LV), customize mode, junkie menu, the help browser, and
-any menu where an entry requests `CUSTOM_DRAW_THIS_MENU` (e.g. file
-manager).  Each can be moved over later, one at a time.
+adjust over LV), customize mode, junkie menu, the help browser, the
+first-run warning screen, and any menu where an entry requests
+`CUSTOM_DRAW_THIS_MENU` (e.g. file manager).  Each can be moved over
+later, one at a time.  On `CONFIG_VXWORKS` cams the core refuses to
+register a renderer at all (4-bit BMP, see risks).
 
 ### 4.3 Module (modules/lvgl_ui/)
 
@@ -244,16 +256,65 @@ this is experimental.  For merge, vendor a trimmed copy (only `src/`,
 not tied to GitHub.
 
 
+### 5.1 Host test (no cam, no qemu)
+
+`modules/lvgl_ui/host_test/` builds the module and LVGL for the PC,
+against stubbed ML headers and a fake `menu.c` with an ML-like menu
+tree, and renders the states menu.c can be in (tabs, scrolling, edit,
+submenu, warnings, audio meters, custom-draw fallback, close / reopen)
+into the 8-bit ML buffer, saved as PPM with the real palette.  It
+checks that only palette indices stable on all cams are written,
+that nothing outside 720 px is touched, and that LVGL never asserts.
+
+```
+cd modules/lvgl_ui/host_test
+make && ./build/host_test out    # PASS / FAILED, PPMs in out/
+```
+
+### 5.2 qemu (EOS M, Digic 5)
+
+Upstream qemu-eos (`reticulatedpines/qemu-eos`, branch
+`qemu-eos-v4.2.1`) emulates the EOS M GUI with these extras:
+
+- ROM1 needs the patches from `magiclantern/cam_config/EOSM/patches.gdb`
+  (`localI2C_Write` return 1, DL error), otherwise Canon startup loops
+  on I2C and the screen stays gray.  They can be applied with gdb, or
+  written into a private copy of ROM1.BIN (file offset = address -
+  0xFF000000).
+- Build ML with `make CONFIG_QEMU=y` (after `make clean` in the cam
+  dir).  The emulation doesn't show LiveView, and only CONFIG_QEMU
+  builds let the ML menu open from Canon's menu.
+- Put `ML/LOGS/ROM0.BIN` and `ROM1.BIN` (full size) on the card image,
+  else ML's first-boot ROM backup reads unmapped 0xF0000000 and qemu
+  aborts.
+- `ML/SETTINGS/LVGL_UI.EN` enables the module.
+- Keys: `m` (Canon menu), then `delete` (Trash, opens ML menu),
+  arrows, `spc` (SET).  Screens via the monitor's `screendump`.
+
+Run the same key sequence with and without `LVGL_UI.EN` and compare.
+
+
 ## 6. Risks and unknowns (to check before any camera test)
 
-1. **Not run yet.**  Next step is qemu (550D or 60D for Digic 4,
-   200D or M50 for Digic 6+), then a physical cam.
+1. **Tested so far:** host test; qemu EOS M (Digic 5, ARMv5): module
+   loads through TCC, registers, draws; navigation, tabs, edit mode,
+   help lines, warnings, dimmed entries and rinfo match classic for
+   the same key sequence; first-run screen and close go to classic.
+   **Not tested:** any Digic 4 or Digic 6+ cam (no ROM with working
+   GUI emulation was available), timing on a real CPU (qemu timing is
+   meaningless), physical cams.
 2. Thumb in modules: no existing module uses Thumb.  The TCC loader
    handles the relocation types present (`R_ARM_THM_CALL`,
    `R_ARM_ABS32`, `R_ARM_CALL`, `R_ARM_JUMP24`), and the Thumb libgcc
    helpers are linked into the module, but function pointer
    interworking (core ARM code calling module Thumb callbacks via
    `blx`) must be verified in qemu.  Hence default ARM.
+   **qemu result (EOS M): Thumb does not work as is.**  The module
+   loads, then the cam faults in ARM state in core code (PC 0xa2800 in
+   that CONFIG_QEMU build, LR in the module) with an ARM instruction
+   word (`0xe59ff014`, `ldr pc, [pc, #20]`) in R1: looks like a bad
+   relocation or a missing interworking veneer.  Not investigated
+   further; ARM (217 kB) is the default and works.
 3. Render speed on Digic 4 (ARM926): a full 720x480 frame is
    ~350 k pixels through the SW renderer plus conversion.  Partial
    updates should make normal navigation cheap, but first open and
@@ -271,7 +332,8 @@ not tied to GitHub.
    support would lift that.
 6. VxWorks cams (5DC, 40D, unmaintained) use 4-bit BMP and a 360
    pitch; the module would need a different flush.  They are not in
-   the default cam list.
+   the default cam list, and `menu_renderer_register()` refuses on
+   `CONFIG_VXWORKS`, so they always get classic.
 7. Memory on `CONFIG_LOW_MEM_CAM`: probably not viable; hide the
    module there.
 
@@ -281,7 +343,9 @@ not tied to GitHub.
 1. (this branch) Core hook, module skeleton, palette flush, basic
    list view.  Builds for all cams; module builds ARM and Thumb.
 2. qemu bring-up on one Digic 4 and one Digic 6+ cam; timing; fix
-   what breaks.  Decide ARM vs Thumb.
+   what breaks.  Decide ARM vs Thumb.  Done on EOS M (Digic 5) only,
+   see 5.2 and risk 1; Digic 4 / 6+ need ROMs with working GUI
+   emulation.  ARM kept; Thumb crashes (risk 2).
 3. Physical cam test (one D4/5 and one D6+), battery of menus,
    modules with menus (mlv_lite, dual_iso, file_man fallback).
 4. Value widgets (switch / bar), submenu transitions, My Menu marks.
