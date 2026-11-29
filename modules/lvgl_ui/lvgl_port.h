@@ -32,7 +32,20 @@ void lvgl_port_invalidate_all(void);
 // Render what changed, now.  Returns ms until LVGL wants the next frame
 // (animations), 0 if nothing is pending.
 int lvgl_port_refresh(void);
-// Pixels flushed to the screen since the last call (for stats)
-uint32_t lvgl_port_take_flushed_px(void);
+// Work done since the last lvgl_port_take_stats(), for the stats log
+struct lvgl_port_stats
+{
+    uint32_t px;        // pixels flushed to the screen
+    uint32_t flushes;   // flush_cb calls
+    uint32_t render_us; // LVGL: timers, animations, drawing into the buffer
+    uint32_t flush_us;  // converting and writing to the screen
+    uint32_t lut_us;    // palette table, once, on first init
+};
+void lvgl_port_take_stats(struct lvgl_port_stats *stats);
+
+// For the stats log: the draw buffer / flush variant in use, and
+// where the draw buffer is (tells if it's cacheable)
+const char *lvgl_port_variant_name(void);
+uint32_t lvgl_port_draw_buf_addr(void);
 
 #endif // _lvgl_port_h_

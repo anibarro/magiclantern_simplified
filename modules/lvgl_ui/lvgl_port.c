@@ -28,14 +28,34 @@
 #define LVGL_PORT_W 720
 #define LVGL_PORT_H 480
 
-// 48 lines * 720 px * 2 bytes = 69120 bytes, only while menu shown.
-// Fewer lines means less RAM but more flush calls per frame.
-#define LVGL_PORT_BUF_LINES 48
+// Draw buffer height and how flush_cb writes to the screen.
+//
+// TEMPORARY experiment: we don't know yet which is fastest on a real
+// cam (uncached VRAM writes, 8 kB data cache), and qemu timing means
+// nothing.  So each menu session uses the next variant, and the stats
+// log names it; one cam test then compares them all.  Pick one and
+// remove the table once measured, see DESIGN.md "Frame timing".
+enum { FLUSH_BYTE, FLUSH_WORD, FLUSH_COPY };
+static const struct lvgl_port_variant
+{
+    const char *name;
+    int buf_lines;  // 48 lines * 720 px * 2 bytes = 69120 bytes
+    int flush;
+} variants[] = {
+    { "byte48", 48, FLUSH_BYTE }, // one byte store per pixel
+    { "word48", 48, FLUSH_WORD }, // one 32 bit store per 4 pixels
+    { "copy48", 48, FLUSH_COPY }, // convert a line in cache, then memcpy
+    { "word12", 12, FLUSH_WORD }, // smaller buffer, closer to cache size
+};
+static int variant = 0;
 
 static int lvgl_port_initialised = 0;
-static uint32_t flushed_px = 0; // for stats, see lvgl_port_take_flushed_px()
+static struct lvgl_port_stats port_stats; // see lvgl_port_take_stats()
 static lv_display_t *lvgl_display = NULL;
 static void *draw_buf = NULL;
+
+// one converted line, in cacheable RAM, for FLUSH_COPY
+static uint32_t line_buf[LVGL_PORT_W / 4];
 
 // Reference RGB for the portable ML palette indices.  This mirrors
 // indexed2rgbLUT[] in src/bmp.c, which in turn emulates the Canon
@@ -132,6 +152,54 @@ static void build_palette_lut(void)
     }
 }
 
+// RGB565 -> RGB444 (top 4 bits of each channel) -> ML palette index
+static inline uint32_t to_ml(uint32_t c)
+{
+    return rgb444_to_ml[((c >> 4) & 0xf00) | ((c >> 3) & 0x0f0) | ((c >> 1) & 0x00f)];
+}
+
+// 4 pixels in one 32 bit word, first pixel in the low byte
+static inline uint32_t to_ml4(const uint16_t *src)
+{
+    return to_ml(src[0]) | (to_ml(src[1]) << 8)
+           | (to_ml(src[2]) << 16) | (to_ml(src[3]) << 24);
+}
+
+// Converts one line of w pixels to dst.  BMP VRAM is uncached on
+// most cams, so each store is a bus write: FLUSH_WORD writes 4 pixels
+// per store, FLUSH_COPY lets memcpy do (burst) multiple word stores.
+static void flush_line(uint8_t *dst, const uint16_t *src, int w)
+{
+    int flush = variants[variant].flush;
+    if (flush == FLUSH_COPY)
+    {
+        // same alignment as dst, so memcpy can use word stores
+        uint8_t *line = (uint8_t *)line_buf + ((uintptr_t)dst & 3);
+        for (int x = 0; x < w; x++)
+            line[x] = to_ml(src[x]);
+        memcpy(dst, line, w);
+        return;
+    }
+    if (flush == FLUSH_WORD)
+    {
+        // bytes until dst is word aligned, then words, then the rest
+        while (w > 0 && ((uintptr_t)dst & 3))
+        {
+            *dst++ = to_ml(*src++);
+            w--;
+        }
+        uint32_t *dst32 = (uint32_t *)dst;
+        for (; w >= 4; w -= 4)
+        {
+            *dst32++ = to_ml4(src);
+            src += 4;
+        }
+        dst = (uint8_t *)dst32;
+    }
+    while (w-- > 0)
+        *dst++ = to_ml(*src++);
+}
+
 static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
     uint8_t *bvram = bmp_vram();
@@ -143,19 +211,17 @@ static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
         return;
     }
 
+    uint32_t t0 = (uint32_t)get_us_clock();
     const uint16_t *src = (const uint16_t *)px_map;
-    flushed_px += (area->x2 - area->x1 + 1) * (area->y2 - area->y1 + 1);
+    int w = area->x2 - area->x1 + 1;
     for (int32_t y = area->y1; y <= area->y2; y++)
     {
-        uint8_t *dst = bvram + y * BMPPITCH + area->x1;
-        for (int32_t x = area->x1; x <= area->x2; x++)
-        {
-            uint32_t c = *src++;
-            // RGB565 -> RGB444, top 4 bits of each channel
-            uint32_t i = ((c >> 4) & 0xf00) | ((c >> 3) & 0x0f0) | ((c >> 1) & 0x00f);
-            *dst++ = rgb444_to_ml[i];
-        }
+        flush_line(bvram + y * BMPPITCH + area->x1, src, w);
+        src += w;
     }
+    port_stats.px += w * (area->y2 - area->y1 + 1);
+    port_stats.flushes++;
+    port_stats.flush_us += (uint32_t)get_us_clock() - t0;
     lv_display_flush_ready(disp);
 }
 
@@ -184,7 +250,9 @@ int lvgl_port_init(void)
     if (lvgl_port_initialised)
         return 0;
 
+    uint32_t t0 = (uint32_t)get_us_clock();
     build_palette_lut();
+    port_stats.lut_us = (uint32_t)get_us_clock() - t0;
 
     lv_init();
     lv_tick_set_cb(tick_cb);
@@ -213,7 +281,7 @@ int lvgl_port_display_start(void)
     if (draw_buf != NULL)
         return 0;
 
-    uint32_t size = LVGL_PORT_W * LVGL_PORT_BUF_LINES * 2;
+    uint32_t size = LVGL_PORT_W * variants[variant].buf_lines * 2;
     draw_buf = malloc(size);
     if (draw_buf == NULL)
         return -1;
@@ -231,6 +299,7 @@ void lvgl_port_display_stop(void)
     // lvgl_port_refresh() between start and stop.
     free(draw_buf);
     draw_buf = NULL;
+    variant = (variant + 1) % COUNT(variants); // see variants[]
 }
 
 void lvgl_port_invalidate_all(void)
@@ -246,9 +315,18 @@ int lvgl_port_refresh(void)
         return 0;
     // runs LVGL's timers: animations, deferred deletes etc.  Returns
     // ms until the next one is due; nothing due when nothing animates
-    // (the anim timer pauses itself, and we paused the refresh timer).
+    // (the anim timer pauses itself, and so does the refresh timer).
+    //
+    // Invalidating resumes the refresh timer (disp_event_cb() in
+    // lv_display.c), so lv_timer_handler() may already render, when
+    // its period is up.  Either way it's this task, and the stats
+    // count both calls as render time.
+    uint32_t t0 = (uint32_t)get_us_clock();
+    uint32_t flush_us = port_stats.flush_us;
     uint32_t next = lv_timer_handler();
-    lv_refr_now(lvgl_display); // render dirty areas now
+    lv_refr_now(lvgl_display); // render what's still dirty, now
+    uint32_t t1 = (uint32_t)get_us_clock();
+    port_stats.render_us += (t1 - t0) - (port_stats.flush_us - flush_us);
     // LVGL's anim timer only pauses on the run after the last
     // animation ends; don't ask for a frame just for that.
     if (next == LV_NO_TIMER_READY || lv_anim_count_running() == 0)
@@ -256,9 +334,18 @@ int lvgl_port_refresh(void)
     return MAX(1, (int)next);
 }
 
-uint32_t lvgl_port_take_flushed_px(void)
+void lvgl_port_take_stats(struct lvgl_port_stats *stats)
 {
-    uint32_t px = flushed_px;
-    flushed_px = 0;
-    return px;
+    *stats = port_stats;
+    memset(&port_stats, 0, sizeof(port_stats));
+}
+
+const char *lvgl_port_variant_name(void)
+{
+    return variants[variant].name;
+}
+
+uint32_t lvgl_port_draw_buf_addr(void)
+{
+    return (uint32_t)(uintptr_t)draw_buf;
 }

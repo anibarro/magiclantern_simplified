@@ -208,6 +208,30 @@ update redraws and animation frames the count, average and max time
 and average pixels flushed.  So a cam test needs no notes, and ARM /
 Thumb or Digic generations can be compared from the files.
 
+Each frame kind's time is split, averaged per frame: `menu` (ML side:
+update functions, our widget updates), `render` (LVGL timers,
+animations and drawing into the draw buffer) and `flush`
+(palette conversion and the writes to BMP VRAM), plus `fl`, flush
+calls per frame.  The line also has the one-off `init` time (LVGL
+init, palette table, building the widgets), and the VRAM / draw buffer
+addresses, which tell whether they are cacheable.
+
+First EOS M log (ARM, before the split): full redraws 283 ms average,
+key press redraws 40 ms, animation frames 4 ms; about 0.6 to 0.75 us
+per flushed pixel whatever the frame kind, so pixel work, not the
+update functions, dominates.  The host test (x86) does a full redraw
+in under 1 ms, with the flush loop alone the biggest single function
+in gprof.  Suspects on the cam: byte stores to uncached BMP VRAM, and
+the 8 kB data cache against a 69 kB draw buffer.
+
+So, temporarily, each menu session uses the next of 4 variants
+(`variants[]` in lvgl_port.c), named first in its log line: byte
+stores (as before), 32 bit stores, convert a line in cache then
+`memcpy`, and 32 bit stores with a 12 line (17 kB) draw buffer.  The
+host test checks all give the same pixels.  Opening the menu 8 times
+on a cam gives each variant two sessions; pick the best, remove the
+table.
+
 `menu_open()` calls the renderer's `open()` before setting
 `menu_shown`: `piggyback_canon_menu()` floods redraws for 200 ms, and
 with `open()` after it, those first frames were drawn by classic (seen

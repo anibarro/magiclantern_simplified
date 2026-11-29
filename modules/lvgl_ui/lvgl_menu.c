@@ -106,10 +106,18 @@ enum { STATS_FULL, STATS_UPDATE, STATS_ANIM, STATS_KINDS };
 static struct
 {
     uint32_t open_us;
+    uint32_t init_us;        // lvgl_port_init() + build_ui(), first open only
+    uint32_t lut_us;         // part of init_us
+    const char *variant;     // see variants[] in lvgl_port.c
+    uint32_t buf_addr;       // draw buffer and BMP VRAM, to see
+    uint32_t vram_addr;      // if they are cacheable
     uint32_t count[STATS_KINDS];
-    uint32_t total_us[STATS_KINDS];
+    uint32_t total_us[STATS_KINDS]; // whole frame, includes init
     uint32_t max_us[STATS_KINDS];
     uint32_t px[STATS_KINDS];
+    uint32_t flushes[STATS_KINDS];
+    uint32_t render_us[STATS_KINDS]; // parts of total_us, from lvgl_port
+    uint32_t flush_us[STATS_KINDS];
 } stats;
 
 static uint32_t now_us(void)
@@ -647,41 +655,70 @@ static int update_rows(struct menu_view_state *state)
 static void stats_add(int kind, uint32_t t0_us)
 {
     uint32_t us = now_us() - t0_us;
+    struct lvgl_port_stats port;
+    lvgl_port_take_stats(&port);
     stats.count[kind]++;
     stats.total_us[kind] += us;
     stats.max_us[kind] = MAX(stats.max_us[kind], us);
-    stats.px[kind] += lvgl_port_take_flushed_px();
+    stats.px[kind] += port.px;
+    stats.flushes[kind] += port.flushes;
+    stats.render_us[kind] += port.render_us;
+    stats.flush_us[kind] += port.flush_us;
+    stats.lut_us += port.lut_us;
+}
+
+// "12.3" from us, as ms with one decimal; ML's snprintf has no
+// floats (and no %u: all values here fit in an int)
+static char *fmt_ms(char *buf, uint32_t us)
+{
+    snprintf(buf, 16, "%d.%d", (int)(us / 1000), (int)(us / 100 % 10));
+    return buf;
 }
 
 // One line per menu session in STATS_LOG, e.g.
-// "12345 ms open, cpu 3.1%: full 2 x 41.2 ms (max 60.1) 345600 px; ..."
-// Called from menu_task with a copy of the stats, outside our lock.
+// "word48 12345 ms open, cpu 3.1%, init 0.0 (lut 0.0), vram 4..., buf 0...:
+//  full 2 x 41.2 ms (max 60.1) 345600 px 10 fl, menu 1.0 render 30.1 flush 10.1; ..."
+// Times after the px count are averages per frame, parts of the first:
+// menu is ML's side (update functions, our widget updates).
+// Called from menu_task, outside our lock.  The buffers are static:
+// menu_task has an 8 kB stack, and close() is its only caller.
 static void stats_write(uint32_t end_us)
 {
     static const char *names[STATS_KINDS] = { "full", "update", "anim" };
-    char line[320];
+    static char line[640];
+    static char t[5][16];
     uint32_t open_ms = MAX((end_us - stats.open_us) / 1000, 1);
     uint32_t busy_us = 0;
     for (int k = 0; k < STATS_KINDS; k++)
         busy_us += stats.total_us[k];
     // permille of CPU time, from busy us / open ms
     uint32_t permille = busy_us / open_ms;
-    // ML's snprintf has no %u; values here fit in an int
-    int len = snprintf(line, sizeof(line), "%d ms open, cpu %d.%d%%:",
-                       (int)open_ms,
-                       (int)(permille / 10), (int)(permille % 10));
+    // No "%%": Canon's vsnprintf takes an argument for it, which
+    // shifts all later ones (ML code passes a dummy 0 instead)
+    int len = snprintf(line, sizeof(line),
+                       "%s %d ms open, cpu %d.%d%s, init %s (lut %s), vram %x, buf %x:",
+                       stats.variant ? stats.variant : "?", (int)open_ms,
+                       (int)(permille / 10), (int)(permille % 10), "%",
+                       fmt_ms(t[0], stats.init_us), fmt_ms(t[1], stats.lut_us),
+                       (int)stats.vram_addr, (int)stats.buf_addr);
+    // libc snprintf returns the untruncated length; keep within line
+    len = MIN(len, (int)sizeof(line) - 1);
     for (int k = 0; k < STATS_KINDS; k++)
     {
         uint32_t n = MAX(stats.count[k], 1);
-        uint32_t avg_us = stats.total_us[k] / n;
+        uint32_t parts = stats.render_us[k] + stats.flush_us[k];
+        uint32_t menu_us = stats.total_us[k] - MIN(parts, stats.total_us[k]);
         len += snprintf(line + len, sizeof(line) - len,
-                        " %s %d x %d.%d ms (max %d.%d) %d px;",
+                        " %s %d x %s ms (max %s) %d px %d fl, menu %s render %s flush %s;",
                         names[k], (int)stats.count[k],
-                        (int)(avg_us / 1000), (int)(avg_us / 100 % 10),
-                        (int)(stats.max_us[k] / 1000), (int)(stats.max_us[k] / 100 % 10),
-                        (int)(stats.px[k] / n));
+                        fmt_ms(t[0], stats.total_us[k] / n), fmt_ms(t[1], stats.max_us[k]),
+                        (int)(stats.px[k] / n), (int)(stats.flushes[k] / n),
+                        fmt_ms(t[2], menu_us / n),
+                        fmt_ms(t[3], stats.render_us[k] / n), fmt_ms(t[4], stats.flush_us[k] / n));
+        len = MIN(len, (int)sizeof(line) - 1);
     }
     len += snprintf(line + len, sizeof(line) - len, "\n");
+    len = MIN(len, (int)sizeof(line) - 1);
 
     FILE *f = FIO_CreateFileOrAppend(STATS_LOG);
     if (f == NULL)
@@ -707,6 +744,8 @@ static void lvgl_ui_close(void)
     take_semaphore(lvgl_ui_sem, 0);
     display_wanted = 0;
     next_frame_ms = 0;
+    stats.variant = lvgl_port_variant_name(); // before stop changes it
+    stats.buf_addr = lvgl_port_draw_buf_addr();
     lvgl_port_display_stop();
     int frames = stats.count[STATS_FULL] + stats.count[STATS_UPDATE];
     give_semaphore(lvgl_ui_sem);
@@ -732,12 +771,17 @@ static int lvgl_ui_redraw(int full_redraw)
     next_frame_ms = 0;
     if (!display_wanted)
         goto out;
-    if (lvgl_port_init() != 0)
-        goto out;
     if (!ui.built)
+    {
+        uint32_t t_init = now_us();
+        if (lvgl_port_init() != 0)
+            goto out;
         build_ui();
+        stats.init_us = now_us() - t_init;
+    }
     if (lvgl_port_display_start() != 0)
         goto out;
+    stats.vram_addr = (uint32_t)(uintptr_t)bmp_vram();
     if (full_redraw)
     {
         lvgl_port_invalidate_all();
