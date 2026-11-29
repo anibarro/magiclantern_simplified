@@ -108,7 +108,8 @@ static struct
     uint32_t open_us;
     uint32_t init_us;        // lvgl_port_init() + build_ui(), first open only
     uint32_t lut_us;         // part of init_us
-    const char *variant;     // see variants[] in lvgl_port.c
+    uint32_t heap_peak;      // LVGL heap, peak use since init
+    uint32_t heap_total;
     uint32_t buf_addr;       // draw buffer and BMP VRAM, to see
     uint32_t vram_addr;      // if they are cacheable
     uint32_t count[STATS_KINDS];
@@ -676,7 +677,7 @@ static char *fmt_ms(char *buf, uint32_t us)
 }
 
 // One line per menu session in STATS_LOG, e.g.
-// "word48 12345 ms open, cpu 3.1%, init 0.0 (lut 0.0), vram 4..., buf 0...:
+// "12345 ms open, cpu 3.1%, init 0.0 (lut 0.0), heap 30000 / 65536, vram 4..., buf 0...:
 //  full 2 x 41.2 ms (max 60.1) 345600 px 10 fl, menu 1.0 render 30.1 flush 10.1; ..."
 // Times after the px count are averages per frame, parts of the first:
 // menu is ML's side (update functions, our widget updates).
@@ -696,10 +697,11 @@ static void stats_write(uint32_t end_us)
     // No "%%": Canon's vsnprintf takes an argument for it, which
     // shifts all later ones (ML code passes a dummy 0 instead)
     int len = snprintf(line, sizeof(line),
-                       "%s %d ms open, cpu %d.%d%s, init %s (lut %s), vram %x, buf %x:",
-                       stats.variant ? stats.variant : "?", (int)open_ms,
+                       "%d ms open, cpu %d.%d%s, init %s (lut %s), heap %d / %d, vram %x, buf %x:",
+                       (int)open_ms,
                        (int)(permille / 10), (int)(permille % 10), "%",
                        fmt_ms(t[0], stats.init_us), fmt_ms(t[1], stats.lut_us),
+                       (int)stats.heap_peak, (int)stats.heap_total,
                        (int)stats.vram_addr, (int)stats.buf_addr);
     // libc snprintf returns the untruncated length; keep within line
     len = MIN(len, (int)sizeof(line) - 1);
@@ -744,7 +746,7 @@ static void lvgl_ui_close(void)
     take_semaphore(lvgl_ui_sem, 0);
     display_wanted = 0;
     next_frame_ms = 0;
-    stats.variant = lvgl_port_variant_name(); // before stop changes it
+    lvgl_port_heap_usage(&stats.heap_peak, &stats.heap_total);
     stats.buf_addr = lvgl_port_draw_buf_addr();
     lvgl_port_display_stop();
     int frames = stats.count[STATS_FULL] + stats.count[STATS_UPDATE];

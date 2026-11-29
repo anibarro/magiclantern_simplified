@@ -705,29 +705,6 @@ int main(int argc, char **argv)
     frame(dir, "17_reopened", 1, 0);
     renderer->close();
 
-    // Each session uses the next draw buffer / flush variant (see
-    // lvgl_port.c); all must give the same pixels.  Unaligned
-    // dirty areas (the pick list) exercise the byte head / tail.
-    static uint8_t ref_vram[sizeof(vram)];
-    for (int i = 0; i < 8; i++)
-    {
-        renderer->open();
-        set_view(m_debug, NULL, 1);
-        select_entry(m_debug, 4);
-        memset(vram, 0xee, sizeof(vram));
-        renderer->redraw(1);
-        set_view(m_debug, NULL, 0);
-        renderer->redraw(0);
-        renderer->close();
-        if (i == 0)
-            memcpy(ref_vram, vram, sizeof(vram));
-        else if (memcmp(ref_vram, vram, sizeof(vram)) != 0)
-        {
-            printf("FAIL: flush variant of session %d draws different pixels\n", i);
-            failures++;
-        }
-    }
-    select_entry(m_debug, 0);
 
     // close() appends one stats line per menu session
     char log_path[512];

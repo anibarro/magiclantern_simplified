@@ -28,34 +28,17 @@
 #define LVGL_PORT_W 720
 #define LVGL_PORT_H 480
 
-// Draw buffer height and how flush_cb writes to the screen.
+// 48 lines * 720 px * 2 bytes = 69120 bytes, only while menu shown.
 //
-// TEMPORARY experiment: we don't know yet which is fastest on a real
-// cam (uncached VRAM writes, 8 kB data cache), and qemu timing means
-// nothing.  So each menu session uses the next variant, and the stats
-// log names it; one cam test then compares them all.  Pick one and
-// remove the table once measured, see DESIGN.md "Frame timing".
-enum { FLUSH_BYTE, FLUSH_WORD, FLUSH_COPY };
-static const struct lvgl_port_variant
-{
-    const char *name;
-    int buf_lines;  // 48 lines * 720 px * 2 bytes = 69120 bytes
-    int flush;
-} variants[] = {
-    { "byte48", 48, FLUSH_BYTE }, // one byte store per pixel
-    { "word48", 48, FLUSH_WORD }, // one 32 bit store per 4 pixels
-    { "copy48", 48, FLUSH_COPY }, // convert a line in cache, then memcpy
-    { "word12", 12, FLUSH_WORD }, // smaller buffer, closer to cache size
-};
-static int variant = 0;
+// Measured on EOS M (DESIGN.md "Frame timing"): 12 lines doubled
+// LVGL's render time (more strips, each walks the widget tree again),
+// so going below 48 lines trades RAM for speed.
+#define LVGL_PORT_BUF_LINES 48
 
 static int lvgl_port_initialised = 0;
 static struct lvgl_port_stats port_stats; // see lvgl_port_take_stats()
 static lv_display_t *lvgl_display = NULL;
 static void *draw_buf = NULL;
-
-// one converted line, in cacheable RAM, for FLUSH_COPY
-static uint32_t line_buf[LVGL_PORT_W / 4];
 
 // Reference RGB for the portable ML palette indices.  This mirrors
 // indexed2rgbLUT[] in src/bmp.c, which in turn emulates the Canon
@@ -165,37 +148,25 @@ static inline uint32_t to_ml4(const uint16_t *src)
            | (to_ml(src[2]) << 16) | (to_ml(src[3]) << 24);
 }
 
-// Converts one line of w pixels to dst.  BMP VRAM is uncached on
-// most cams, so each store is a bus write: FLUSH_WORD writes 4 pixels
-// per store, FLUSH_COPY lets memcpy do (burst) multiple word stores.
+// Converts one line of w pixels to dst, 4 pixels per 32 bit store.
+// On EOS M this flushed ~0.16 us/px against ~0.24 for one byte store
+// per pixel; converting a line in a cached buffer and then memcpy()
+// was slower (~0.29).  DESIGN.md "Frame timing" has the numbers.
 static void flush_line(uint8_t *dst, const uint16_t *src, int w)
 {
-    int flush = variants[variant].flush;
-    if (flush == FLUSH_COPY)
+    // bytes until dst is word aligned, then words, then the rest
+    while (w > 0 && ((uintptr_t)dst & 3))
     {
-        // same alignment as dst, so memcpy can use word stores
-        uint8_t *line = (uint8_t *)line_buf + ((uintptr_t)dst & 3);
-        for (int x = 0; x < w; x++)
-            line[x] = to_ml(src[x]);
-        memcpy(dst, line, w);
-        return;
+        *dst++ = to_ml(*src++);
+        w--;
     }
-    if (flush == FLUSH_WORD)
+    uint32_t *dst32 = (uint32_t *)dst;
+    for (; w >= 4; w -= 4)
     {
-        // bytes until dst is word aligned, then words, then the rest
-        while (w > 0 && ((uintptr_t)dst & 3))
-        {
-            *dst++ = to_ml(*src++);
-            w--;
-        }
-        uint32_t *dst32 = (uint32_t *)dst;
-        for (; w >= 4; w -= 4)
-        {
-            *dst32++ = to_ml4(src);
-            src += 4;
-        }
-        dst = (uint8_t *)dst32;
+        *dst32++ = to_ml4(src);
+        src += 4;
     }
+    dst = (uint8_t *)dst32;
     while (w-- > 0)
         *dst++ = to_ml(*src++);
 }
@@ -281,7 +252,7 @@ int lvgl_port_display_start(void)
     if (draw_buf != NULL)
         return 0;
 
-    uint32_t size = LVGL_PORT_W * variants[variant].buf_lines * 2;
+    uint32_t size = LVGL_PORT_W * LVGL_PORT_BUF_LINES * 2;
     draw_buf = malloc(size);
     if (draw_buf == NULL)
         return -1;
@@ -299,7 +270,6 @@ void lvgl_port_display_stop(void)
     // lvgl_port_refresh() between start and stop.
     free(draw_buf);
     draw_buf = NULL;
-    variant = (variant + 1) % COUNT(variants); // see variants[]
 }
 
 void lvgl_port_invalidate_all(void)
@@ -340,9 +310,16 @@ void lvgl_port_take_stats(struct lvgl_port_stats *stats)
     memset(&port_stats, 0, sizeof(port_stats));
 }
 
-const char *lvgl_port_variant_name(void)
+void lvgl_port_heap_usage(uint32_t *peak, uint32_t *total)
 {
-    return variants[variant].name;
+    *peak = 0;
+    *total = 0;
+    if (!lvgl_port_initialised)
+        return;
+    lv_mem_monitor_t mon;
+    lv_mem_monitor(&mon); // walks the pool; only call it rarely
+    *peak = mon.max_used;
+    *total = mon.total_size;
 }
 
 uint32_t lvgl_port_draw_buf_addr(void)

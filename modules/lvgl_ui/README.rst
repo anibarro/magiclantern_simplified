@@ -8,7 +8,7 @@ Unload the module to get the classic menu back.
 Some screens still use the classic look (junkie menu, help, LiveView
 transparent menus, customize mode, pages that draw themselves).
 
-RAM: 222 kB code (154 kB Thumb build), plus 64 kB heap and 69 kB
+RAM: 212 kB code (147 kB Thumb build), plus 64 kB heap and 69 kB
 draw buffer while the menu is open.  Not for low memory cams.
 
 Build: ``./fetch_lvgl.sh``, then ``make`` (ARM) or

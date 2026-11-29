@@ -43,9 +43,9 @@ struct lvgl_port_stats
 };
 void lvgl_port_take_stats(struct lvgl_port_stats *stats);
 
-// For the stats log: the draw buffer / flush variant in use, and
-// where the draw buffer is (tells if it's cacheable)
-const char *lvgl_port_variant_name(void);
+// For the stats log: LVGL heap (LV_MEM_SIZE pool) peak use since
+// init and its size, in bytes; where the draw buffer is (cacheable?)
+void lvgl_port_heap_usage(uint32_t *peak, uint32_t *total);
 uint32_t lvgl_port_draw_buf_addr(void);
 
 #endif // _lvgl_port_h_

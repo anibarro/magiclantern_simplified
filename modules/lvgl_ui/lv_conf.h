@@ -107,18 +107,20 @@
 #define LV_USE_FLEX             1
 #define LV_USE_GRID             0
 
-/* Widgets, keep this list short */
+/* Widgets, keep this list short: lvgl_menu.c only uses plain objects
+ * and labels.  Each enabled widget costs code even when unused, as the
+ * default theme references it (~12 kB for these, ARM). */
 #define LV_USE_LABEL        1
-#define LV_USE_BUTTON       1
-#define LV_USE_LIST         1
-#define LV_USE_SWITCH       1
-#define LV_USE_BAR          1
-#define LV_USE_SLIDER       1
+#define LV_USE_BUTTON       0
+#define LV_USE_LIST         0
+#define LV_USE_SWITCH       0
+#define LV_USE_BAR          0
+#define LV_USE_SLIDER       0
 #define LV_USE_ROLLER       0
 #define LV_USE_DROPDOWN     0
 #define LV_USE_TABVIEW      0
 #define LV_USE_MSGBOX       0
-#define LV_USE_IMAGE        1
+#define LV_USE_IMAGE        0
 #define LV_USE_LINE         0
 
 #define LV_USE_ANIMIMG      0

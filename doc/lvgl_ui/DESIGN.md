@@ -224,13 +224,34 @@ in under 1 ms, with the flush loop alone the biggest single function
 in gprof.  Suspects on the cam: byte stores to uncached BMP VRAM, and
 the 8 kB data cache against a 69 kB draw buffer.
 
-So, temporarily, each menu session uses the next of 4 variants
-(`variants[]` in lvgl_port.c), named first in its log line: byte
-stores (as before), 32 bit stores, convert a line in cache then
-`memcpy`, and 32 bit stores with a 12 line (17 kB) draw buffer.  The
-host test checks all give the same pixels.  Opening the menu 8 times
-on a cam gives each variant two sessions; pick the best, remove the
-table.
+To find out, one build cycled 4 draw buffer / flush variants per menu
+session (EOS M, ARM, 2 sessions each).  Flush cost per pixel, key
+press redraws / full redraws:
+
+| variant                               | flush us/px    | render us/px |
+|---------------------------------------|----------------|--------------|
+| byte store per pixel, 48 lines        | 0.24 / 0.25-0.40 | ~0.30      |
+| 32 bit store per 4 pixels, 48 lines   | 0.16 / 0.14-0.23 | ~0.30      |
+| convert line in cache, then `memcpy`  | 0.29 / 0.23-0.26 | ~0.30-0.44 |
+| 32 bit stores, 12 lines (17 kB)       | 0.16 / 0.18-0.19 | ~0.59      |
+
+Kept: 32 bit stores, 48 lines.  A smaller buffer doubles LVGL's
+render time (4x the strips, each walking the widget tree again), and
+the user saw tearing with the two slow variants: we write straight into
+the visible BMP buffer, strip by strip, so a slower frame shows the
+top-to-bottom update for longer.  Typical key press now: ~50 ms (menu
+~13, render ~25, flush ~13).
+
+Caveats: times are wall clock, so other tasks preempting
+`menu_redraw_task` count too; identical full redraws ranged 160 to
+330 ms.  The palette table took 204 ms of the first open (could be
+precomputed at build time).  BMP VRAM was at 0x01307100 on EOS M, a
+cacheable address (no 0x40000000 bit); unknown whether that region is
+write-through, but ML has always drawn there.
+
+Tearing could be removed without new RAM on Digic 4 / 5 by flushing
+into Canon's idle BMP buffer and copying only the dirty area to the
+visible one when the frame is done (classic copies the whole screen).
 
 `menu_open()` calls the renderer's `open()` before setting
 `menu_shown`: `piggyback_canon_menu()` floods redraws for 200 ms, and
@@ -275,9 +296,58 @@ register a renderer at all (4-bit BMP, see risks).
   fall onto the gray ramp, which is dense, so they look smooth on
   gray backgrounds.  Accent-coloured edges are coarser.
 
-RAM budget while the menu is open: module code (154..222 kB) +
-LVGL pool 64 kB + draw buffer 69 kB + LUT 4 kB.  While closed, the
-draw buffer is freed.
+RAM budget while the menu is open: module code (147..212 kB, plus
+6 kB static data) + LVGL pool 64 kB + draw buffer 69 kB.  While
+closed, the draw buffer is freed; the pool stays.
+
+**Memory, classic vs LVGL** (EOS M build, 2026-11-29):
+
+| | classic (core) | lvgl_ui ARM | lvgl_ui Thumb |
+|---|---|---|---|
+| code + const + static, always loaded | ~50 kB (menu.o 46 kB, menuhelp, menuindex) | 218 kB | 153 kB |
+| extra while menu open | none (draws into Canon's BMP buffers) | 64 kB pool + 69 kB buffer | same |
+| total with menu open | ~50 kB | ~350 kB | ~285 kB |
+
+lvgl_ui comes on top of classic: menu.c stays in core as the model
+and fallback.  Pool use: 37.6 kB peak on the 64 bit host test; the
+cam's figure is in the stats log ("heap peak / total").
+
+Where the module's code goes (ARM, after gc): LVGL core (objects,
+styles, refresh, scroll, events) ~53 kB, SW drawing ~62 kB (of which
+masks / rounded corners 6, box shadow 6, blur 4, arcs 2, images 7),
+misc (anim, style, text, cache) ~27 kB, font 22 kB (const), widgets
+(label) ~7 kB after disabling unused ones (was 16), theme 7 kB, flex
+6 kB, image decoders + fs ~9 kB, our code ~9 kB plus 4 kB palette
+table.
+
+Options to shrink, with rough savings (ARM; Thumb code is ~0.7x):
+
+| option | saves | cost |
+|---|---|---|
+| Thumb build by default | ~65 kB code | needs a cam test |
+| pool sized from the cam's peak | ~20-25 kB while open | none |
+| free LVGL (`lv_deinit()`, pool) on menu close | 64 kB while closed | rebuild widgets on every open |
+| draw buffer 24 lines | 35 kB while open | render ~1.5x slower |
+| no rounded corners / shadows (`LV_DRAW_SW_COMPLEX 0`) | ~18 kB code | square look |
+| no default theme, style everything ourselves | ~7 kB | more code in lvgl_menu.c |
+| no flex layout, place rows ourselves | ~6 kB | more code in lvgl_menu.c |
+| ML's own RBF fonts through an LVGL font driver | 22 kB const | no anti-aliasing; same text size as classic |
+| no animations | ~4 kB | no smooth scroll / slide |
+
+Animations are cheap in memory (lv_anim plus our two users); their
+cost is CPU, and only while something moves.
+
+**Screen sizes.**  ML draws every menu on a 720x480 BMP canvas on all
+DryOS cams (HDMI / RCA: classic scales or offsets that frame; the
+renderer declines there and when the menu is upside down, see 4.2).
+VxWorks cams (360x240, 4 bit) are refused.  So the layout fits
+everywhere, but the physical LCD differs: e.g. 1100D (also the
+`CONFIG_LOW_MEM_CAM`) has a 230k dot LCD, about 320x240.  Simulating
+that (box filter 720x480 -> 320x240) the menu stays readable, but
+Montserrat 20 and the dim gray help text come out thinner and smaller
+than classic's large font.  Sizes in lvgl_menu.c are fixed pixels
+(row 38, 9 rows, bars 48 / 80); deriving them from the font height
+would let a larger font (or ML's fonts) change the layout by itself.
 
 ### 4.4 Flexibility: more than the current menu can do
 
@@ -303,8 +373,8 @@ without changing the menu API for existing users:
 ```
 cd modules/lvgl_ui
 ./fetch_lvgl.sh          # clones LVGL v9.6.0 into ./lvgl (gitignored)
-make                     # ARM, 222 kB
-make LVGL_UI_THUMB=y     # Thumb, 154 kB, see 5.1
+make                     # ARM, 212 kB
+make LVGL_UI_THUMB=y     # Thumb, 147 kB, see 5.1
 ```
 
 Then copy `build/lvgl_ui.mo` to `ML/modules/` on the card and enable
