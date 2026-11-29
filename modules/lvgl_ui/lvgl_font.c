@@ -1,0 +1,282 @@
+/**
+ * ML's text in LVGL fonts.
+ *
+ * Installs a glyph backend (struct font_glyph_backend, bmp.h) on ML's
+ * proportional font slots, so everything ML draws with them (bmp_printf()
+ * and friends, info bars, dialogs, classic menu screens) uses anti-aliased
+ * LVGL fonts, and their RBF glyphs are freed.  The slots keep their
+ * height, so layouts made for them still fit; widths are the LVGL
+ * font's, which ML's text functions take into account by themselves.
+ *
+ * The fonts are LVGL's Montserrat, cut down to what ML uses
+ * (fonts/subset_font.py), the same the LVGL menu uses.  The two
+ * monospaced terminal fonts stay RBF for now: they need a monospaced
+ * replacement.  See doc/lvgl_ui/DESIGN.md section 8.8.
+ *
+ * Glyphs are drawn straight into bmp_vram(), from any task, using only
+ * the font data and per-font tables built at install: no LVGL calls and
+ * no shared buffers while drawing.
+ */
+
+#include <dryos.h>
+#include <bmp.h>
+
+#include "lvgl.h"
+#include "lvgl_port.h"
+#include "lvgl_font.h"
+
+LV_FONT_DECLARE(ml_font_sans_20)
+LV_FONT_DECLARE(ml_font_sans_24)
+LV_FONT_DECLARE(ml_font_sans_28)
+
+// ML character codes 0x7F..0x9F are glyphs of its RBF fonts (SYM_* in
+// bmp.h).  Each becomes one glyph of our fonts (cp) or, where they don't
+// have one, a short ASCII text.
+struct ml_symbol
+{
+    uint32_t cp;
+    const char *text;
+};
+
+static const struct ml_symbol ml_symbols[] = {
+    [0x7F - 0x7F] = { 0, "..." },        // SYM_DOTS
+    [0x80 - 0x7F] = { 0, "ISO" },        // SYM_ISO
+    [0x81 - 0x7F] = { 0, "f/" },         // SYM_F_SLASH
+    [0x82 - 0x7F] = { 0, "1/" },         // SYM_1_SLASH
+    [0x83 - 0x7F] = { 0x00B0, NULL },    // SYM_DEGREE
+    [0x84 - 0x7F] = { 0, "u" },          // SYM_MICRO
+    [0x85 - 0x7F] = { 0, "+/-" },        // SYM_PLUSMINUS
+    [0x86 - 0x7F] = { 0, "LV" },         // SYM_LV
+    [0x87 - 0x7F] = { 0x2022, NULL },    // SYM_BULLET
+    [0x88 - 0x7F] = { 0, "x" },          // SYM_TIMES
+    [0x89 - 0x7F] = { 0, "c" },          // SYM_SMALL_C
+    [0x8A - 0x7F] = { 0, "m" },          // SYM_SMALL_M
+    [0x8B - 0x7F] = { 0, "inf" },        // SYM_INFTY
+    [0x8C - 0x7F] = { 0xF071, NULL },    // SYM_WARNING, LV_SYMBOL_WARNING
+    [0x8D - 0x7F] = { 0, "(c)" },        // SYM_COPYRIGHT
+    [0x8E - 0x7F] = { 0, "(R)" },        // SYM_REGTRMARK
+    [0x8F - 0x7F] = { 0, "TM" },         // SYM_TRADEMARK
+    [0x90 - 0x7F] = { 0, "[ ]" },        // SYM_THIN_BOX
+    [0x91 - 0x7F] = { 0, "[x]" },        // SYM_THIN_FBOX
+    [0x92 - 0x7F] = { 0, "#" },          // SYM_FILLRSQUARE
+    [0x93 - 0x7F] = { 0x2022, NULL },    // SYM_FILLCIRCLE
+    [0x94 - 0x7F] = { 0xF04B, NULL },    // SYM_PLAYICON, LV_SYMBOL_PLAY
+    [0x9E - 0x7F] = { 0, "DR" },         // SYM_DR
+    [0x9F - 0x7F] = { 0, "ETTR" },       // SYM_ETTR
+};
+
+// ML's proportional slots and the font drawing each; slot heights are
+// 23, 28, 32 (22 for FONT_SANS_23 on low resolution LCDs), line
+// heights 22, 27, 30, so each fits its slot.
+static const struct
+{
+    uint32_t slot;
+    const lv_font_t *font;
+} ml_font_slots[] = {
+    { FONT_SANS_23, &ml_font_sans_20 },
+    { FONT_SANS_28, &ml_font_sans_24 },
+    { FONT_SANS_32, &ml_font_sans_28 },
+};
+
+// One font slot drawn by us, tables built at install (768 bytes)
+struct ml_font
+{
+    const lv_font_t *font;
+    const lv_font_fmt_txt_dsc_t *dsc;
+    uint8_t gid[256];               // glyph of each ML code, 0: none
+    uint8_t text[256];              // or, 1 + index in ml_symbols: its ASCII text
+    uint8_t width[256];             // advance of each ML code, pixels
+};
+
+static struct ml_font ml_fonts[COUNT(ml_font_slots)];
+
+static int installed = 0;
+
+static void build_tables(struct ml_font *f, const lv_font_t *font)
+{
+    f->font = font;
+    f->dsc = font->dsc;
+    memset(f->gid, 0, sizeof(f->gid));
+    memset(f->width, 0, sizeof(f->width));
+    memset(f->text, 0, sizeof(f->text));
+
+    // single glyphs first: ASCII and the symbols that have one
+    for (int ch = 0x20; ch <= 0xFF; ch++)
+    {
+        uint32_t cp = '?'; // Latin-1 and unknown codes: not in our fonts
+        if (ch < 0x7F)
+            cp = ch;
+        else if (ch - 0x7F < COUNT(ml_symbols))
+        {
+            const struct ml_symbol *s = &ml_symbols[ch - 0x7F];
+            if (s->text != NULL)
+            {
+                f->text[ch] = 1 + (ch - 0x7F);
+                continue;
+            }
+            if (s->cp != 0)
+                cp = s->cp;
+        }
+
+        lv_font_glyph_dsc_t g;
+        if (!lv_font_get_glyph_dsc(f->font, &g, cp, 0) || g.is_placeholder)
+            lv_font_get_glyph_dsc(f->font, &g, '?', 0);
+        f->gid[ch] = g.gid.index;
+        f->width[ch] = MIN(g.adv_w, 127); // RBF widths are signed chars
+    }
+    // then symbols drawn as ASCII text
+    for (int ch = 0x7F; ch <= 0xFF; ch++)
+    {
+        if (f->text[ch] == 0)
+            continue;
+        int w = 0;
+        for (const char *p = ml_symbols[f->text[ch] - 1].text; *p; p++)
+            w += f->width[(uint8_t)*p];
+        f->width[ch] = MIN(w, 127);
+    }
+    f->width['\t'] = MIN(4 * f->width[' '], 127);
+}
+
+// Pixel alpha (0..255) of a glyph bitmap, packed MSB first, no padding
+static inline uint32_t glyph_alpha(const uint8_t *bitmap, int bpp, int i)
+{
+    int per_byte = 8 / bpp;
+    int shift = 8 - bpp * (i % per_byte + 1);
+    uint32_t mask = (1 << bpp) - 1;
+    uint32_t v = (bitmap[i / per_byte] >> shift) & mask;
+    return v * 255 / mask;
+}
+
+// Alpha at glyph pixel (gx, gy), 0 outside the glyph box
+static inline uint32_t alpha_at(const lv_font_fmt_txt_glyph_dsc_t *g, const uint8_t *bitmap,
+                                int bpp, int gx, int gy)
+{
+    if (gx < 0 || gy < 0 || gx >= g->box_w || gy >= g->box_h)
+        return 0;
+    return glyph_alpha(bitmap, bpp, gy * g->box_w + gx);
+}
+
+// Drawing area: the cell, within the BMP limits
+struct clip
+{
+    int x1, y1, x2, y2; // inclusive
+};
+
+static inline void put(uint8_t *vram, const struct clip *c, int x, int y,
+                       uint8_t colour, uint32_t a)
+{
+    if (a == 0 || x < c->x1 || x > c->x2 || y < c->y1 || y > c->y2)
+        return;
+    uint8_t *p = vram + y * BMPPITCH + x;
+    *p = lvgl_port_mix_index(colour, *p, a);
+}
+
+static void draw_one(const struct ml_font *f, uint8_t *vram, const struct clip *c,
+                     int pen_x, int cell_y, int cell_h, int gid,
+                     uint8_t fg, uint8_t bg, int shadow)
+{
+    if (gid == 0)
+        return;
+    const lv_font_fmt_txt_glyph_dsc_t *g = &f->dsc->glyph_dsc[gid];
+    const uint8_t *bitmap = f->dsc->glyph_bitmap + g->bitmap_index;
+    int bpp = f->dsc->bpp;
+    const lv_font_t *font = f->font;
+
+    // the font's line centred in the cell; glyph box from the baseline,
+    // as lv_draw_label() places it
+    int line_top = cell_y + (cell_h - font->line_height) / 2;
+    int x0 = pen_x + g->ofs_x;
+    int y0 = line_top + font->line_height - font->base_line - g->box_h - g->ofs_y;
+
+    if (shadow)
+    {
+        // outline: bg where any neighbour is covered, like RBF's shadow
+        for (int gy = -1; gy <= g->box_h; gy++)
+        {
+            for (int gx = -1; gx <= g->box_w; gx++)
+            {
+                uint32_t m = 0;
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dx = -1; dx <= 1; dx++)
+                        m = MAX(m, alpha_at(g, bitmap, bpp, gx + dx, gy + dy));
+                put(vram, c, x0 + gx, y0 + gy, bg, m);
+            }
+        }
+    }
+
+    for (int gy = 0; gy < g->box_h; gy++)
+        for (int gx = 0; gx < g->box_w; gx++)
+            put(vram, c, x0 + gx, y0 + gy, fg, glyph_alpha(bitmap, bpp, gy * g->box_w + gx));
+}
+
+static void draw_glyph(void *data, int x, int y, int ch, int w, int h, uint32_t fontspec)
+{
+    const struct ml_font *f = data;
+    uint8_t *vram = bmp_vram();
+    if (vram == NULL || w <= 0)
+        return;
+
+    uint8_t fg = FONT_FG(fontspec);
+    uint8_t bg = FONT_BG(fontspec);
+    int shadow = (fontspec & SHADOW_MASK) && bg != NO_BG_ERASE;
+
+    // like RBF: nothing outside the cell; condensed (justified text)
+    // skips the first column
+    struct clip c = {
+        .x1 = MAX(x + ((fontspec & FONT_CONDENSED) ? 1 : 0), BMP_W_MINUS),
+        .y1 = MAX(y, BMP_H_MINUS + 1),
+        .x2 = MIN(x + w - 1, BMP_W_PLUS - 1),
+        .y2 = MIN(y + h - 1, BMP_H_PLUS - 1),
+    };
+    if (c.x1 > c.x2 || c.y1 > c.y2)
+        return;
+
+    if (!(fontspec & SHADOW_MASK) && bg != NO_BG_ERASE)
+    {
+        for (int yy = c.y1; yy <= c.y2; yy++)
+            memset(vram + yy * BMPPITCH + c.x1, bg, c.x2 - c.x1 + 1);
+    }
+
+    if (f->text[ch] != 0)
+    {
+        int pen = x;
+        for (const char *p = ml_symbols[f->text[ch] - 1].text; *p; p++)
+        {
+            draw_one(f, vram, &c, pen, y, h, f->gid[(uint8_t)*p], fg, bg, shadow);
+            pen += f->width[(uint8_t)*p];
+        }
+        return;
+    }
+    draw_one(f, vram, &c, x, y, h, f->gid[ch], fg, bg, shadow);
+}
+
+static const struct font_glyph_backend lvgl_glyph_backend = {
+    .draw_glyph = draw_glyph,
+};
+
+int lvgl_font_install(void)
+{
+    if (installed)
+        return 0;
+    lvgl_port_palette_init();
+    for (int i = 0; i < COUNT(ml_fonts); i++)
+    {
+        build_tables(&ml_fonts[i], ml_font_slots[i].font);
+        if (font_set_glyph_backend(ml_font_slots[i].slot, &lvgl_glyph_backend,
+                                   &ml_fonts[i], ml_fonts[i].width) != 0)
+        {
+            DryosDebugMsg(0, 15, "[lvgl_ui] font slot %d stays RBF", i);
+        }
+    }
+    installed = 1;
+    return 0;
+}
+
+void lvgl_font_uninstall(void)
+{
+    if (!installed)
+        return;
+    for (int i = 0; i < COUNT(ml_fonts); i++)
+        font_set_glyph_backend(ml_font_slots[i].slot, NULL, NULL, NULL);
+    installed = 0;
+}

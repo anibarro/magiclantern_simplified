@@ -103,8 +103,12 @@
  * larger sizes can be loaded at runtime from card with lv_binfont
  * (ML/fonts/), so they cost no autoexec.bin space. */
 #define LV_FONT_MONTSERRAT_14   0
-#define LV_FONT_MONTSERRAT_20   1
-#define LV_FONT_DEFAULT         &lv_font_montserrat_20
+#define LV_FONT_MONTSERRAT_20   0
+/* ML's fonts: LVGL's Montserrat cut down to what ML uses, 2 bpp, made
+ * at build time by fonts/subset_font.py (Makefile).  Also draw all of
+ * ML's text, see lvgl_font.c. */
+#define LV_FONT_CUSTOM_DECLARE  LV_FONT_DECLARE(ml_font_sans_20)
+#define LV_FONT_DEFAULT         &ml_font_sans_20
 #define LV_USE_FONT_PLACEHOLDER 1
 #define LV_USE_FONT_COMPRESSED  0
 

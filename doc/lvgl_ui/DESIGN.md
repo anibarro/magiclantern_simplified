@@ -922,6 +922,35 @@ What it takes:
   menus and info bars, to be measured for the LiveView overlays drawn
   several times a second.
 
+**First step, implemented (2026-11-30):** lvgl_ui draws ML's three
+proportional font slots (FONT_SANS_23 / 28 / 32, i.e. FONT_MED,
+FONT_MED_LARGE, FONT_LARGE) with LVGL fonts, for all of ML's text.
+
+- Core (`rbf_font.c`, `bmp.h`): `font_set_glyph_backend()`.  A module
+  gives a glyph drawing function and the width of each of the 256 ML
+  codes; the slot keeps its height.  All of rbf_font.c's text code
+  (alignment, justify, fill, multiline, clipping, widths) is unchanged:
+  only `rbf_draw_char()` asks the backend first.  The RBF glyphs of
+  the slot are freed; `NULL` reloads them from the card.
+- Module (`lvgl_font.c`): Montserrat 20 / 24 / 28 (line heights 22 /
+  27 / 30, slots 23 / 28 / 32).  At install, per font, a table from ML
+  code to glyph id and width (SYM_* codes to their glyph or a short
+  ASCII text).  Drawing reads the packed glyph bits directly and mixes
+  them into `bmp_vram()` in palette space: no LVGL calls, no shared
+  buffers, safe from any task.  Background fill, shadow (outline) and
+  condensed as RBF does them.
+- Fonts (`fonts/subset_font.py`, run by the Makefile): LVGL's stock
+  Montserrat cut to ASCII + degree + bullet + 3 icons, at 2 bpp.  The
+  menu uses the same 20 px font.  Sizes (ARM objects): 7.8 / 9.3 /
+  11.1 kB, 28 kB in all, against 47 kB of RBF glyphs freed (argnor23,
+  28, 32) and the 21 kB stock Montserrat 20 the menu carried.
+- The palette table (RGB444 -> index) is now filled lazily, per colour
+  used: building all of it took 200-300 ms on EOS M at first menu open.
+- Not yet: the two monospaced terminal fonts (FONT_SMALL = term12,
+  FONT_MONO_20) stay RBF until there is a monospaced font to use; mu,
+  plus-minus, times, infinity are ASCII stand-ins until the fonts are
+  made with those glyphs; Latin-1 shows '?'.
+
 ### 8.7 Next steps, in order, each reporting its memory cost
 
 1. Done: L8 is the only path, `LV_MEM_SIZE` 40 kB (64 kB in the 64 bit host test).

@@ -20,10 +20,24 @@ WARN = -Wall -Wextra -Wno-unused-parameter
 
 LVGL_SRCS = $(shell find $(LVGL_DIR)/src -name '*.c')
 LVGL_OBJS = $(patsubst $(LVGL_DIR)/%.c,$(BUILD)/lvgl/%.o,$(LVGL_SRCS))
-OBJS = $(BUILD)/host_test.o $(BUILD)/lvgl_menu.o $(BUILD)/lvgl_port.o $(LVGL_OBJS)
+# ML's fonts, made as in ../Makefile
+FONT_SIZES = 20 24 28
+FONT_BPP = 2
+FONT_OBJS = $(patsubst %,$(BUILD)/ml_font_sans_%.o,$(FONT_SIZES))
+
+OBJS = $(BUILD)/host_test.o $(BUILD)/lvgl_menu.o $(BUILD)/lvgl_port.o \
+       $(BUILD)/lvgl_font.o $(FONT_OBJS) $(LVGL_OBJS)
 
 $(BUILD)/host_test: $(OBJS)
 	$(HOST_CC) -o $@ $^
+
+$(BUILD)/ml_font_sans_%.c: $(LVGL_DIR)/src/font/lv_font_montserrat_%.c ../fonts/subset_font.py
+	@mkdir -p $(dir $@)
+	python3 ../fonts/subset_font.py $< ml_font_sans_$* $(FONT_BPP) > $@.tmp
+	mv $@.tmp $@
+
+$(BUILD)/ml_font_sans_%.o: $(BUILD)/ml_font_sans_%.c
+	$(HOST_CC) $(CFLAGS) -w -c -o $@ $<
 
 $(BUILD)/lvgl/%.o: $(LVGL_DIR)/%.c
 	@mkdir -p $(dir $@)

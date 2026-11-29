@@ -73,6 +73,47 @@ uint8_t *bmp_vram_idle(void)
     return vram_idle;
 }
 
+// Font slots as rbf_font.c keeps them: a glyph backend per slot (set
+// by lvgl_font.c), widths, and the slot height (the RBF font's).
+static const int slot_height[5] = { 12, 20, 23, 28, 32 };
+static struct
+{
+    const struct font_glyph_backend *backend;
+    void *data;
+    uint8_t width[256];
+} slots[5];
+
+int font_set_glyph_backend(uint32_t fontspec, const struct font_glyph_backend *backend,
+                           void *data, const uint8_t *widths)
+{
+    int id = FONT_ID(fontspec);
+    if (id >= 5)
+        return -1;
+    slots[id].backend = backend;
+    slots[id].data = data;
+    if (widths != NULL)
+        memcpy(slots[id].width, widths, 256);
+    return 0;
+}
+
+// Like rbf_draw_string_simple(): one cell per character, no wrapping.
+// Returns the width drawn.
+static int draw_text(uint32_t fontspec, int x, int y, const char *s)
+{
+    int id = FONT_ID(fontspec);
+    if (slots[id].backend == NULL)
+        return 0;
+    int x0 = x;
+    for (; *s; s++)
+    {
+        uint8_t ch = *s;
+        slots[id].backend->draw_glyph(slots[id].data, x, y, ch, slots[id].width[ch],
+                                      slot_height[id], fontspec);
+        x += slots[id].width[ch];
+    }
+    return x - x0;
+}
+
 // HOST_DOUBLE_BUFFERED=1 in the environment: menu.c says the cam
 // double buffers (Digic 4 / 5), like DOUBLE_BUFFERING in menu.c
 static int host_double_buffered = 0;
@@ -472,7 +513,8 @@ static void save_ppm(const char *dir, const char *name)
 
 // Every pixel must be an index that is stable on all cams; see
 // ml_palette[] in lvgl_port.c for which those are.
-static void check_palette(const char *name)
+// allow_transparent: index 0 (LiveView showing through) is fine too
+static void check_palette_ex(const char *name, int allow_transparent)
 {
     int bad = 0;
     int first_bad = -1;
@@ -482,7 +524,7 @@ static void check_palette(const char *name)
         {
             uint8_t i = vram[y * BMPPITCH + x];
             int ok = (i == 1 || i == 2 || (i >= 4 && i <= 0x13 && i != 0x10)
-                      || (i >= 0x26 && i <= 0x4f));
+                      || (i >= 0x26 && i <= 0x4f) || (allow_transparent && i == 0));
             if (!ok)
             {
                 if (first_bad < 0)
@@ -510,6 +552,11 @@ static void check_palette(const char *name)
             }
         }
     }
+}
+
+static void check_palette(const char *name)
+{
+    check_palette_ex(name, 0);
 }
 
 static double now_ms(void)
@@ -788,10 +835,54 @@ int main(int argc, char **argv)
         printf("FAIL: %d LVGL asserts\n", asserts_seen);
         failures++;
     }
+    // ML's own text through the LVGL font backend (lvgl_font.c): the
+    // three proportional slots, plain / no background / shadow, over a
+    // gray background and over "LiveView" (transparent, index 0)
+    for (int i = 2; i <= 4; i++)
+    {
+        if (slots[i].backend == NULL)
+        {
+            printf("FAIL: font slot %d not drawn by the LVGL backend\n", i);
+            failures++;
+        }
+    }
+    for (int yy = 0; yy < SCREEN_H; yy++)       // gray, then "LiveView"
+        memset(vram + yy * BMPPITCH, yy < 300 ? 0x30 : 0x00, SCREEN_W);
+    const char *sample = "Magic Lantern 1/50 f/2.8 ISO 800 12" SYM_DEGREE " 5" SYM_MICRO "s " SYM_WARNING;
+    int y = 10;
+    int widths[5] = { 0 };
+    for (int i = 2; i <= 4; i++)
+    {
+        uint32_t fs = FONT_DYN(i, COLOR_WHITE, COLOR_BLACK);
+        widths[i] = draw_text(fs, 10, y, sample);
+        y += slot_height[i] + 6;
+        draw_text(FONT_DYN(i, 0x0F, NO_BG_ERASE), 10, y, "No background: yellow, gjpqy");
+        y += slot_height[i] + 6;
+    }
+    y = 310;
+    for (int i = 2; i <= 4; i++)
+    {
+        draw_text(SHADOW_FONT(FONT_DYN(i, COLOR_WHITE, COLOR_BLACK)), 10, y, "Shadow over LiveView: 1/50 ISO 800");
+        y += slot_height[i] + 8;
+    }
+    printf("ml text widths: %d / %d / %d px\n", widths[2], widths[3], widths[4]);
+    if (!(widths[2] < widths[3] && widths[3] < widths[4]))
+    {
+        printf("FAIL: font slots should grow with their size\n");
+        failures++;
+    }
+    check_palette_ex("18_ml_text", 1);
+    save_ppm(dir, "18_ml_text");
+
     host_module_info.deinit();
     if (renderer != NULL)
     {
         printf("FAIL: renderer still registered after deinit\n");
+        failures++;
+    }
+    if (slots[2].backend != NULL)
+    {
+        printf("FAIL: font backend still installed after deinit\n");
         failures++;
     }
 

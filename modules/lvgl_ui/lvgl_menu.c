@@ -22,6 +22,7 @@
 
 #include "lvgl.h"
 #include "lvgl_port.h"
+#include "lvgl_font.h"
 
 // Layout, for the 720x480 ML screen
 #define TOPBAR_H     48
@@ -927,12 +928,15 @@ static unsigned int lvgl_ui_init()
         return 1;
     if (menu_renderer_register(&lvgl_renderer) != 0)
         return 1;
+    // all of ML's text in the same fonts as the menu
+    lvgl_font_install();
     return 0;
 }
 
 static unsigned int lvgl_ui_deinit()
 {
     menu_renderer_unregister(&lvgl_renderer);
+    lvgl_font_uninstall();
     return 0;
 }
 

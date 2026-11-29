@@ -22,6 +22,14 @@ void lvgl_port_assert(const char *file, int line);
 // Returns 0 on success.  Safe to call more than once.
 int lvgl_port_init(void);
 
+// Palette tables for lvgl_port_colour_hex() and lvgl_port_mix_index();
+// cheap, safe to call more than once.  lvgl_port_init() calls it.
+void lvgl_port_palette_init(void);
+
+// src palette index drawn over dst with opacity a (0..255), as the
+// nearest palette index; any task.  After lvgl_port_palette_init().
+uint8_t lvgl_port_mix_index(uint8_t src, uint8_t dst, uint32_t a);
+
 // 0xRRGGBB to give LVGL for this colour: gray(i), i being the nearest
 // ML palette index (see lvgl_port.c).  Valid after lvgl_port_init().
 uint32_t lvgl_port_colour_hex(uint32_t rgb);
@@ -55,7 +63,7 @@ struct lvgl_port_stats
     uint32_t flushes;   // flush_cb calls
     uint32_t render_us; // LVGL: timers, animations, drawing
     uint32_t flush_us;  // copying finished areas to the screen
-    uint32_t lut_us;    // palette tables, once, on first init
+    uint32_t lut_us;    // palette tables init, once
     uint32_t l8_unhandled; // blends not done in palette space, should be 0
     uint32_t overdrawn; // others drew over the visible screen, whole frame copied
 };

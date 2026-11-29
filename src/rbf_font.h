@@ -83,6 +83,11 @@ typedef struct _font {
     // Current size of the cTable data
     int cTableSize;
     int cTableSizeMax;                // max size of cTable (max size currently allocated)
+
+    // Set by font_set_glyph_backend(): a module draws the glyphs, and
+    // cTable is freed.  wTable then holds the backend's widths.
+    const struct font_glyph_backend *glyph_backend;
+    void *glyph_backend_data;
 } font;
 
 //-------------------------------------------------------------------

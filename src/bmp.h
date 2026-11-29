@@ -267,6 +267,32 @@ extern struct font font_dynamic[MAX_DYN_FONTS+1];   /* the extra entry is Canon 
 /* this function is used to dynamically load a font identified by its filename without extension */
 extern uint32_t font_by_name(char *file, uint32_t fg_color, uint32_t bg_color);
 
+/* Set in the fontspec of each character of justified text that should
+ * skip its first column (rbf_font.c); glyph backends get it too. */
+#define FONT_CONDENSED 0x00100000
+
+/* A module can draw one of the RBF font slots with its own glyphs, e.g.
+ * lvgl_ui with LVGL fonts.  Everything that draws text (bmp_printf()
+ * and friends, alignment, clipping, widths) keeps working: only the
+ * glyphs and their widths change.  The slot keeps its height, so
+ * layouts made for it still fit. */
+struct font_glyph_backend
+{
+    /* Draws ML character code ch (0..255) in the cell x, y, w x h, w being
+     * the width given to font_set_glyph_backend() and h the slot's height.
+     * Called from any task: must not use shared mutable state.
+     * fontspec: colours (FONT_FG / FONT_BG, NO_BG_ERASE), SHADOW_MASK,
+     * FONT_CONDENSED. */
+    void (*draw_glyph)(void *data, int x, int y, int ch, int w, int h, uint32_t fontspec);
+};
+
+/* Draws the font slot of fontspec (FONT_SANS_23, ...) with backend,
+ * widths[ch] being the advance of each ML character code, and frees the
+ * slot's RBF glyphs.  backend NULL: back to the RBF font, reloaded from
+ * the card.  Returns 0 on success.  Not for FONT_CANON. */
+extern int font_set_glyph_backend(uint32_t fontspec, const struct font_glyph_backend *backend,
+                                  void *data, const uint8_t *widths);
+
 static inline struct font *
 fontspec_font(
     uint32_t fontspec

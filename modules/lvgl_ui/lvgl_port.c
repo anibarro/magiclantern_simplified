@@ -93,7 +93,10 @@ static const uint8_t ml_gray_ramp[] = {
 
 // RGB444 -> nearest ML palette index.  4 kB; a full RGB565 table
 // would be 64 kB, too much for low mem cams, and the palette is
-// far coarser than 12 bits anyway.
+// far coarser than 12 bits anyway.  Filled lazily, see rgb_to_ml():
+// computing all of it took 200-300 ms on EOS M, and only a few dozen
+// entries are ever used.  0: not computed yet (0 is transparent, never
+// a result).
 static uint8_t rgb444_to_ml[4096];
 
 // Palette index -> 0xRRGGBB, for blending in palette space.
@@ -110,41 +113,45 @@ static int color_dist(int r1, int g1, int b1, int r2, int g2, int b2)
     return 3 * dr * dr + 4 * dg * dg + 2 * db * db;
 }
 
-static void build_palette_tables(void)
+// Nearest portable palette index of RGB444 colour i
+static uint8_t nearest_index(int i)
 {
-    for (int i = 0; i < 4096; i++)
+    // expand 4 bits to 8: 0xa -> 0xaa
+    int r = ((i >> 8) & 0xf) * 0x11;
+    int g = ((i >> 4) & 0xf) * 0x11;
+    int b = (i & 0xf) * 0x11;
+
+    int best_index = COLOR_BLACK;
+    int best_dist = 0x7fffffff;
+
+    for (int j = 0; j < COUNT(ml_palette); j++)
     {
-        // expand 4 bits to 8: 0xa -> 0xaa
-        int r = ((i >> 8) & 0xf) * 0x11;
-        int g = ((i >> 4) & 0xf) * 0x11;
-        int b = (i & 0xf) * 0x11;
-
-        int best_index = COLOR_BLACK;
-        int best_dist = 0x7fffffff;
-
-        for (int j = 0; j < COUNT(ml_palette); j++)
+        const struct ml_palette_entry *p = &ml_palette[j];
+        int d = color_dist(r, g, b, p->r, p->g, p->b);
+        if (d < best_dist)
         {
-            const struct ml_palette_entry *p = &ml_palette[j];
-            int d = color_dist(r, g, b, p->r, p->g, p->b);
-            if (d < best_dist)
-            {
-                best_dist = d;
-                best_index = p->index;
-            }
+            best_dist = d;
+            best_index = p->index;
         }
-        for (int j = 0; j < COUNT(ml_gray_ramp); j++)
-        {
-            int v = ml_gray_ramp[j];
-            int d = color_dist(r, g, b, v, v, v);
-            if (d < best_dist)
-            {
-                best_dist = d;
-                best_index = ML_GRAY_RAMP_FIRST_INDEX + j;
-            }
-        }
-        rgb444_to_ml[i] = best_index;
     }
+    for (int j = 0; j < COUNT(ml_gray_ramp); j++)
+    {
+        int v = ml_gray_ramp[j];
+        int d = color_dist(r, g, b, v, v, v);
+        if (d < best_dist)
+        {
+            best_dist = d;
+            best_index = ML_GRAY_RAMP_FIRST_INDEX + j;
+        }
+    }
+    return best_index;
+}
 
+void lvgl_port_palette_init(void)
+{
+    static int done = 0;
+    if (done)
+        return;
     for (int i = 0; i < 256; i++)
         index_rgb[i] = INDEX_RGB_UNKNOWN;
     for (int j = 0; j < COUNT(ml_palette); j++)
@@ -154,11 +161,21 @@ static void build_palette_tables(void)
     }
     for (int j = 0; j < COUNT(ml_gray_ramp); j++)
         index_rgb[ML_GRAY_RAMP_FIRST_INDEX + j] = ml_gray_ramp[j] * 0x010101;
+    done = 1;
 }
 
+// Any task may call this (ML text is drawn from many): two tasks
+// computing the same entry at once store the same value.
 static inline uint32_t rgb_to_ml(uint32_t rgb)
 {
-    return rgb444_to_ml[((rgb >> 12) & 0xf00) | ((rgb >> 8) & 0x0f0) | ((rgb >> 4) & 0x00f)];
+    int i = ((rgb >> 12) & 0xf00) | ((rgb >> 8) & 0x0f0) | ((rgb >> 4) & 0x00f);
+    uint8_t index = rgb444_to_ml[i];
+    if (index == 0)
+    {
+        index = nearest_index(i);
+        rgb444_to_ml[i] = index;
+    }
+    return index;
 }
 
 uint32_t lvgl_port_colour_hex(uint32_t rgb)
@@ -187,6 +204,11 @@ static inline uint8_t mix_index(uint8_t src, uint8_t dst, uint32_t a)
     uint32_t g = (((s >> 8) & 0xff) * a + ((d >> 8) & 0xff) * na) / 255;
     uint32_t b = ((s & 0xff) * a + (d & 0xff) * na) / 255;
     return rgb_to_ml((r << 16) | (g << 8) | b);
+}
+
+uint8_t lvgl_port_mix_index(uint8_t src, uint8_t dst, uint32_t a)
+{
+    return mix_index(src, dst, a);
 }
 
 int lvgl_port_l8_blend(void *arg)
@@ -265,7 +287,7 @@ int lvgl_port_init(void)
         return 0;
 
     uint32_t t0 = (uint32_t)get_us_clock();
-    build_palette_tables();
+    lvgl_port_palette_init();
     port_stats.lut_us = (uint32_t)get_us_clock() - t0;
 
     lv_init();
