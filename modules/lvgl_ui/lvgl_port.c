@@ -1,0 +1,247 @@
+/**
+ * LVGL port for Magic Lantern: display, tick and memory glue.
+ *
+ * Display: LVGL renders into a small RGB565 buffer (partial mode),
+ * and our flush callback converts to ML palette indices, writing
+ * into bmp_vram().  That 8-bit indexed buffer exists on every
+ * supported cam: on Digic 4 / 5 it's the real Canon BMP overlay,
+ * on FEATURE_VRAM_RGBA cams it's ML's own buffer, which the core
+ * converts to RGBA (refresh_yuv_from_rgb()).  So this module
+ * needs no cam specific code, and one .mo works on all cams.
+ *
+ * The cost is colour depth: the usable portable palette is
+ * a 42 step gray ramp plus about 16 accent colours.  See
+ * doc/lvgl_ui/DESIGN.md for why this is still good enough,
+ * and how a direct RGBA path could be added later.
+ */
+
+#include <dryos.h>
+#include <bmp.h>
+#include <timer.h>
+
+#include "lvgl.h"
+#include "lvgl_port.h"
+
+// We always render at the ML "LCD" geometry; bmp_vram() points to
+// the 720x480 area, with BMPPITCH between lines.  HDMI is TODO,
+// see DESIGN.md.
+#define LVGL_PORT_W 720
+#define LVGL_PORT_H 480
+
+// 48 lines * 720 px * 2 bytes = 69120 bytes, only while menu shown.
+// Fewer lines means less RAM but more flush calls per frame.
+#define LVGL_PORT_BUF_LINES 48
+
+static int lvgl_port_initialised = 0;
+static lv_display_t *lvgl_display = NULL;
+static void *draw_buf = NULL;
+
+// Reference RGB for the portable ML palette indices.  This mirrors
+// indexed2rgbLUT[] in src/bmp.c, which in turn emulates the Canon
+// DryOS palette on Digic 4 / 5.  If one changes, check the other.
+//
+// We deliberately skip:
+//  0x00 and 0x03, transparent; drawing these would show LV through
+//  the menu.
+//  0x14 - 0x25, these are unused (magenta) or modified at runtime by
+//  FEATURE_COLOR_SCHEME, so their colour is not stable.
+struct ml_palette_entry
+{
+    uint8_t index;
+    uint8_t r, g, b;
+};
+
+static const struct ml_palette_entry ml_palette[] = {
+    { 0x01, 0xeb, 0xeb, 0xeb }, // COLOR_WHITE
+    { 0x02, 0x00, 0x00, 0x00 }, // COLOR_BLACK
+    { 0x04, 0xa3, 0x38, 0x00 },
+    { 0x05, 0x20, 0xbb, 0xd9 }, // COLOR_CYAN
+    { 0x06, 0x00, 0x99, 0x00 }, // COLOR_GREEN1
+    { 0x07, 0x01, 0xad, 0x01 }, // COLOR_GREEN2
+    { 0x08, 0xea, 0x00, 0x01 }, // COLOR_RED
+    { 0x09, 0x00, 0x42, 0xd4 }, // COLOR_LIGHT_BLUE
+    { 0x0a, 0xb9, 0xbb, 0x8c },
+    { 0x0b, 0x1c, 0x23, 0x7e }, // COLOR_BLUE
+    { 0x0c, 0xc8, 0x00, 0x00 }, // COLOR_DARK_RED
+    { 0x0d, 0x00, 0x00, 0xa8 },
+    { 0x0e, 0xc9, 0x00, 0x9a }, // COLOR_MAGENTA
+    { 0x0f, 0xd1, 0xc0, 0x00 }, // COLOR_YELLOW
+    { 0x11, 0xd9, 0x5e, 0x4c },
+    { 0x12, 0x00, 0x3e, 0x4b },
+    { 0x13, 0xe7, 0x6d, 0x00 }, // COLOR_ORANGE
+};
+
+// Gray ramp, COLOR_GRAY(0) .. COLOR_GRAY(100), indices 0x26 - 0x4f
+static const uint8_t ml_gray_ramp[] = {
+    0x09, 0x12, 0x1b, 0x24, 0x29, 0x2e, 0x32, 0x37, 0x3b, 0x40,
+    0x45, 0x49, 0x52, 0x5c, 0x65, 0x6e, 0x75, 0x77, 0x7c, 0x81,
+    0x85, 0x8a, 0x8e, 0x93, 0x98, 0x9c, 0xa1, 0xa5, 0xaa, 0xaf,
+    0xb3, 0xb8, 0xbc, 0xc1, 0xc6, 0xca, 0xcf, 0xd3, 0xd8, 0xdd,
+    0xe1, 0xe6
+};
+#define ML_GRAY_RAMP_FIRST_INDEX 0x26
+
+// RGB444 -> nearest ML palette index.  4 kB; a full RGB565 table
+// would be 64 kB, too much for low mem cams, and the palette is
+// far coarser than 12 bits anyway.
+static uint8_t rgb444_to_ml[4096];
+
+static int color_dist(int r1, int g1, int b1, int r2, int g2, int b2)
+{
+    // cheap perceptual-ish weighting, green matters most
+    int dr = r1 - r2;
+    int dg = g1 - g2;
+    int db = b1 - b2;
+    return 3 * dr * dr + 4 * dg * dg + 2 * db * db;
+}
+
+static void build_palette_lut(void)
+{
+    for (int i = 0; i < 4096; i++)
+    {
+        // expand 4 bits to 8: 0xa -> 0xaa
+        int r = ((i >> 8) & 0xf) * 0x11;
+        int g = ((i >> 4) & 0xf) * 0x11;
+        int b = (i & 0xf) * 0x11;
+
+        int best_index = COLOR_BLACK;
+        int best_dist = 0x7fffffff;
+
+        for (int j = 0; j < COUNT(ml_palette); j++)
+        {
+            const struct ml_palette_entry *p = &ml_palette[j];
+            int d = color_dist(r, g, b, p->r, p->g, p->b);
+            if (d < best_dist)
+            {
+                best_dist = d;
+                best_index = p->index;
+            }
+        }
+        for (int j = 0; j < COUNT(ml_gray_ramp); j++)
+        {
+            int v = ml_gray_ramp[j];
+            int d = color_dist(r, g, b, v, v, v);
+            if (d < best_dist)
+            {
+                best_dist = d;
+                best_index = ML_GRAY_RAMP_FIRST_INDEX + j;
+            }
+        }
+        rgb444_to_ml[i] = best_index;
+    }
+}
+
+static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
+{
+    uint8_t *bvram = bmp_vram();
+    if (bvram == NULL)
+    {
+        // can happen during display mode changes; drop the frame,
+        // ML will request a redraw later
+        lv_display_flush_ready(disp);
+        return;
+    }
+
+    const uint16_t *src = (const uint16_t *)px_map;
+    for (int32_t y = area->y1; y <= area->y2; y++)
+    {
+        uint8_t *dst = bvram + y * BMPPITCH + area->x1;
+        for (int32_t x = area->x1; x <= area->x2; x++)
+        {
+            uint32_t c = *src++;
+            // RGB565 -> RGB444, top 4 bits of each channel
+            uint32_t i = ((c >> 4) & 0xf00) | ((c >> 3) & 0x0f0) | ((c >> 1) & 0x00f);
+            *dst++ = rgb444_to_ml[i];
+        }
+    }
+    lv_display_flush_ready(disp);
+}
+
+static uint32_t tick_cb(void)
+{
+    return (uint32_t)get_ms_clock();
+}
+
+void *lvgl_port_pool_alloc(size_t size)
+{
+    // Lives as long as the module.  If this fails LVGL asserts
+    // in lv_init(), and lvgl_port_init() is never retried.
+    return malloc(size);
+}
+
+void lvgl_port_assert(const char *file, int line)
+{
+    // LVGL would normally spin forever here.  We'd rather keep the
+    // cam usable: log it, and let the caller carry on.  The classic
+    // menu is still available by unloading the module.
+    DryosDebugMsg(0, 15, "[lvgl_ui] LVGL assert: %s:%d", file, line);
+}
+
+int lvgl_port_init(void)
+{
+    if (lvgl_port_initialised)
+        return 0;
+
+    build_palette_lut();
+
+    lv_init();
+    lv_tick_set_cb(tick_cb);
+
+    lvgl_display = lv_display_create(LVGL_PORT_W, LVGL_PORT_H);
+    if (lvgl_display == NULL)
+        return -1;
+    lv_display_set_color_format(lvgl_display, LV_COLOR_FORMAT_RGB565);
+    lv_display_set_flush_cb(lvgl_display, flush_cb);
+
+    // We drive rendering ourselves from menu redraws, there's no
+    // other task calling lv_timer_handler().  Stop LVGL's periodic
+    // refresh timer so it doesn't render behind ML's back.
+    lv_timer_t *refr_timer = lv_display_get_refr_timer(lvgl_display);
+    if (refr_timer != NULL)
+        lv_timer_pause(refr_timer);
+
+    lvgl_port_initialised = 1;
+    return 0;
+}
+
+int lvgl_port_display_start(void)
+{
+    if (!lvgl_port_initialised)
+        return -1;
+    if (draw_buf != NULL)
+        return 0;
+
+    uint32_t size = LVGL_PORT_W * LVGL_PORT_BUF_LINES * 2;
+    draw_buf = malloc(size);
+    if (draw_buf == NULL)
+        return -1;
+    lv_display_set_buffers(lvgl_display, draw_buf, NULL, size,
+                           LV_DISPLAY_RENDER_MODE_PARTIAL);
+    lvgl_port_invalidate_all();
+    return 0;
+}
+
+void lvgl_port_display_stop(void)
+{
+    if (draw_buf == NULL)
+        return;
+    // LVGL must not render into a freed buffer; we only call
+    // lvgl_port_refresh() between start and stop.
+    free(draw_buf);
+    draw_buf = NULL;
+}
+
+void lvgl_port_invalidate_all(void)
+{
+    if (lvgl_display == NULL)
+        return;
+    lv_obj_invalidate(lv_display_get_screen_active(lvgl_display));
+}
+
+void lvgl_port_refresh(void)
+{
+    if (lvgl_display == NULL || draw_buf == NULL)
+        return;
+    lv_timer_handler(); // anims, deferred deletes etc
+    lv_refr_now(lvgl_display); // render dirty areas now
+}

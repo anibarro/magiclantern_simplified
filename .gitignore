@@ -77,3 +77,6 @@ developer_guide/developer_guide.html
 developer_guide/developer_guide.pdf
 
 syntax: regexp
+
+# lvgl_ui: fetched by fetch_lvgl.sh, not vendored yet
+modules/lvgl_ui/lvgl
