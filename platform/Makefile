@@ -469,7 +469,6 @@ DIET_OBJS = \
     $(BUILD_DIR)/strncpy.o \
     $(BUILD_DIR)/strlen.o \
     $(BUILD_DIR)/strncmp.o \
-    $(BUILD_DIR)/strcpy.o \
     $(BUILD_DIR)/strcmp.o \
     $(BUILD_DIR)/strcasecmp.o \
     $(BUILD_DIR)/errno.o \
@@ -487,7 +486,9 @@ DIET_OBJS = \
 $(DIET_OBJS): $(DIETLIBC_A) | $(BUILD_DIR)
 	$(AR) x $? $(DIET_OBJS) --output $(BUILD_DIR)
 
-$(BUILD_DIR)/dietlibc.a: $(DIET_OBJS) | $(BUILD_DIR)
+# strlen.o is extracted for ML_REBOOT_OBJ only; ML itself takes
+# strlen from newlib, see NEWLIB_OBJS.
+$(BUILD_DIR)/dietlibc.a: $(filter-out $(BUILD_DIR)/strlen.o,$(DIET_OBJS)) | $(BUILD_DIR)
 	$(AR) cr $@ $^
 CFLAGS += $(CFLAGS_PLATFORM)
 
@@ -496,7 +497,16 @@ CFLAGS += $(CFLAGS_PLATFORM)
 #
 # Not checked if that is still true.  If so, should we use
 # more things from newlib?
+#
+# strcpy and strlen come from newlib too: dietlibc's ARM asm
+# versions return with "mov pc, lr", which on ARMv5 (Digic 4 / 5)
+# doesn't return to Thumb callers.  Many core functions tail call
+# strcpy, so a Thumb module calling core (e.g. menu update functions)
+# came back in ARM state and crashed; seen in qemu, EOS M.
+# newlib's are ARMv4T, return with "bx lr".
 NEWLIB_OBJS = \
+    $(BUILD_DIR)/lib_a-strcpy.o \
+    $(BUILD_DIR)/lib_a-strlen.o \
     $(BUILD_DIR)/lib_a-setjmp.o \
     $(BUILD_DIR)/lib_a-memcpy.o \
     $(BUILD_DIR)/lib_a-memcpy-stub.o \
