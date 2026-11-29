@@ -1,7 +1,7 @@
 /**
- * LVGL_UI_L8 build: palette-aware blending hooks for LVGL's L8 renderer.
+ * Palette-aware blending hooks for LVGL's L8 renderer.
  *
- * In this build LVGL renders 8 bit L8 straight into bmp_vram(), and our
+ * LVGL renders 8 bit L8 straight into bmp_vram(), and our
  * colours are gray(i) where i is an ML palette index, so each L8 pixel
  * *is* a palette index (lv_color_luminance() maps gray v to v exactly).
  * Full opacity fills just copy the index, which is right.  Partial

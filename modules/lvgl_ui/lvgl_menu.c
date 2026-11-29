@@ -110,7 +110,7 @@ static struct
     uint32_t lut_us;         // part of init_us
     uint32_t heap_peak;      // LVGL heap, peak use since init
     uint32_t heap_total;
-    uint32_t l8_unhandled;   // LVGL_UI_L8: blends not in palette space, should be 0
+    uint32_t l8_unhandled;   // blends not in palette space, should be 0
     uint32_t buf_addr;       // draw buffer and BMP VRAM, to see
     uint32_t vram_addr;      // if they are cacheable
     uint32_t count[STATS_KINDS];
@@ -126,10 +126,6 @@ static uint32_t now_us(void)
 {
     return (uint32_t)get_us_clock();
 }
-
-// TEMPORARY (LVGL_UI_L8 diagnostics): redraws of this menu session,
-// to log the steps of the first few
-static int diag_redraws = 0;
 
 static int next_frame_ms = 0; // from the last lvgl_port_refresh()
 
@@ -603,8 +599,6 @@ static int update_rows(struct menu_view_state *state)
         if (i++ < first)
             continue;
 
-        if (diag_redraws == 1) // which entry, if its update hangs
-            LVGL_DIAG(e->name ? e->name : "?", row_i, (uintptr_t)e, (uintptr_t)e->update, 0);
         menu_get_entry_display_info(e, &info);
         if (info.custom_drawing == CUSTOM_DRAW_THIS_MENU)
             return 1; // e.g. file_man; let classic handle it
@@ -749,7 +743,6 @@ static int lvgl_ui_open(void)
     take_semaphore(lvgl_ui_sem, 0);
     memset(&stats, 0, sizeof(stats));
     stats.open_us = now_us();
-    diag_redraws = 0;
     display_wanted = 1;
     next_frame_ms = 0;
     give_semaphore(lvgl_ui_sem);
@@ -800,25 +793,14 @@ static int lvgl_ui_redraw(int full_redraw)
     if (lvgl_port_display_start() != 0)
         goto out;
     stats.vram_addr = (uint32_t)(uintptr_t)bmp_vram();
-    int diag_n = ++diag_redraws;
-    if (diag_n <= 4)
-        LVGL_DIAG("redraw", diag_n, full_redraw, state.selected_menu ? state.selected_menu->icon : 0,
-                  state.submenu_level);
     if (full_redraw)
     {
         lvgl_port_invalidate_all();
         ui.highlight_y = -1; // nothing to slide from
     }
-    if (diag_n <= 4)
-        LVGL_DIAG("invalidated", diag_n, 0, 0, 0);
 
     update_tabs(&state);
-    if (diag_n <= 4)
-        LVGL_DIAG("tabs", diag_n, 0, 0, 0);
-    int rows_rc = update_rows(&state);
-    if (diag_n <= 4 || (rows_rc != 0 && diag_n <= 40))
-        LVGL_DIAG("rows", diag_n, rows_rc, 0, 0);
-    if (rows_rc != 0)
+    if (update_rows(&state) != 0)
         goto out; // classic draws; core sets full_redraw next time
     next_frame_ms = lvgl_port_refresh();
     stats_add(full_redraw ? STATS_FULL : STATS_UPDATE, t0);

@@ -273,16 +273,17 @@ register a renderer at all (4-bit BMP, see risks).
 ### 4.3 Module (modules/lvgl_ui/)
 
 - `lv_conf.h`: trimmed LVGL config.  `LV_OS_NONE`, builtin TLSF on a
-  64 kB pool taken from ML `malloc` at first use, RGB565 rendering,
+  40 kB pool taken from ML `malloc` at first use, L8 rendering (8.4),
   only the formats / widgets used, dark default theme, asserts routed
   to a logging handler (never halt the cam).
 - `lvgl_port.c`: display + tick glue.
-  - flush: RGB565 -> nearest portable ML palette index via a 4 kB
-    RGB444 lookup table built at init, written to `bmp_vram()` with
-    `BMPPITCH`.  Works on all cams: on RGBA cams the core's existing
-    indexed -> RGBA conversion does the rest.
-  - draw buffer 720 x 48 lines x 2 bytes = 69 kB, allocated on menu
-    open, freed on close.
+  - LVGL draws palette indices straight into `bmp_vram()` (or Canon's
+    idle BMP buffer, then copies finished areas, on Digic 4 / 5), with
+    `BMPPITCH` as stride: no draw buffer, see 8.4.  Works on all cams:
+    on RGBA cams the core's existing indexed -> RGBA conversion does
+    the rest.  (Until 2026-11-29: RGB565 into a 69 kB buffer, converted
+    by the flush callback; the sections below still describe that
+    where they give its numbers.)
   - LVGL's periodic refresh timer is paused; we render only when ML
     asks for a redraw, from `menu_redraw_task`.  All LVGL calls are
     made from that one task.
@@ -296,9 +297,8 @@ register a renderer at all (4-bit BMP, see risks).
   fall onto the gray ramp, which is dense, so they look smooth on
   gray backgrounds.  Accent-coloured edges are coarser.
 
-RAM budget while the menu is open: module code (147..212 kB, plus
-6 kB static data) + LVGL pool 64 kB + draw buffer 69 kB.  While
-closed, the draw buffer is freed; the pool stays.
+RAM budget: module code (Thumb / ARM, see README) + 7 kB static data
++ the 40 kB LVGL pool from the first menu open on.  Nothing else.
 
 **Memory, classic vs LVGL** (EOS M build, 2026-11-29):
 
@@ -691,15 +691,15 @@ Lean savings that are estimates until built: no RGB565 blend code
 (~4 kB), no Montserrat (22 kB), rounded corners optional (~18 kB),
 no default theme (~7 kB).
 
-### 8.4 Prototype: 8 bit indexed direct rendering (`LVGL_UI_L8=y`)
+### 8.4 8 bit indexed direct rendering (the only path since 2026-11-29)
 
-Build option of the module and the host test (`make LVGL_UI_L8=y`;
-host test: `make LVGL_UI_L8=y BUILD=build_l8`).  Default stays RGB565.
+Started as a build option next to the RGB565 path; after the EOS M
+test below it replaced it.
 
 - lv_conf.h: `LV_COLOR_FORMAT_DEFAULT` L8, RGB565 support off, L8 on,
   `LV_USE_DRAW_SW_ASM` = custom with lvgl_l8_blend.h.
 - lvgl_menu.c gets every colour through `lvgl_port_colour_hex()`:
-  the RGB itself, or gray(nearest ML palette index) in the L8 build.
+  gray(nearest ML palette index).
 - lvgl_l8_blend.h / `lvgl_port_l8_blend()`: colour fills with opacity
   or mask (glyph and corner edges) are mixed in palette space: index
   -> RGB (1 kB table), mix, RGB444 -> index (the existing 4 kB table).
@@ -724,12 +724,35 @@ Results:
 | differing pixels vs RGB565 | - | ~0.7 %, anti-aliased edges only |
 | unhandled blends | - | 0 |
 
-Same pixels whether double buffered or in place (host test).  Runs in
-qemu (EOS M) with the same look.  Not yet on a physical cam: flicker
-and timing need one.
+Same pixels whether double buffered or in place (host test).
 
-With the heap sized from that peak (32 kB instead of 64), the menu
-open costs code + ~32 kB, against code + 133 kB before.
+EOS M (ARM, LiveView, 109 s with the menu open, 2026-11-29):
+
+| per frame | RGB565, 32 bit stores | L8 direct |
+|---|---|---|
+| key press: total | 49-62 ms | 43 ms |
+| of which ML menu / LVGL render / write or copy | 13-15 / 24-31 / 12-16 | 11 / 30 / 2 |
+| animation frame | 3.9-4.1 ms | 4.7 ms |
+| render, per pixel | ~0.30 us | ~0.47 us |
+| draw buffer | 69 kB | none |
+| LVGL heap peak | - | 25.3 kB |
+| unhandled blends | - | 0 |
+
+About as fast per pixel overall: the conversion is gone, but LVGL's
+own drawing is slower.  A guess, not verified: the BMP buffers may be
+write-through cached, so LVGL's byte writes and read-modify-writes
+cost more there than in a malloc'd buffer.  The win is memory: no
+draw buffer, and the pool cut to 40 kB (32 kB left only ~13 % margin: TLSF overhead makes 28.8 kB usable).  First open also spent
+303 ms building the palette tables (could be precomputed).
+
+The earlier EOS M tests of this build (black screen and hang after
+opening the menu, then a crash on LiveView zoom) were not this code:
+only autoexec.bin had been updated, and the card's stale
+`ML/MODULES/EOSM_202.sym` made modules call 39 moved menu.c
+functions at their old addresses (lvgl_ui right after its first log
+line, livecomp via `gui_menu_shown`).  The loader now refuses a .sym
+from another build (`ml_build_stamp`, src/module.c).  Notes from that
+investigation, kept for qemu's limits:
 
 First EOS M test of the L8 build (2026-11-29): black screen right
 after opening the menu, cam hung, battery pull.  What the card shows:
@@ -740,16 +763,11 @@ finished in the session that hung.  Not reproduced in qemu, which
 can't enter LiveView on EOS M (`menu.c`: "the emulation doesn't enter
 LiveView"); with the user's settings and modules qemu stops earlier,
 in livecomp's init (undefined instruction, likely hardware qemu lacks),
-so that repro is not valid either.  Cause unknown.  Candidates, none
-yet explaining a hang: in LiveView Canon keeps drawing into its back
-buffer (ML's "idle" buffer) while `canon_gui_disable_front_buffer()`
-only stops the front copy, and `bmp_vram_real()` follows Canon's
-current buffer, so real / idle may swap, each swap making us redraw
-everything.  The build now writes `ML/LOGS/LVGLDIAG.LOG`, one line per
-event written at once (survives a hang): session start with the
-buffer addresses, every change of target buffer, and the start / end
-time of the first 6 refreshes of each session, plus any refresh over
-300 ms.  Remove once understood.
+so that repro is not valid either.  A temporary event log written to
+the card line by line (survives a hang) showed it stopped right after
+the session start, before the first refresh; that and livecomp's zoom
+crash led to the stale .sym above.  The log was removed with the RGB565
+path.
 
 ### 8.6 LVGL's stated requirements vs ours
 
@@ -759,12 +777,12 @@ static RAM ~2 kB; stack > 2 kB, > 8 kB recommended; heap
 buffer > 1 horizontal line of pixels, > 10 lines recommended; one
 frame buffer (in the MCU or the display controller).
 
-| | LVGL recommends | ours, RGB565 build | ours, L8 build |
+| | LVGL recommends | ours, RGB565 (removed) | ours, L8 (now) |
 |---|---|---|---|
 | code + const ("flash") | > 180 kB | 212 kB ARM / 147 Thumb | 213 / 148 |
 | static RAM | ~2 kB | 6 kB | 7 kB |
 | stack | > 8 kB | menu_redraw_task's 32 kB (existing) | same |
-| heap | > 48 kB | 64 kB pool, 25 kB peak used (qemu, 32 bit) | same |
+| heap | > 48 kB | 64 kB pool, 25 kB peak used | 40 kB pool, 25 kB peak |
 | display buffer | > 10 lines (720 x 10 x 2 = 14 kB) | 48 lines, 69 kB | none |
 | frame buffer | 1 | Canon's BMP buffer (exists anyway) | same |
 
@@ -774,7 +792,7 @@ What accounts for the differences:
   only counts RAM for data; ML loads the module's code into RAM.  So
   for us "flash" is RAM too: LVGL's recommended total is ~180 kB
   flash + ~64 kB RAM, ours is ~350 kB RAM (RGB565, ARM) or ~190 kB
-  (L8, Thumb, pool sized to 32 kB).
+  (L8, Thumb, pool at 40 kB).
 - Code is bigger than "recommended" in the ARM build because ARM
   instructions are 32 bit, where LVGL's figures assume Cortex-M
   Thumb-2.  Our Thumb build (Thumb-1, ARMv5) is 30 % smaller and in
@@ -786,18 +804,16 @@ What accounts for the differences:
 - Static RAM: LVGL's own is under 1 kB as stated; the rest is ours:
   the 4 kB palette table (RGB444 -> index), 1 kB index -> RGB table
   (L8 build), widget pointers and stats.
-- Heap: the 64 kB pool is larger than needed; the menu peaks at 25 kB
-  (about 100 objects: 9 rows x 5, tabs, pick list, help).  32 kB would
-  do, with margin.
+- Heap: the old 64 kB pool was larger than needed; the menu peaks at
+  25 kB (about 100 objects: 9 rows x 5, tabs, pick list, help).  Now
+  40 kB, ~30 % margin after TLSF overhead.
 - Display buffer: 48 lines is above the recommended 10 on purpose:
   on EOS M 12 lines doubled render time.  The L8 build needs none,
   because it renders into the frame buffer that already exists.
 
 ### 8.7 Next steps, in order, each reporting its memory cost
 
-1. Find the L8 hang (diagnostic log above), fix it, cam test.  If
-   good, make L8 the default, drop the RGB565 path, set `LV_MEM_SIZE`
-   to 32 kB.
+1. Done: L8 is the only path, `LV_MEM_SIZE` 40 kB (64 kB in the 64 bit host test).
 2. LVGL font driver over ML's RBF fonts; drop Montserrat.
 3. Layout from font metrics; host test with 1100D fonts, 320x240
    simulation.

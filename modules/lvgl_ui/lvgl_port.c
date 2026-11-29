@@ -1,23 +1,26 @@
 /**
  * LVGL port for Magic Lantern: display, tick and memory glue.
  *
- * Display: LVGL renders into a small RGB565 buffer (partial mode),
- * and our flush callback converts to ML palette indices, writing
- * into bmp_vram().  That 8-bit indexed buffer exists on every
- * supported cam: on Digic 4 / 5 it's the real Canon BMP overlay,
- * on FEATURE_VRAM_RGBA cams it's ML's own buffer, which the core
- * converts to RGBA (refresh_yuv_from_rgb()).  So this module
- * needs no cam specific code, and one .mo works on all cams.
+ * Display: LVGL renders 8 bit L8 straight into bmp_vram(), the ML
+ * indexed buffer that exists on every supported cam: on Digic 4 / 5
+ * it's the real Canon BMP overlay, on FEATURE_VRAM_RGBA cams it's ML's
+ * own buffer, which the core converts to RGBA (refresh_yuv_from_rgb()).
+ * So this module needs no cam specific code, and one .mo works on all
+ * cams.  No draw buffer, no conversion step.  See doc/lvgl_ui/DESIGN.md
+ * section 8.
  *
- * The cost is colour depth: the usable portable palette is
- * a 42 step gray ramp plus about 16 accent colours.  See
- * doc/lvgl_ui/DESIGN.md for why this is still good enough,
- * and how a direct RGBA path could be added later.
+ * How 8 bit L8 becomes palette indices: our colours are given to LVGL
+ * as gray(i), i being an ML palette index (lvgl_port_colour_hex()), and
+ * LVGL's RGB -> L8 conversion maps gray v to exactly v.  Full opacity
+ * draws copy the index; partial opacity (anti-aliased edges) is mixed
+ * in palette space by lvgl_port_l8_blend(), see lvgl_l8_blend.h.
  *
- * LVGL_UI_L8 build (prototype, DESIGN.md 8.2): no RGB565 buffer.
- * LVGL renders L8 straight into bmp_vram() (direct mode, BMPPITCH
- * stride), our colours are gray(palette index), and partial opacity
- * is blended in palette space by lvgl_port_l8_blend().
+ * On cams where menu.c double buffers (Digic 4 / 5) LVGL draws into
+ * Canon's idle BMP buffer and flush_cb() copies each finished area to
+ * the visible one, so no half drawn area is ever shown.
+ *
+ * The cost is colour depth: the usable portable palette is a 42 step
+ * gray ramp plus about 16 accent colours.
  */
 
 #include <dryos.h>
@@ -26,10 +29,8 @@
 
 #include "lvgl.h"
 #include "lvgl_port.h"
-#ifdef LVGL_UI_L8
 #include "src/draw/sw/blend/lv_draw_sw_blend_private.h"
 #include "lvgl_l8_blend.h"
-#endif
 
 // We always render at the ML "LCD" geometry; bmp_vram() points to
 // the 720x480 area, with BMPPITCH between lines.  HDMI is TODO,
@@ -37,19 +38,12 @@
 #define LVGL_PORT_W 720
 #define LVGL_PORT_H 480
 
-// 48 lines * 720 px * 2 bytes = 69120 bytes, only while menu shown.
-//
-// Measured on EOS M (DESIGN.md "Frame timing"): 12 lines doubled
-// LVGL's render time (more strips, each walks the widget tree again),
-// so going below 48 lines trades RAM for speed.
-#define LVGL_PORT_BUF_LINES 48
-
 static int lvgl_port_initialised = 0;
 static struct lvgl_port_stats port_stats; // see lvgl_port_take_stats()
 static lv_display_t *lvgl_display = NULL;
 static int display_started = 0;
 static int double_buffered = 0; // see lvgl_port_set_double_buffered()
-static void *draw_buf = NULL; // RGB565 buffer, or bmp_vram() in L8 build
+static void *draw_buf = NULL;   // where LVGL draws: bmp_vram() or the idle buffer
 
 // Reference RGB for the portable ML palette indices.  This mirrors
 // indexed2rgbLUT[] in src/bmp.c, which in turn emulates the Canon
@@ -101,6 +95,11 @@ static const uint8_t ml_gray_ramp[] = {
 // far coarser than 12 bits anyway.
 static uint8_t rgb444_to_ml[4096];
 
+// Palette index -> 0xRRGGBB, for blending in palette space.
+// INDEX_RGB_UNKNOWN: transparent, or not a stable portable colour.
+#define INDEX_RGB_UNKNOWN 0x01000000
+static uint32_t index_rgb[256];
+
 static int color_dist(int r1, int g1, int b1, int r2, int g2, int b2)
 {
     // cheap perceptual-ish weighting, green matters most
@@ -110,27 +109,7 @@ static int color_dist(int r1, int g1, int b1, int r2, int g2, int b2)
     return 3 * dr * dr + 4 * dg * dg + 2 * db * db;
 }
 
-#ifdef LVGL_UI_L8
-// Palette index -> 0xRRGGBB, for blending in palette space.
-// INDEX_RGB_UNKNOWN: transparent, or not a stable portable colour.
-#define INDEX_RGB_UNKNOWN 0x01000000
-static uint32_t index_rgb[256];
-
-static void build_index_rgb(void)
-{
-    for (int i = 0; i < 256; i++)
-        index_rgb[i] = INDEX_RGB_UNKNOWN;
-    for (int j = 0; j < COUNT(ml_palette); j++)
-    {
-        const struct ml_palette_entry *p = &ml_palette[j];
-        index_rgb[p->index] = (p->r << 16) | (p->g << 8) | p->b;
-    }
-    for (int j = 0; j < COUNT(ml_gray_ramp); j++)
-        index_rgb[ML_GRAY_RAMP_FIRST_INDEX + j] = ml_gray_ramp[j] * 0x010101;
-}
-#endif
-
-static void build_palette_lut(void)
+static void build_palette_tables(void)
 {
     for (int i = 0; i < 4096; i++)
     {
@@ -164,9 +143,16 @@ static void build_palette_lut(void)
         }
         rgb444_to_ml[i] = best_index;
     }
-#ifdef LVGL_UI_L8
-    build_index_rgb();
-#endif
+
+    for (int i = 0; i < 256; i++)
+        index_rgb[i] = INDEX_RGB_UNKNOWN;
+    for (int j = 0; j < COUNT(ml_palette); j++)
+    {
+        const struct ml_palette_entry *p = &ml_palette[j];
+        index_rgb[p->index] = (p->r << 16) | (p->g << 8) | p->b;
+    }
+    for (int j = 0; j < COUNT(ml_gray_ramp); j++)
+        index_rgb[ML_GRAY_RAMP_FIRST_INDEX + j] = ml_gray_ramp[j] * 0x010101;
 }
 
 static inline uint32_t rgb_to_ml(uint32_t rgb)
@@ -176,15 +162,10 @@ static inline uint32_t rgb_to_ml(uint32_t rgb)
 
 uint32_t lvgl_port_colour_hex(uint32_t rgb)
 {
-#ifdef LVGL_UI_L8
     // gray(i): LVGL's L8 conversion gives back exactly i
     return rgb_to_ml(rgb) * 0x010101;
-#else
-    return rgb;
-#endif
 }
 
-#ifdef LVGL_UI_L8
 // Mixes src over dst, both palette indices, with opacity a.
 static inline uint8_t mix_index(uint8_t src, uint8_t dst, uint32_t a)
 {
@@ -235,47 +216,7 @@ int lvgl_port_l8_unhandled(void)
     port_stats.l8_unhandled++;
     return LV_RESULT_INVALID;
 }
-#endif
 
-// RGB565 -> RGB444 (top 4 bits of each channel) -> ML palette index
-static inline uint32_t to_ml(uint32_t c)
-{
-    return rgb444_to_ml[((c >> 4) & 0xf00) | ((c >> 3) & 0x0f0) | ((c >> 1) & 0x00f)];
-}
-
-#ifndef LVGL_UI_L8 // the L8 build has no RGB565 to convert
-// 4 pixels in one 32 bit word, first pixel in the low byte
-static inline uint32_t to_ml4(const uint16_t *src)
-{
-    return to_ml(src[0]) | (to_ml(src[1]) << 8)
-           | (to_ml(src[2]) << 16) | (to_ml(src[3]) << 24);
-}
-
-// Converts one line of w pixels to dst, 4 pixels per 32 bit store.
-// On EOS M this flushed ~0.16 us/px against ~0.24 for one byte store
-// per pixel; converting a line in a cached buffer and then memcpy()
-// was slower (~0.29).  DESIGN.md "Frame timing" has the numbers.
-static void flush_line(uint8_t *dst, const uint16_t *src, int w)
-{
-    // bytes until dst is word aligned, then words, then the rest
-    while (w > 0 && ((uintptr_t)dst & 3))
-    {
-        *dst++ = to_ml(*src++);
-        w--;
-    }
-    uint32_t *dst32 = (uint32_t *)dst;
-    for (; w >= 4; w -= 4)
-    {
-        *dst32++ = to_ml4(src);
-        src += 4;
-    }
-    dst = (uint8_t *)dst32;
-    while (w-- > 0)
-        *dst++ = to_ml(*src++);
-}
-#endif // !LVGL_UI_L8
-
-#ifdef LVGL_UI_L8
 // Already drawn in place: in bmp_vram(), or in Canon's idle buffer when
 // double buffered; then we copy the finished area to the screen.
 static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
@@ -296,62 +237,6 @@ static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
     port_stats.flush_us += (uint32_t)get_us_clock() - t0;
     lv_display_flush_ready(disp);
 }
-#else
-static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
-{
-    uint8_t *bvram = bmp_vram();
-    if (bvram == NULL)
-    {
-        // can happen during display mode changes; drop the frame,
-        // ML will request a redraw later
-        lv_display_flush_ready(disp);
-        return;
-    }
-
-    uint32_t t0 = (uint32_t)get_us_clock();
-    const uint16_t *src = (const uint16_t *)px_map;
-    int w = area->x2 - area->x1 + 1;
-    for (int32_t y = area->y1; y <= area->y2; y++)
-    {
-        flush_line(bvram + y * BMPPITCH + area->x1, src, w);
-        src += w;
-    }
-    port_stats.px += w * (area->y2 - area->y1 + 1);
-    port_stats.flushes++;
-    port_stats.flush_us += (uint32_t)get_us_clock() - t0;
-    lv_display_flush_ready(disp);
-}
-#endif // LVGL_UI_L8
-
-#ifdef LVGL_UI_L8
-// TEMPORARY diagnostics for the L8 build (black screen and hang on an
-// EOS M in LiveView, which qemu can't emulate).  Each event is written
-// to the card at once (open, append, close), so the trail survives a
-// hang and a battery pull.  Slow, so only the first events of each
-// menu session, and few lines per boot.
-#define DIAG_LOG "ML/LOGS/LVGLDIAG.LOG"
-#define DIAG_MAX_LINES 120
-static int diag_lines = 0;
-static int diag_refreshes = 0;   // in this menu session
-static int diag_retargets = 0;   // since boot
-
-void lvgl_port_diag(const char *what, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
-{
-    if (diag_lines >= DIAG_MAX_LINES)
-        return;
-    diag_lines++;
-    static char line[96];
-    // no "%%" (Canon vsnprintf), values as hex, time in ms since boot
-    int len = snprintf(line, sizeof(line), "%d %s %x %x %x %x\n",
-                       (int)get_ms_clock(), what, (int)a, (int)b, (int)c, (int)d);
-    len = MIN(len, (int)sizeof(line) - 1);
-    FILE *f = FIO_CreateFileOrAppend(DIAG_LOG);
-    if (f == NULL)
-        return;
-    FIO_WriteFile(f, line, len);
-    FIO_CloseFile(f);
-}
-#endif
 
 static uint32_t tick_cb(void)
 {
@@ -379,7 +264,7 @@ int lvgl_port_init(void)
         return 0;
 
     uint32_t t0 = (uint32_t)get_us_clock();
-    build_palette_lut();
+    build_palette_tables();
     port_stats.lut_us = (uint32_t)get_us_clock() - t0;
 
     lv_init();
@@ -388,7 +273,7 @@ int lvgl_port_init(void)
     lvgl_display = lv_display_create(LVGL_PORT_W, LVGL_PORT_H);
     if (lvgl_display == NULL)
         return -1;
-    lv_display_set_color_format(lvgl_display, LV_COLOR_FORMAT_DEFAULT);
+    lv_display_set_color_format(lvgl_display, LV_COLOR_FORMAT_L8);
     lv_display_set_flush_cb(lvgl_display, flush_cb);
 
     // We drive rendering ourselves from menu redraws, there's no
@@ -407,38 +292,16 @@ int lvgl_port_display_start(void)
     if (!lvgl_port_initialised)
         return -1;
     if (display_started)
-        return 0;
-#ifdef LVGL_UI_L8
-    // the buffer is bmp_vram(), set in lvgl_port_refresh()
+        return 0; // called on every redraw
+    // the buffer is set in lvgl_port_refresh(): it can move
     draw_buf = NULL;
-    display_started = 1;
-    diag_refreshes = 0;
-    lvgl_port_diag("start", double_buffered, (uintptr_t)bmp_vram(),
-         (uintptr_t)bmp_vram_real(), (uintptr_t)bmp_vram_idle());
-    return 0;
-#endif
-
-    uint32_t size = LVGL_PORT_W * LVGL_PORT_BUF_LINES * 2;
-    draw_buf = malloc(size);
-    if (draw_buf == NULL)
-        return -1;
-    lv_display_set_buffers(lvgl_display, draw_buf, NULL, size,
-                           LV_DISPLAY_RENDER_MODE_PARTIAL);
-    lvgl_port_invalidate_all();
     display_started = 1;
     return 0;
 }
 
 void lvgl_port_display_stop(void)
 {
-    if (!display_started)
-        return;
     display_started = 0;
-#ifndef LVGL_UI_L8
-    // LVGL must not render into a freed buffer; we only call
-    // lvgl_port_refresh() between start and stop.
-    free(draw_buf);
-#endif
     draw_buf = NULL;
 }
 
@@ -453,7 +316,7 @@ int lvgl_port_refresh(void)
 {
     if (lvgl_display == NULL || !display_started)
         return 0;
-#ifdef LVGL_UI_L8
+
     // Render in place.  The buffer may move (display mode changes):
     // then point LVGL at the new one and redraw it all.
     uint8_t *vram = double_buffered ? bmp_vram_idle() : bmp_vram();
@@ -461,20 +324,13 @@ int lvgl_port_refresh(void)
         return 0; // ML will ask for a redraw later
     if ((void *)vram != draw_buf)
     {
-        diag_retargets++;
-        if (diag_retargets <= 20 || diag_retargets % 64 == 0)
-            lvgl_port_diag("retarget", diag_retargets, (uintptr_t)vram,
-                 (uintptr_t)bmp_vram_real(), (uintptr_t)draw_buf);
         lv_display_set_buffers_with_stride(lvgl_display, vram, NULL,
                                            BMPPITCH * LVGL_PORT_H, BMPPITCH,
                                            LV_DISPLAY_RENDER_MODE_DIRECT);
         draw_buf = vram;
         lvgl_port_invalidate_all();
     }
-    int diag_n = ++diag_refreshes;
-    if (diag_n <= 6)
-        lvgl_port_diag("refr<", diag_n, (uintptr_t)vram, (uintptr_t)bmp_vram_real(), port_stats.px);
-#endif
+
     // runs LVGL's timers: animations, deferred deletes etc.  Returns
     // ms until the next one is due; nothing due when nothing animates
     // (the anim timer pauses itself, and so does the refresh timer).
@@ -489,11 +345,6 @@ int lvgl_port_refresh(void)
     lv_refr_now(lvgl_display); // render what's still dirty, now
     uint32_t t1 = (uint32_t)get_us_clock();
     port_stats.render_us += (t1 - t0) - (port_stats.flush_us - flush_us);
-#ifdef LVGL_UI_L8
-    if (diag_n <= 6 || t1 - t0 > 300000)
-        lvgl_port_diag(diag_n <= 6 ? "refr>" : "slow", diag_n, t1 - t0,
-             port_stats.px, port_stats.l8_unhandled);
-#endif
     // LVGL's anim timer only pauses on the run after the last
     // animation ends; don't ask for a frame just for that.
     if (next == LV_NO_TIMER_READY || lv_anim_count_running() == 0)
@@ -506,9 +357,7 @@ void lvgl_port_set_double_buffered(int value)
     if (!value == !double_buffered)
         return;
     double_buffered = value;
-#ifdef LVGL_UI_L8
     draw_buf = NULL; // re-target on the next refresh
-#endif
 }
 
 void lvgl_port_take_stats(struct lvgl_port_stats *stats)
