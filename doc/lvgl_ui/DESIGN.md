@@ -811,6 +811,48 @@ What accounts for the differences:
   on EOS M 12 lines doubled render time.  The L8 build needs none,
   because it renders into the frame buffer that already exists.
 
+**LVGL's "> 64 kB for the very essential components".**  The docs
+don't define the set or say what it assumes (likely Cortex-M Thumb-2,
+few widgets).  Our ARM build, sorted by what a minimal LVGL needs to
+put text on a screen vs what our choices add (gc'd module, 2026-11-29):
+
+| part | kB (ARM) | biggest files |
+|---|---|---|
+| essential: objects, styles, events, refresh, scroll, groups | 51.7 | lv_obj_pos 10.1, lv_obj_style 9.3, lv_refr 8.3, lv_obj_scroll 7.4 |
+| essential: misc (areas, text, styles, timers, caches, math) | 23.9 | lv_area 3.5, lv_text 3.1, lv_cache_lru_rb 2.5 |
+| essential: draw core + SW fill / border / text / blend | 23.6 | lv_draw_label 4.3, lv_draw_buf 3.4 |
+| essential: label widget | 6.5 | |
+| essential: stdlib (TLSF heap, string, sprintf) | 4.3 | |
+| essential: display, input, tick | 4.0 | |
+| essential: font engine | 2.5 | |
+| **essential total** | **116.4** | about 80 kB as Thumb (x0.69), near LVGL's 64 kB for Thumb-2 |
+| choice: masks / rounded corners, shadow, blur, arc, line, transform | 28.8 | |
+| choice: Montserrat 20 (4 bpp) | 21.3 | |
+| choice: images (decoder, fs, image draw, caches) | 18.4 | we draw no images |
+| choice: flex layout | 5.8 | |
+| choice: default theme | 5.2 | |
+| choice: animations | 3.2 | |
+| ours: lvgl_menu.c + lvgl_port.c | 16.3 | incl. 5 kB palette tables (bss) |
+| **total** | **215** | |
+
+Why unused parts are linked: the SW draw unit's dispatcher
+(`lv_draw_sw.c`, the switch on `LV_DRAW_TASK_TYPE_*`) calls every
+draw task type (box shadow, image, arc, line, blur, triangle, layer,
+mask rectangle) whatever the UI uses, so `--gc-sections` can't drop
+them.  `LV_DRAW_SW_COMPLEX 0` empties masks / shadow / arc (square
+corners); images, blur, line and transform would need a small LVGL
+patch or our own draw unit.  The font goes with the RBF font driver
+(8.7 step 2).
+
+**Screens still drawn by classic** (the renderer declines them, so the
+classic code in menu.c stays for now): LiveView transparent mode, the
+small one-entry overlay over LiveView when SET is pressed on an entry
+with `EM_SHOW_LIVEVIEW` (ISO, shutter, WB...), or Zoom-In in the menu,
+or from focus.c; customize mode; the junkie menu; the help browser;
+the first-run warning; menus with `CUSTOM_DRAW_THIS_MENU` (e.g.
+file_man); HDMI / RCA output and the upside-down menu (classic scales
+or flips its frame).
+
 ### 8.7 Next steps, in order, each reporting its memory cost
 
 1. Done: L8 is the only path, `LV_MEM_SIZE` 40 kB (64 kB in the 64 bit host test).
