@@ -4868,6 +4868,20 @@ void menu_get_entry_help(struct menu_entry *entry,
     snprintf(help2, MENU_MAX_HELP_LEN, "%s", h2 ? h2 : "");
 }
 
+int menu_get_entry_choices(struct menu_entry *entry, int *selected)
+{
+    if (!CAN_HAVE_PICKBOX(entry))
+        return 0;
+    if (selected != NULL)
+        *selected = SELECTED_INDEX(entry);
+    return NUM_CHOICES(entry);
+}
+
+void menu_get_choice_string(struct menu_entry *entry, int index, char *buf, int len)
+{
+    snprintf(buf, len, "%s", pickbox_string(entry, entry->min + index));
+}
+
 int menu_entry_is_visible(struct menu_entry *entry)
 {
     return is_visible(entry);
@@ -5845,6 +5859,10 @@ static void menu_open()
     customize_mode = 0;
     menu_help_active = 0;
     keyrepeat = 0;
+    // Before menu_shown: from then on menu_redraw_task may draw, and
+    // piggyback_canon_menu() below floods redraws for 200 ms.  Opening
+    // the renderer later meant those frames were drawn by classic.
+    menu_renderer_open();
     menu_shown = 1;
     //~ menu_hidden_should_display_help = 0;
     if (lv)
@@ -5858,7 +5876,6 @@ static void menu_open()
 #if !defined(CONFIG_XF605)
     CancelDateTimer();
 #endif
-    menu_renderer_open();
     menu_redraw_full();
 }
 

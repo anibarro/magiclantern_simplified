@@ -490,4 +490,12 @@ void menu_get_entry_help(struct menu_entry *entry,
                          struct menu_display_info *info,
                          char *help1, char *help2);
 
+// Choices for a pick list in edit mode, under the same rules as
+// classic's pickbox.  Returns how many (0: no pick list for this
+// entry, e.g. free numeric values) and sets *selected to the index
+// of the current one.  menu_get_choice_string() copies choice
+// index (0 .. count - 1) into buf.
+int menu_get_entry_choices(struct menu_entry *entry, int *selected);
+void menu_get_choice_string(struct menu_entry *entry, int index, char *buf, int len);
+
 #endif
