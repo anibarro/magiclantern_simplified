@@ -454,6 +454,17 @@ struct menu_renderer
     // full_redraw is set when the screen content is not what the
     // renderer last drew (first frame, or classic drew in between).
     int  (*redraw)(int full_redraw);
+
+    // Optional, for animations.  menu.c normally redraws only on
+    // key presses and every 500 ms.  After each redraw() it asks
+    // frame_delay(): ms until the renderer wants another frame, or
+    // <= 0 for none.  When that time passes with no redraw pending,
+    // menu_redraw_task calls animate(), which advances and draws the
+    // animations only (no menu updates, so it's cheap), and returns
+    // the next delay the same way.  Both run in menu_redraw_task,
+    // like redraw().
+    int  (*frame_delay)(void);
+    int  (*animate)(void);
 };
 
 // Only one renderer can be registered.  Returns 0 on success.

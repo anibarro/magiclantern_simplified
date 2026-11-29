@@ -4754,6 +4754,10 @@ CONFIG_INT("menu.upside.down", menu_upside_down, 0);
 static struct menu_renderer *menu_renderer = NULL;
 static int menu_renderer_refused = 0; // open() failed, use classic until next open
 static int menu_renderer_drew_last = 0; // did the renderer draw the previous frame?
+static int menu_renderer_next_ms = 0; // > 0: renderer wants an animation frame then
+
+// Animation frames are capped to this rate, to leave CPU for Canon.
+#define MENU_RENDERER_MIN_FRAME_MS 20
 
 int menu_renderer_register(struct menu_renderer *renderer)
 {
@@ -4781,6 +4785,7 @@ static void menu_renderer_open()
 {
     menu_renderer_refused = 0;
     menu_renderer_drew_last = 0;
+    menu_renderer_next_ms = 0;
     if (menu_renderer == NULL || menu_renderer->open == NULL)
         return;
     if (menu_renderer->open() != 0)
@@ -4822,7 +4827,32 @@ static int menu_renderer_draws_frame(int drew_last)
     drew = menu_renderer->redraw(!drew_last) == 0;
 out:
     menu_renderer_drew_last = drew;
+    menu_renderer_next_ms = 0;
+    if (drew && menu_renderer->frame_delay != NULL)
+        menu_renderer_next_ms = menu_renderer->frame_delay();
     return drew;
+}
+
+// How long menu_redraw_task waits for a redraw request: as before
+// (500 ms), or until the renderer's next animation frame.
+static int menu_redraw_wait_ms()
+{
+    if (menu_renderer_next_ms <= 0 || !menu_renderer_drew_last)
+        return 500;
+    return COERCE(menu_renderer_next_ms, MENU_RENDERER_MIN_FRAME_MS, 500);
+}
+
+// menu_redraw_task, when the wait above ran out with no redraw request.
+// Only while the renderer owns the screen (it drew the last frame).
+static void menu_renderer_animate()
+{
+    int can_animate = menu_renderer != NULL &&
+                      menu_renderer->animate != NULL &&
+                      menu_renderer_drew_last &&
+                      gui_menu_shown() &&
+                      !menu_redraw_blocked &&
+                      DISPLAY_IS_ON;
+    menu_renderer_next_ms = can_animate ? menu_renderer->animate() : 0;
 }
 
 void menu_get_view_state(struct menu_view_state *state)
@@ -5114,8 +5144,12 @@ menu_redraw_task()
     {
         /* this loop will only receive redraw messages */
         int msg;
-        int err = msg_queue_receive(menu_redraw_queue, (struct event**)&msg, 500);
+        int err = msg_queue_receive(menu_redraw_queue, (struct event**)&msg,
+                                    menu_redraw_wait_ms());
         if (err) {
+            // timeout, or error, see below; animation frame if wanted
+            if (menu_renderer_next_ms > 0)
+                menu_renderer_animate();
             //DryosDebugMsg(0, 15, "err from queue, continuing anyway: 0x%x", err);
             //SJE FIXME - we see 0x9 errors.
             // There looks to be only one path where msg_queue_receive() returns 9,
