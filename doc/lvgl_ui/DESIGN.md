@@ -168,14 +168,27 @@ int  menu_entry_is_visible(struct menu_entry *entry);
 void menu_get_entry_help(struct menu_entry *entry,
                          struct menu_display_info *info,
                          char *help1, char *help2);
+int  menu_get_entry_choices(struct menu_entry *entry, int *selected);
+void menu_get_choice_string(struct menu_entry *entry, int index,
+                            char *buf, int len);
 ```
 
 `menu_get_entry_help()` shares the classic help logic (per-choice help
 lines, `MENU_SET_HELP()` override, list of choices) through one static
 helper, so every renderer shows the same help text as classic.
+`menu_get_entry_choices()` / `menu_get_choice_string()` give the
+choices under classic's pickbox rules (`CAN_HAVE_PICKBOX`), for a
+pick list in edit mode.
 `menu_view_state.audio_meters` tells renderers that ML's audio meters
-cover the bottom of the screen; classic then shows only one help line,
-and so does lvgl_ui.
+cover the bottom of the screen; classic then shows only one help line.
+lvgl_ui shows help, warning and help2 in a window that ends above the
+meters, and scrolls it a line at a time when the text doesn't fit
+(timed from the clock, so ML's 500 ms menu redraws are enough).
+
+`menu_open()` calls the renderer's `open()` before setting
+`menu_shown`: `piggyback_canon_menu()` floods redraws for 200 ms, and
+with `open()` after it, those first frames were drawn by classic (seen
+on an EOS M as the old menu flashing before the new one).
 
 `menu_redraw_do()` asks the renderer first; on success it skips
 classic drawing *and* `DOUBLE_BUFFERING`: LVGL never clears-then-draws
@@ -461,6 +474,8 @@ Run the same key sequence with and without `LVGL_UI.EN` and compare.
 3. Physical cam test (one D4/5 and one D6+), battery of menus,
    modules with menus (mlv_lite, dual_iso, file_man fallback).
 4. Value widgets (switch / bar), submenu transitions, My Menu marks.
+   Done: pick list for choices in edit mode, submenu arrows,
+   scrolling help.
 5. Move remaining classic-only screens over: help, transparent mode,
    customize, junkie.
 6. Optional LVGL custom-draw API for entries; runtime fonts; HDMI.
