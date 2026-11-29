@@ -768,9 +768,17 @@ ST_FUNC void relocate_section(TCCState *s1, Section *s)
         case R_ARM_COPY:
             break;
         case R_ARM_V4BX:
+#if TCC_ARM_VERSION < 5
             /* trade Thumb support for ARMv4 support */
             if ((0x0ffffff0 & *(int*)ptr) == 0x012FFF10)
                 *(int*)ptr ^= 0xE12FFF10 ^ 0xE1A0F000; /* BX Rm -> MOV PC, Rm */
+#endif
+            /* ML: all our cams are ARMv5 or later, which have BX.
+               Keep it: as MOV PC, a return to a Thumb caller stays in
+               ARM state and crashes (ARMv5), e.g. libgcc division
+               helpers called from Thumb module code.  For ARM callers
+               the two are equivalent, so ARM modules (lua has these
+               relocs) behave as before. */
             break;
         default:
             fprintf(stderr,"FIXME: handle reloc type %x at %x [%p] to %x\n",
@@ -1806,6 +1814,15 @@ ST_FUNC int tcc_load_object_file(TCCState *s1,
         if (sh->sh_link > 0)
             s->link = sm_table[sh->sh_link].s;
         if (sh->sh_type == SHT_RELX) {
+            /* ML: the target may have been skipped by the type filter
+               above, e.g. .ARM.exidx, as we build without TCC_ARM_EABI.
+               Fail the load, rather than dereference NULL and
+               crash the cam. */
+            if (sm_table[sh->sh_info].s == NULL) {
+                tcc_error_noabort("relocations for unsupported section %s",
+                                  strsec + shdr[sh->sh_info].sh_name);
+                goto fail;
+            }
             s->sh_info = sm_table[sh->sh_info].s->sh_num;
             /* update backward link */
             s1->sections[s->sh_info]->reloc = s;
