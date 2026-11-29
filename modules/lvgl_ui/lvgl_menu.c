@@ -28,7 +28,9 @@
 #define ROW_H        38
 #define ROWS_MAX     9   // (480 - TOPBAR_H - BOTTOMBAR_H) / ROW_H
 #define TABS_MAX     7
-#define RINFO_W      100 // room for "Av4.0", "3,0,0,0"
+#define VALUE_W_MAX  260
+#define RINFO_W_MAX  160 // e.g. "Av4.0", "ISO 100 f/5.6"
+#define AUDIO_METERS_Y 456 // ML's audio meters may cover y >= this
 
 // Theme colours.  These are exact entries in the portable ML palette
 // (see lvgl_port.c), so large areas quantize without error;
@@ -52,6 +54,7 @@ struct menu_row
     lv_obj_t *name;
     lv_obj_t *value;
     lv_obj_t *rinfo;     // extra info right of the value, e.g. "Av4.0"
+    lv_obj_t *submenu;   // arrow: this entry has a submenu (Q or equivalent)
 };
 
 static struct
@@ -62,6 +65,7 @@ static struct
     lv_obj_t *title;     // submenu name, replaces tabs when in a submenu
     lv_obj_t *body;
     struct menu_row rows[ROWS_MAX];
+    lv_obj_t *bottombar;
     lv_obj_t *help_lines[2]; // help, help2 / warning; like classic
 } ui;
 
@@ -110,6 +114,14 @@ static lv_obj_t *create_label(lv_obj_t *parent, uint32_t rgb)
     lv_label_set_long_mode(label, LV_LABEL_LONG_MODE_DOTS);
     lv_label_set_text(label, "");
     return label;
+}
+
+// A label that never wraps past max_lines: longer text is cut with
+// "...".  LVGL only does that when the label's height is limited.
+static void limit_lines(lv_obj_t *label, int max_lines)
+{
+    int32_t line_h = lv_font_get_line_height(LV_FONT_DEFAULT);
+    lv_obj_set_style_max_height(label, line_h * max_lines, LV_PART_MAIN);
 }
 
 // Plain rectangle: no theme styles, not clickable or scrollable.
@@ -164,38 +176,57 @@ static void build_ui(void)
         lv_obj_set_pos(row->obj, 8, i * ROW_H + 2);
         lv_obj_set_style_radius(row->obj, 8, LV_PART_MAIN);
 
+        // Flex row: indicator, name, value, rinfo, submenu arrow.
+        // Everything is one line; the name takes the space left and
+        // is the first to be cut with "...", so nothing overlaps.
+        lv_obj_set_flex_flow(row->obj, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(row->obj, LV_FLEX_ALIGN_START,
+                              LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_left(row->obj, 10, LV_PART_MAIN);
+        lv_obj_set_style_pad_right(row->obj, 12, LV_PART_MAIN);
+        lv_obj_set_style_pad_column(row->obj, 12, LV_PART_MAIN);
+
         row->indicator = create_box(row->obj, THEME_TEXT_DIM);
         lv_obj_set_size(row->indicator, 6, ROW_H - 16);
         lv_obj_set_style_radius(row->indicator, 3, LV_PART_MAIN);
-        lv_obj_align(row->indicator, LV_ALIGN_LEFT_MID, 10, 0);
 
         row->name = create_label(row->obj, THEME_TEXT);
-        lv_obj_set_width(row->name, 420);
-        lv_obj_align(row->name, LV_ALIGN_LEFT_MID, 28, 0);
+        lv_obj_set_flex_grow(row->name, 1);
+        limit_lines(row->name, 1);
 
         row->value = create_label(row->obj, THEME_TEXT);
-        lv_obj_set_width(row->value, 240);
-        lv_obj_set_style_text_align(row->value, LV_TEXT_ALIGN_RIGHT, LV_PART_MAIN);
-        lv_obj_align(row->value, LV_ALIGN_RIGHT_MID, -12, 0);
+        lv_obj_set_style_max_width(row->value, VALUE_W_MAX, LV_PART_MAIN);
+        limit_lines(row->value, 1);
 
         row->rinfo = create_label(row->obj, THEME_TEXT_DIM);
-        lv_obj_set_width(row->rinfo, RINFO_W);
-        lv_obj_set_style_text_align(row->rinfo, LV_TEXT_ALIGN_RIGHT, LV_PART_MAIN);
-        lv_obj_align(row->rinfo, LV_ALIGN_RIGHT_MID, -12, 0);
+        lv_obj_set_style_max_width(row->rinfo, RINFO_W_MAX, LV_PART_MAIN);
+        limit_lines(row->rinfo, 1);
+
+        row->submenu = create_label(row->obj, THEME_TEXT_DIM);
+        lv_label_set_text(row->submenu, LV_SYMBOL_RIGHT);
     }
 
-    // Bottom bar: help and warnings for the selected entry.
-    // Two lines, ending above y = 456: ML's audio meters may be
-    // drawn over the bottom of the screen, also in the menu.
-    lv_obj_t *bottombar = create_box(ui.screen, THEME_PANEL);
-    lv_obj_set_size(bottombar, 720, BOTTOMBAR_H);
-    lv_obj_align(bottombar, LV_ALIGN_BOTTOM_MID, 0, 0);
+    // Bottom bar: help and warnings for the selected entry, stacked.
+    // Help may take two lines, help2 / warning one, like classic's
+    // two lines but without squeezing the font.  With audio meters,
+    // update_help() keeps the text above AUDIO_METERS_Y.
+    ui.bottombar = create_box(ui.screen, THEME_PANEL);
+    lv_obj_set_size(ui.bottombar, 720, BOTTOMBAR_H);
+    lv_obj_align(ui.bottombar, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_flex_flow(ui.bottombar, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_left(ui.bottombar, 20, LV_PART_MAIN);
+    lv_obj_set_style_pad_top(ui.bottombar, 4, LV_PART_MAIN);
     for (int i = 0; i < 2; i++)
     {
-        ui.help_lines[i] = create_label(bottombar, THEME_TEXT_DIM);
+        ui.help_lines[i] = create_label(ui.bottombar, THEME_TEXT_DIM);
         lv_obj_set_width(ui.help_lines[i], 680);
-        lv_obj_align(ui.help_lines[i], LV_ALIGN_TOP_LEFT, 20, 6 + i * 24);
     }
+    // Help line 1 must stay above the audio meters on its own, as it's
+    // the only line shown when they are drawn (see update_help()).
+    int32_t line_h = lv_font_get_line_height(LV_FONT_DEFAULT);
+    int help_lines = (AUDIO_METERS_Y - (480 - BOTTOMBAR_H) - 4) / line_h;
+    limit_lines(ui.help_lines[0], MAX(1, MIN(2, help_lines)));
+    limit_lines(ui.help_lines[1], 1);
 
     ui.built = 1;
 }
@@ -368,16 +399,15 @@ static int update_rows(struct menu_view_state *state)
             value_colour = THEME_ACCENT;
         set_text_colour_if_changed(row->name, text_colour);
         set_text_colour_if_changed(row->value, value_colour);
-        if (e->children && !info.value[0])
-            set_text_if_changed(row->value, LV_SYMBOL_RIGHT);
-        else
-            set_text_if_changed(row->value, info.value);
-
-        // rinfo, if any, goes at the right edge and pushes the value left
+        set_text_if_changed(row->value, info.value);
+        set_hidden(row->value, info.value[0] == '\0');
         set_text_if_changed(row->rinfo, info.rinfo);
-        int value_x = info.rinfo[0] ? -12 - RINFO_W - 8 : -12;
-        if (lv_obj_get_x_aligned(row->value) != value_x)
-            lv_obj_align(row->value, LV_ALIGN_RIGHT_MID, value_x, 0);
+        set_hidden(row->rinfo, info.rinfo[0] == '\0');
+
+        // Classic marks entries with a submenu (opened with Q or the
+        // cam's equivalent) with an icon at the right; we use an arrow,
+        // also when the entry has a value of its own.
+        set_hidden(row->submenu, e->children == NULL);
 
         if (e->selected)
         {

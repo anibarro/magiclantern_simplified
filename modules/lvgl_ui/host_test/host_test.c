@@ -258,7 +258,10 @@ static void build_menus(void)
     m_expo = add_menu("Expo", 0);
     add_entry(m_expo, "WhiteBalance", "Auto", 0, "Adjust Kelvin white balance and GM/BA WBShift.");
     add_entry(m_expo, "ISO", "Auto", 0, "Adjust and fine-tune ISO.");
-    add_entry(m_expo, "Shutter", "1/50, 216 deg", 1, "Fine-tune shutter value.");
+    add_entry(m_expo, "Shutter", "1/50, 216 deg", 1,
+              "Length of each frame, no gaps. The LCD shows the composite after every frame.");
+    m_expo->entries[2].help2 = "ISO and aperture: set them on the camera (Movie M); they stay fixed.";
+    m_expo->infos[2].rinfo = "ISO 100 f/5.6"; // seen wrapping on a cam
     add_entry(m_expo, "Aperture", "f/2.8", 1, "Adjust aperture.");
     m_expo->infos[3].rinfo = "Av3.0";
 
@@ -523,6 +526,15 @@ int main(int argc, char **argv)
 
     set_view(m_audio, NULL, 0);
     frame(dir, "13_first_tab", 0, 0);
+
+    // long help (wraps to 2 lines) + help2, long rinfo; seen on a cam
+    set_view(m_expo, NULL, 0);
+    select_entry(m_expo, 2);
+    frame(dir, "13b_long_help_rinfo", 0, 0);
+    view.audio_meters = 1;
+    frame(dir, "13c_long_help_meters", 0, 0);
+    view.audio_meters = 0;
+    select_entry(m_expo, 0);
 
     // custom drawn menu: must hand the frame to classic
     set_view(m_file_man, NULL, 0);
