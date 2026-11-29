@@ -37,17 +37,26 @@ MODULE_CFLAGS += $(LVGL_CFLAGS) -ffunction-sections -fdata-sections
 # Modules are built once, for armv5te, and run on all cams.
 # Thumb makes LVGL much smaller (see DESIGN.md for numbers),
 # and armv5te supports interworking with ARM core code.
-# But no existing module uses Thumb, and it depends on the
-# TCC module loader getting Thumb relocations right, so this is
-# off by default until tested in qemu and on a cam.
+# But no other module uses Thumb, and it needed core and TCC fixes
+# for ARMv5 interworking (see DESIGN.md, risk 2).  Works in qemu
+# (EOS M); off by default until tested on a physical cam.
 #
 # Thumb-1 code calls libgcc helpers (__gnu_thumb1_case_*, __aeabi_lmul
 # etc) that ML core doesn't export, so we link the Thumb libgcc
 # into the module.  The gc link only pulls in what's used.
+#
+# We also link the toolchain's Thumb libc (newlib), for strlen,
+# memcpy etc.  Core gets some of these from dietlibc, whose ARM asm
+# returns with "mov pc, lr" (strlen, strcpy, setjmp, longjmp).  On
+# ARMv5 (Digic 4 / 5) that doesn't switch back to Thumb, so a Thumb
+# caller continues in ARM state and crashes; seen in qemu, EOS M.
+# Check the module .dep after changing this: newlib must not add
+# imports that core doesn't export.
 LVGL_UI_THUMB ?= n
 ifeq ($(LVGL_UI_THUMB),y)
     MODULE_CFLAGS += -mthumb -mthumb-interwork
-    LVGL_UI_LIBS = $(shell $(CC) -march=$(MODULE_ARCH) -mthumb -print-libgcc-file-name)
+    LVGL_UI_LIBS = $(shell $(CC) -march=$(MODULE_ARCH) -mthumb -print-file-name=libc.a) \
+                   $(shell $(CC) -march=$(MODULE_ARCH) -mthumb -print-libgcc-file-name)
 endif
 
 # include modules environment
@@ -67,5 +76,11 @@ $(BUILD_DIR)/lvgl/%.o: $(LVGL_DIR)/%.c | $(BUILD_DIR)
 
 $(LVGL_UI_OBJS): $(BUILD_DIR)/module_strings.h | $(BUILD_DIR)
 
+# libgcc objects carry ARM EHABI unwind tables (.ARM.exidx / .extab).
+# ML has no unwinder, and the module loader (TCC, built without
+# TCC_ARM_EABI) can't load these sections, so drop them.  Only the
+# Thumb build links libgcc, but this is harmless otherwise.
 $(BUILD_DIR)/lvgl_ui_gc.o: $(LVGL_UI_OBJS) | $(BUILD_DIR)
 	$(LD) -r --gc-sections $(LVGL_UI_GC_ROOTS) -o $@ $(LVGL_UI_OBJS) $(LVGL_UI_LIBS)
+	$(OBJCOPY) --remove-section=.ARM.exidx* --remove-section=.rel.ARM.exidx* \
+	           --remove-section=.ARM.extab* --remove-section=.rel.ARM.extab* $@
