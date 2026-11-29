@@ -1580,12 +1580,18 @@ static MENU_UPDATE_FUNC(module_menu_update_entry)
         if (module_list[mod_number].valid == module_list[mod_number].enabled)
         {
             const char* name = module_get_string(mod_number, "Name");
-            if (name)
+            if (name && info->can_custom_draw)
             {
                 int fg = COLOR_GRAY(40);
                 int bg = COLOR_BLACK;
                 int fnt = SHADOW_FONT(FONT(FONT_MED_LARGE, fg, bg));
                 bmp_printf(fnt | FONT_ALIGN_RIGHT | FONT_TEXT_WIDTH(340), 680, info->y+2, "%s", name);
+            }
+            else if (name)
+            {
+                /* e.g. alternative menu renderers: info->y is not a
+                 * screen position there, don't draw, give it as text */
+                MENU_SET_RINFO("%s", name);
             }
         }
     }
