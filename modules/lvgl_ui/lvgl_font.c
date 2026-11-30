@@ -22,8 +22,14 @@
 #include <bmp.h>
 
 #include "lvgl.h"
+// LVGL's own draw units read these structs (glyph and draw task):
+#include "src/draw/lv_draw_private.h"
+#include "src/draw/lv_draw_label_private.h"
+#include "src/draw/sw/lv_draw_sw.h"
+#include "src/misc/lv_area_private.h"
 #include "lvgl_port.h"
 #include "lvgl_font.h"
+#include "lvgl_prof.h"
 
 LV_FONT_DECLARE(ml_font_sans_20)
 LV_FONT_DECLARE(ml_font_sans_24)
@@ -83,6 +89,124 @@ const void *ml_font_get_bitmap(lv_font_glyph_dsc_t *g_dsc, lv_draw_buf_t *draw_b
     }
     lv_draw_buf_flush_cache(draw_buf, NULL);
     return draw_buf;
+}
+
+// Labels in one pass.  LVGL's software renderer draws a label glyph by
+// glyph: decode it into an 8 bit mask buffer, then blend that mask
+// through its generic blend code into the frame (our palette hook).
+// On EOS M that was ~90 us per glyph, most of the render time.  For our
+// fonts we draw each glyph straight from its 2 bpp data into the frame,
+// with the same clipping and the same palette mix per pixel, so the
+// result is identical.  LVGL still lays the text out
+// (lv_draw_label_iterate_characters(): lines, alignment, "...").
+//
+// The Makefile links with --wrap=lv_draw_sw_label; labels we can't
+// draw this way (other fonts, rotation, selection, underline, a target
+// that isn't our L8 frame) go to LVGL's own code.
+
+// The colour of one glyph over a few background indices: per
+// background, the result for the 3 visible alpha levels.  Text sits on
+// a handful of backgrounds, so this nearly always hits.
+#define GLYPH_MIX_CACHE 4
+
+struct glyph_mix
+{
+    uint8_t src;      // glyph colour, palette index
+    lv_opa_t opa;     // glyph opacity
+    uint8_t next;     // round robin slot
+    int16_t dst[GLYPH_MIX_CACHE]; // -1: empty
+    uint8_t out[GLYPH_MIX_CACHE][4];
+};
+
+// Same per pixel decision as lvgl_port_l8_blend()
+static inline uint8_t glyph_pixel(struct glyph_mix *m, uint8_t d, uint32_t v)
+{
+    uint32_t a = m->opa >= LV_OPA_MAX ? opa2[v] : LV_OPA_MIX2(opa2[v], m->opa);
+    if (a <= LV_OPA_MIN)
+        return d;
+    if (a >= LV_OPA_MAX || d == m->src)
+        return m->src;
+    for (int i = 0; i < GLYPH_MIX_CACHE; i++)
+    {
+        if (m->dst[i] == d)
+            return m->out[i][v];
+    }
+    int i = m->next;
+    m->next = (i + 1) % GLYPH_MIX_CACHE;
+    m->dst[i] = d;
+    for (uint32_t k = 1; k < 4; k++)
+    {
+        uint32_t ak = m->opa >= LV_OPA_MAX ? opa2[k] : LV_OPA_MIX2(opa2[k], m->opa);
+        m->out[i][k] = (ak <= LV_OPA_MIN) ? d : lvgl_port_mix_index(m->src, d, ak);
+    }
+    return m->out[i][v];
+}
+
+static void one_pass_letter_cb(lv_draw_task_t *t, lv_draw_glyph_dsc_t *glyph,
+                               lv_draw_fill_dsc_t *fill, const lv_area_t *fill_area)
+{
+    if (fill && fill_area)
+        lv_draw_sw_fill(t, fill, fill_area);
+    if (glyph == NULL || glyph->format == LV_FONT_GLYPH_FORMAT_NONE || glyph->opa <= LV_OPA_MIN)
+        return; // (no placeholder boxes for missing glyphs)
+
+    // area to draw: the glyph box, clipped as lv_draw_sw_blend() does
+    lv_area_t area;
+    if (!lv_area_intersect(&area, glyph->letter_coords, &t->clip_area))
+        return;
+
+    const lv_font_glyph_dsc_t *g = glyph->g;
+    const lv_font_fmt_txt_dsc_t *fdsc = g->resolved_font->dsc;
+    const lv_font_fmt_txt_glyph_dsc_t *gd = &fdsc->glyph_dsc[g->gid.index];
+    const uint8_t *bits = &fdsc->glyph_bitmap[gd->bitmap_index];
+    int32_t w = gd->box_w;
+
+    struct glyph_mix mix = { .src = lv_color_luminance(glyph->color), .opa = glyph->opa };
+    for (int i = 0; i < GLYPH_MIX_CACHE; i++)
+        mix.dst[i] = -1;
+
+    lv_layer_t *layer = t->target_layer;
+    uint32_t stride = layer->draw_buf->header.stride;
+    int32_t gx0 = glyph->letter_coords->x1;
+    int32_t gy0 = glyph->letter_coords->y1;
+    for (int32_t y = area.y1; y <= area.y2; y++)
+    {
+        uint8_t *dest = (uint8_t *)layer->draw_buf->data
+                      + (y - layer->buf_area.y1) * stride - layer->buf_area.x1;
+        // the glyph's pixels are one stream of 2 bit values, rows packed
+        uint32_t p = (y - gy0) * w + (area.x1 - gx0);
+        for (int32_t x = area.x1; x <= area.x2; x++, p++)
+        {
+            uint32_t v = (bits[p >> 2] >> (6 - 2 * (p & 3))) & 3;
+            if (v)
+                dest[x] = glyph_pixel(&mix, dest[x], v);
+        }
+    }
+}
+
+// Our fonts (fonts/ttf_font.py): plain 2 bpp, no fallback font
+static int is_our_font(const lv_font_t *font)
+{
+    return font == &ml_font_sans_20 || font == &ml_font_sans_24 || font == &ml_font_sans_28;
+}
+
+void __real_lv_draw_sw_label(lv_draw_task_t *t, const lv_draw_label_dsc_t *dsc, const lv_area_t *coords);
+
+void __wrap_lv_draw_sw_label(lv_draw_task_t *t, const lv_draw_label_dsc_t *dsc, const lv_area_t *coords)
+{
+    PROF_START(PROF_LABEL);
+    if (is_our_font(dsc->font) && dsc->rotation == 0 && dsc->decor == LV_TEXT_DECOR_NONE
+        && dsc->sel_start == LV_DRAW_LABEL_NO_TXT_SEL
+        && t->target_layer->color_format == LV_COLOR_FORMAT_L8)
+    {
+        if (dsc->opa > LV_OPA_MIN)
+            lv_draw_label_iterate_characters(t, dsc, coords, one_pass_letter_cb);
+    }
+    else
+    {
+        __real_lv_draw_sw_label(t, dsc, coords);
+    }
+    PROF_END(PROF_LABEL);
 }
 
 // ML character codes 0x7F..0x9F are glyphs of its RBF fonts (SYM_* in

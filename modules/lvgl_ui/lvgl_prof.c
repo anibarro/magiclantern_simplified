@@ -177,7 +177,7 @@ int lvgl_prof_bench(char *buf, int size, uint8_t *bmp)
 
 PROF_WRAP(PROF_FILL, lv_draw_sw_fill)
 PROF_WRAP(PROF_BORDER, lv_draw_sw_border)
-PROF_WRAP(PROF_LABEL, lv_draw_sw_label)
+// PROF_LABEL: timed in lvgl_font.c, which wraps lv_draw_sw_label
 PROF_WRAP(PROF_BLEND, lv_draw_sw_blend)
 PROF_WRAP(PROF_HOOK, lvgl_port_l8_blend)
 PROF_WRAP(PROF_GLYPH, ml_font_get_bitmap)

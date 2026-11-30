@@ -35,13 +35,13 @@ UNUSED_DRAWS = lv_draw_sw_box_shadow lv_draw_sw_image lv_draw_sw_arc \
                lv_draw_line_iterate lv_draw_sw_blur lv_draw_sw_triangle \
                lv_draw_sw_layer lv_draw_sw_mask_rect lv_draw_sw_line \
                lv_fs_init lv_image_decoder_init lv_bin_decoder_init
-WRAPS = $(patsubst %,-Wl$(comma)--wrap=%,$(UNUSED_DRAWS)) -Wl,--wrap=lv_inv_area
+WRAPS = $(patsubst %,-Wl$(comma)--wrap=%,$(UNUSED_DRAWS)) -Wl,--wrap=lv_inv_area -Wl,--wrap=lv_draw_sw_label
 
 # PROFILE=y: as LVGL_UI_PROFILE=y in ../Makefile (lvgl_prof.c)
 ifeq ($(PROFILE),y)
     CFLAGS += -DLVGL_UI_PROFILE
     OBJS += $(BUILD)/lvgl_prof.o
-    WRAPS += $(patsubst %,-Wl$(comma)--wrap=%,lv_draw_sw_fill lv_draw_sw_border lv_draw_sw_label              lv_draw_sw_blend lvgl_port_l8_blend ml_font_get_bitmap lv_obj_update_layout)
+    WRAPS += $(patsubst %,-Wl$(comma)--wrap=%,lv_draw_sw_fill lv_draw_sw_border              lv_draw_sw_blend lvgl_port_l8_blend ml_font_get_bitmap lv_obj_update_layout)
 endif
 comma = ,
 

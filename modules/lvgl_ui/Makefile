@@ -52,11 +52,13 @@ LVGL_UI_UNUSED_DRAWS = lv_draw_sw_box_shadow lv_draw_sw_image lv_draw_sw_arc \
                        lv_draw_sw_layer lv_draw_sw_mask_rect lv_draw_sw_line \
                        lv_fs_init lv_image_decoder_init lv_bin_decoder_init
 LVGL_UI_WRAPS = $(patsubst %,--wrap=%,$(LVGL_UI_UNUSED_DRAWS))
+# labels in one pass, lvgl_font.c
+LVGL_UI_WRAPS += --wrap=lv_draw_sw_label
 
 # Profiling build: where the render time goes, in the stats log (see
 # lvgl_prof.c).  Off by default: it times every draw call.
 LVGL_UI_PROFILE ?= n
-LVGL_UI_PROFILED = lv_draw_sw_fill lv_draw_sw_border lv_draw_sw_label \
+LVGL_UI_PROFILED = lv_draw_sw_fill lv_draw_sw_border \
                    lv_draw_sw_blend lvgl_port_l8_blend \
                    ml_font_get_bitmap lv_obj_update_layout
 ifeq ($(LVGL_UI_PROFILE),y)

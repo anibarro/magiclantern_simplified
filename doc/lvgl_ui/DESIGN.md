@@ -1118,6 +1118,21 @@ places, both ours to fix:
   per-call cache of (background, alpha) -> index.  Host: 1.9x faster.
 Host frames identical.
 
+**Why it was slow, overall** (2026-11-30): ordinary code runs ~80x
+slower than on the host PC (object creation: 2.5 vs 196 ms), as
+expected for a ~150 MHz class ARM9 with 8 kB caches sharing the CPU
+with LiveView; the MPU setup is fine (RAM below 256 MB cached,
+write-back, read from CP15).  Thumb-1 costs up to 1.8x in tight loops
+only.  The big factor was volume: a key press changed a few thousand
+pixels but LVGL redrew ~80k, then 4-6 selection bar slide frames of
+~40k each (both rows with their text), 150-200 ms of CPU per key.
+Now: the bar jumps (`HIGHLIGHT_SLIDE` 0), the per-pixel code is ARM in
+the Thumb build (+5 kB), and labels in our fonts are drawn in one pass
+(`lvgl_font.c`, `--wrap=lv_draw_sw_label`): LVGL still lays the text
+out (`lv_draw_label_iterate_characters()`), each glyph goes from its
+2 bpp data straight into the frame with the same clipping and palette
+mix, no mask buffer, no generic blend.  Host frames identical.
+
 qemu EOS M stopped opening ML's menu on 2026-11-30 (classic too, and
 with the module of an earlier passing run): ML's module loading waits
 on a Canon memory allocation (srm) that never returns.  Not a code
