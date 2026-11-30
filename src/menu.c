@@ -4844,8 +4844,8 @@ static void menu_lv_draw_bars()
 // Upside down and external monitors are handled by the classic
 // DOUBLE_BUFFERING copy (bmp_flip(), bmp_zoom()), which renderers skip.
 //
-// The first-run warning screen is drawn by classic on top of the
-// menu, so it needs classic too.
+// The first-run warning: the renderer shows it as a page over the
+// whole screen (struct menu_view_state), none of ML's overlays.
 static int menu_renderer_draws_frame(int drew_last)
 {
     int drew = 0;
@@ -4855,19 +4855,18 @@ static int menu_renderer_draws_frame(int drew_last)
         goto out;
     if (menu_upside_down || EXT_MONITOR_CONNECTED)
         goto out;
-    if (beta_should_warn())
-        goto out;
     // what menus_display() settles for classic, e.g. never showing an
     // empty menu (EOS M opened on Audio, all hidden in photo mode)
     menu_prepare_view();
     // LiveView behind the menu: the histogram goes under the menu, as
     // for classic.  If the renderer passes, classic draws it again.
-    if (menu_lv_transparent_mode)
+    int transparent = menu_lv_transparent_mode && !beta_should_warn();
+    if (transparent)
         menu_lv_draw_histogram();
     drew = menu_renderer->redraw(!drew_last) == 0;
     // ML's bars, on top; the renderer keeps out of them (it only owns
     // the selected entry in this mode, see struct menu_view_state)
-    if (drew && menu_lv_transparent_mode)
+    if (drew && transparent)
         menu_lv_draw_bars();
 out:
     menu_renderer_drew_last = drew;
@@ -4919,6 +4918,12 @@ void menu_get_view_state(struct menu_view_state *state)
 #else
     state->low_res_display = 0;
 #endif
+    state->page = NULL;
+    if (beta_should_warn())
+    {
+        state->page = beta_warning_page();
+        state->lv_transparent_mode = 0;
+    }
 }
 
 // Note entry_default_display_info() uses static storage for strings;

@@ -519,7 +519,7 @@ Run the same key sequence with and without `LVGL_UI.EN` and compare.
 1. **Tested so far:** host test; qemu EOS M (Digic 5, ARMv5): module
    loads through TCC, registers, draws; navigation, tabs, edit mode,
    help lines, warnings, dimmed entries and rinfo match classic for
-   the same key sequence; first-run screen and close go to classic.
+   the same key sequence; close goes to classic (first-run screen: a page since 2026-11-30, 8.7).
    **Not tested:** any Digic 4 or Digic 6+ cam (no ROM with working
    GUI emulation was available), timing on a real CPU (qemu timing is
    meaningless), physical cams.
@@ -1224,6 +1224,19 @@ problem; not investigated further.
    mode (8.9).  Customize mode, junkie menu, help browser: each adds
    module code while classic's stays in core, so worth doing together
    with the move into core, when classic's drawing code can go.
+   Done (2026-11-30), as text pages, no new module code:
+   - First-run warning: `menu_view_state.page` (menu.h), set by core
+     while `beta_should_warn()`, from `beta_warning_page()`
+     (menuhelp.c, the same lines classic's `draw_beta_warning()`
+     prints).  The renderer shows it over the whole screen, no tabs;
+     core draws no LiveView overlays meanwhile.  Host test: the first
+     key brings the menu back pixel for pixel.
+   - file_man, viewing a plain text file (no handler of its own): the
+     first 1 kB as a page, reloaded every second like the classic
+     view.  Files with a handler (images, MLV...) stay classic.
+   - Left classic: "Show tasks" and "Allocated memory" (debug tables,
+     columns need a monospaced font), dev_tools modules, the script
+     module's preview (not in the default module list).
 6. Then plan the move into core (`CONFIG_LVGL_UI`, per cam), the
    `bmp_printf()` / info bar / notify box migration, and what stays
    direct-to-VRAM.

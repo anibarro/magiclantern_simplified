@@ -673,9 +673,12 @@ static void scroll_help(struct menu_view_state *state)
                   lv_obj_get_style_height(ui.help.inner, LV_PART_MAIN));
 }
 
-// Show a page of text instead of the rows and help, or (NULL) hide it
+// Show a page of text instead of the rows and help, or (NULL) hide it.
+// Below the tabs (a menu's page, e.g. a module's About), or over the
+// whole screen (state->page, e.g. the first-run warning).
 static void update_page(struct menu_view_state *state, const struct menu_text_page *page)
 {
+    int32_t page_top = state->page ? 0 : geo.topbar_h;
     int was_shown = !lv_obj_is_hidden(ui.page);
     int help_was_shown = !lv_obj_is_hidden(ui.bottombar);
     set_hidden(ui.page, page == NULL);
@@ -691,6 +694,8 @@ static void update_page(struct menu_view_state *state, const struct menu_text_pa
         return;
     }
     set_hidden(ui.pick, 1);
+    set_y_if_changed(ui.page, page_top);
+    set_height_if_changed(ui.page, 480 - page_top);
 
     const char *footer = page->footer ? page->footer : "";
     set_text_if_changed(ui.page_title, page->title ? page->title : "");
@@ -701,7 +706,7 @@ static void update_page(struct menu_view_state *state, const struct menu_text_pa
     // the footer as high as its text, at the bottom; the body window
     // takes the space between the title and the footer
     lv_obj_update_layout(ui.screen);
-    int32_t page_h = 480 - geo.topbar_h;
+    int32_t page_h = 480 - page_top;
     int32_t body_bottom = page_h - 8;
     if (footer[0])
     {
@@ -866,7 +871,7 @@ static void update_mode(struct menu_view_state *state)
     int lv = state->lv_transparent_mode;
     set_bg_if_changed(ui.screen, lv ? THEME_CLEAR : THEME_BG);
     set_bg_if_changed(ui.body, lv ? THEME_CLEAR : THEME_BG);
-    set_hidden(ui.topbar, lv);
+    set_hidden(ui.topbar, lv || state->page != NULL);
 }
 
 // Returns non-zero if this menu needs the classic renderer
@@ -1156,9 +1161,19 @@ static int lvgl_ui_redraw(int full_redraw)
     }
 
     update_mode(&state);
-    update_tabs(&state);
-    if (update_rows(&state) != 0)
-        goto out; // classic draws; core sets full_redraw next time
+    if (state.page != NULL)
+    {
+        // nothing of the menu, just the page
+        update_lv_warning(&state, NULL, 0);
+        update_highlight(-1, 1);
+        update_page(&state, state.page);
+    }
+    else
+    {
+        update_tabs(&state);
+        if (update_rows(&state) != 0)
+            goto out; // classic draws; core sets full_redraw next time
+    }
     update_owned_area(&state);
     next_frame_ms = lvgl_port_refresh(1); // and check others didn't draw over us
     stats_add(full_redraw ? STATS_FULL : STATS_UPDATE, t0);

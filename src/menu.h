@@ -505,6 +505,10 @@ struct menu_view_state
     int low_res_display;     // the LCD is ~320x240 (CONFIG_LOW_RESOLUTION_DISPLAY):
                              // the 720x480 frame is scaled down, so text
                              // must be larger; classic uses a bolder font
+    // A page to show instead of the menu, over the whole screen (the
+    // first-run warning; any key dismisses it).  NULL: none.  When set,
+    // lv_transparent_mode is 0: the page covers LiveView too.
+    const struct menu_text_page *page;
 };
 void menu_get_view_state(struct menu_view_state *state);
 

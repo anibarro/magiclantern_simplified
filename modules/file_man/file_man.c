@@ -1206,6 +1206,62 @@ static MENU_UPDATE_FUNC(update_status)
     }
 }
 
+/* A menu renderer (lvgl_ui) can't show our bmp drawing, but it can show
+ * a page of text: plain text files, those without a handler of their
+ * own, as text_handler() shows them (the first 1 kB).  Other files
+ * (images, MLV...) still go to the classic menu.
+ * Returns 1 if info now has the page. */
+static int view_text_page(const char *filename, const char *name,
+                          struct menu_display_info *info)
+{
+    char *ext = fileman_get_extension((char *)filename);
+    if (ext && fileman_find_filetype(ext))
+        return 0;
+
+    static char text[1025];
+    static char loaded[FIO_MAX_PATH_LENGTH];
+    static int loaded_time = 0;
+    static struct menu_text_page page;
+
+    /* reloaded as the classic view does, e.g. for a log being written */
+    int t = get_ms_clock();
+    if (!streq(loaded, filename) || t - loaded_time > 1000)
+    {
+        /* file reads need fio_malloc'ed memory */
+        char *buf = fio_malloc(sizeof(text));
+        if (!buf)
+            return 0;
+        int r = -1;
+        FILE *file = FIO_OpenFile(filename, O_RDONLY | O_SYNC);
+        if (file)
+        {
+            r = FIO_ReadFile(file, buf, sizeof(text) - 1);
+            FIO_CloseFile(file);
+        }
+        if (r < 0)
+        {
+            fio_free(buf);
+            return 0;
+        }
+        for (int i = 0; i < r; i++)
+        {
+            /* no glyphs for these */
+            text[i] = (buf[i] == 0 || buf[i] == '\r' || buf[i] == '\t') ? ' ' : buf[i];
+        }
+        text[r] = 0;
+        fio_free(buf);
+        snprintf(loaded, sizeof(loaded), "%s", filename);
+        loaded_time = t;
+    }
+
+    page.title = name;
+    page.body = text;
+    page.footer = NULL;
+    info->page = &page;
+    info->custom_drawing = CUSTOM_DRAW_THIS_MENU;
+    return 1;
+}
+
 static MENU_UPDATE_FUNC(update_file)
 {
     struct file_entry *fe = (struct file_entry *)entry->priv;
@@ -1222,6 +1278,15 @@ static MENU_UPDATE_FUNC(update_file)
     if (!view_file)
         dirty = 1;
     
+    if (entry->selected && view_file && info->for_renderer)
+    {
+        /* else, without a page, the renderer leaves it to classic,
+         * which calls us again to draw it */
+        if (!view_text_page(filename, fe->name, info))
+            info->custom_drawing = CUSTOM_DRAW_THIS_MENU;
+        return;
+    }
+
     if (entry->selected && view_file)
     {
         static int last_updated = 0;

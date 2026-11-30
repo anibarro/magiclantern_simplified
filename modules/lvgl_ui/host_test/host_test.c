@@ -941,6 +941,37 @@ int main(int argc, char **argv)
         }
     }
 
+    // The first-run warning: a page over the whole screen, no tabs; the
+    // first key dismisses it and the menu comes back as it was
+    {
+        static uint8_t menu_vram[sizeof(vram)];
+        memcpy(menu_vram, vram, sizeof(vram));
+        static const struct menu_text_page first_run = {
+            "Magic Lantern",
+            "This is a development snapshot for testing purposes.\n\n"
+            "Please report all bugs at www.magiclantern.fm.\n\n"
+            "Be careful using it for production work.\n\n"
+            "Enjoy!\n\n"
+            "(Press any camera button to enter ML settings)",
+            "Magic Lantern version: host_test\nGit commit: 0000000\n"
+            "Built on 2026-11-30 by host_test.",
+        };
+        view.page = &first_run;
+        frame(dir, "14h_first_run", 0, 0);
+        if (memcmp(vram, menu_vram, 40 * BMPPITCH) == 0)
+        {
+            printf("FAIL: first run page: the tabs are still there\n");
+            failures++;
+        }
+        view.page = NULL;
+        frame(dir, "14i_first_run_dismissed", 0, 0);
+        if (memcmp(vram, menu_vram, sizeof(vram)) != 0)
+        {
+            printf("FAIL: first run page dismissed: the menu isn't as before\n");
+            failures++;
+        }
+    }
+
     // classic drew in between, so core asks for a full redraw
     memset(vram, 0x26, SCREEN_W); // scribble, like classic would
     set_view(m_expo, NULL, 0);
