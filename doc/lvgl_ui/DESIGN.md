@@ -1018,7 +1018,7 @@ of gain:
    drawing ~7 kB, then the info bars / notify / console ~25 kB once
    they are LVGL screens too) and the RBF engine (~5 kB) with its last
    two fonts.
-3. The pool: 25 kB peak on EOS M in a 40 kB pool.  Smaller costs
+3. The pool (not pursued, user decision: no teardown per open): 25 kB peak on EOS M in a 40 kB pool.  Smaller costs
    margin (TLSF overhead); freeing it on menu close needs LVGL torn
    down and rebuilt (`lv_deinit()`, so the trimmed caches must be
    handled), trading ~3 ms per open for 40 kB while closed.
@@ -1098,9 +1098,25 @@ LVGL's fill / border / label draws, the pixel blend, our palette
 blend hook, glyph decoding and layout at link time and appends their
 call counts and times to the stats log line.  Host (one test run):
 labels 109 ms inclusive, blending 77 ms of which our palette hook 50,
-glyph decoding 32, fills 35, layout 20.  Faster rendering would make
-scrolling smooth and could let the 40 kB pool be freed while the menu
-is closed (init now ~190 ms per open on EOS M).
+glyph decoding 32, fills 35, layout 20.  Faster rendering makes scrolling
+smoother.  The pool stays allocated while the menu is closed (user,
+2026-11-30: tearing LVGL down and rebuilding it per open isn't worth
+40 kB).
+
+EOS M profile (Thumb, 98 s session, ~23 s rendering): labels 18.0 s
+inclusive; our palette blend hook 9.6 s (58,543 calls, ~0.5 us per
+pixel); glyph decoding 5.7 s (52,397 glyphs, 110 us each); layout
+2.4 s; fills 2.2 s; ML's menu callbacks 0.07 s.  Two thirds in two
+places, both ours to fix:
+- Glyph decoding: LVGL's generic 1/2/4/8 bpp decoder divides
+  (`shift / bpp`) per source byte, a library call on ARMv5.  Our fonts
+  now point to `ml_font_get_bitmap()` (lvgl_font.c), a 2 bpp decoder
+  with the same output, 4 pixels per source byte.  Host: 3.8x faster.
+- Palette blend: one call blends one colour over a nearly constant
+  background with few alphas, but each mix went through RGB and the
+  palette table (divisions by 255: library calls in Thumb-1).  A small
+  per-call cache of (background, alpha) -> index.  Host: 1.9x faster.
+Host frames identical.
 
 qemu EOS M stopped opening ML's menu on 2026-11-30 (classic too, and
 with the module of an earlier passing run): ML's module loading waits

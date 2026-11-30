@@ -212,6 +212,13 @@ uint8_t lvgl_port_mix_index(uint8_t src, uint8_t dst, uint32_t a)
     return mix_index(src, dst, a);
 }
 
+// One call blends one colour (a glyph, a rounded corner) over a
+// background that is nearly always the same index, with few distinct
+// alphas (2 bpp glyphs: 85, 170): the same few mixes over and over.
+// Each mix goes through RGB and the palette table (divisions, library
+// calls in Thumb-1), ~0.5 us per pixel on EOS M, so remember them.
+#define MIX_CACHE 16
+
 int lvgl_port_l8_blend(void *arg)
 {
     lv_draw_sw_blend_fill_dsc_t *dsc = arg;
@@ -219,6 +226,9 @@ int lvgl_port_l8_blend(void *arg)
     lv_opa_t opa = dsc->opa;
     const lv_opa_t *mask = dsc->mask_buf;
     uint8_t *dest = dsc->dest_buf;
+    uint16_t key[MIX_CACHE];  // dst << 8 | alpha; 0: empty (alpha 0 never cached)
+    uint8_t result[MIX_CACHE];
+    memset(key, 0, sizeof(key));
     for (int32_t y = 0; y < dsc->dest_h; y++)
     {
         for (int32_t x = 0; x < dsc->dest_w; x++)
@@ -226,7 +236,22 @@ int lvgl_port_l8_blend(void *arg)
             uint32_t a = opa;
             if (mask != NULL)
                 a = (opa >= LV_OPA_MAX) ? mask[x] : LV_OPA_MIX2(mask[x], opa);
-            dest[x] = mix_index(src, dest[x], a);
+            if (a <= LV_OPA_MIN)
+                continue; // dest stays
+            uint8_t d = dest[x];
+            if (a >= LV_OPA_MAX || d == src)
+            {
+                dest[x] = src;
+                continue;
+            }
+            uint16_t k = (d << 8) | a;
+            uint32_t slot = (d ^ (a >> 2)) & (MIX_CACHE - 1);
+            if (key[slot] != k)
+            {
+                key[slot] = k;
+                result[slot] = mix_index(src, d, a);
+            }
+            dest[x] = result[slot];
         }
         dest += dsc->dest_stride;
         if (mask != NULL)

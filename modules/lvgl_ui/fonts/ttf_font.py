@@ -156,9 +156,12 @@ static const lv_font_fmt_txt_dsc_t font_dsc = {
     .bitmap_format = 0,
 };
 
+/* lvgl_font.c: LVGL's decoder, specialised for 2 bpp */
+const void *ml_font_get_bitmap(lv_font_glyph_dsc_t *g_dsc, lv_draw_buf_t *draw_buf);
+
 const lv_font_t %s = {
     .get_glyph_dsc = lv_font_get_glyph_dsc_fmt_txt,
-    .get_glyph_bitmap = lv_font_get_bitmap_fmt_txt,
+    .get_glyph_bitmap = ml_font_get_bitmap,
     .line_height = %d,
     .base_line = %d,
     .cap_height = %d,

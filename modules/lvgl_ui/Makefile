@@ -58,7 +58,7 @@ LVGL_UI_WRAPS = $(patsubst %,--wrap=%,$(LVGL_UI_UNUSED_DRAWS))
 LVGL_UI_PROFILE ?= n
 LVGL_UI_PROFILED = lv_draw_sw_fill lv_draw_sw_border lv_draw_sw_label \
                    lv_draw_sw_blend lvgl_port_l8_blend \
-                   lv_font_get_bitmap_fmt_txt lv_obj_update_layout
+                   ml_font_get_bitmap lv_obj_update_layout
 ifeq ($(LVGL_UI_PROFILE),y)
     MODULE_CFLAGS += -DLVGL_UI_PROFILE
     LVGL_UI_OBJS += $(BUILD_DIR)/lvgl_prof.o

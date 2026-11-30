@@ -29,6 +29,62 @@ LV_FONT_DECLARE(ml_font_sans_20)
 LV_FONT_DECLARE(ml_font_sans_24)
 LV_FONT_DECLARE(ml_font_sans_28)
 
+// LVGL's glyph decoder, for our 2 bpp fonts (their .c files point here,
+// see fonts/ttf_font.py): the 2 bit alpha values to the 8 bit mask
+// LVGL draws with.  LVGL's own decoder handles every bpp, with a
+// division and several branches per source byte: on EOS M that was
+// ~110 us per glyph, a quarter of all render time.  Same output; other
+// cases go to LVGL's.
+static const uint8_t opa2[4] = { 0, 85, 170, 255 };
+
+const void *ml_font_get_bitmap(lv_font_glyph_dsc_t *g_dsc, lv_draw_buf_t *draw_buf)
+{
+    const lv_font_fmt_txt_dsc_t *fdsc = g_dsc->resolved_font->dsc;
+    if (g_dsc->req_raw_bitmap || g_dsc->stride || fdsc->bpp != 2
+        || fdsc->bitmap_format != LV_FONT_FMT_TXT_PLAIN || draw_buf == NULL)
+        return lv_font_get_bitmap_fmt_txt(g_dsc, draw_buf);
+
+    uint32_t gid = g_dsc->gid.index;
+    if (gid == 0)
+        return NULL;
+    const lv_font_fmt_txt_glyph_dsc_t *g = &fdsc->glyph_dsc[gid];
+    int32_t w = g->box_w;
+    if (w == 0 || g->box_h == 0)
+        return NULL;
+
+    // rows are packed without padding: one stream of 2 bit pixels,
+    // first pixel in the high bits
+    const uint8_t *in = &fdsc->glyph_bitmap[g->bitmap_index];
+    uint32_t stride = lv_draw_buf_width_to_stride(w, LV_COLOR_FORMAT_A8);
+    uint32_t p = 0;
+    for (int32_t y = 0; y < g->box_h; y++)
+    {
+        uint8_t *out = (uint8_t *)draw_buf->data + y * stride;
+        int32_t x = 0;
+        while (x < w)
+        {
+            if ((p & 3) == 0 && x + 4 <= w)
+            {
+                // a whole source byte: 4 pixels
+                uint8_t b = in[p >> 2];
+                out[x] = opa2[b >> 6];
+                out[x + 1] = opa2[(b >> 4) & 3];
+                out[x + 2] = opa2[(b >> 2) & 3];
+                out[x + 3] = opa2[b & 3];
+                x += 4;
+                p += 4;
+            }
+            else
+            {
+                out[x++] = opa2[(in[p >> 2] >> (6 - 2 * (p & 3))) & 3];
+                p++;
+            }
+        }
+    }
+    lv_draw_buf_flush_cache(draw_buf, NULL);
+    return draw_buf;
+}
+
 // ML character codes 0x7F..0x9F are glyphs of its RBF fonts (SYM_* in
 // bmp.h).  Each becomes one glyph of our fonts (cp) or, where they don't
 // have one, a short ASCII text.
