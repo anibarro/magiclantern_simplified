@@ -669,7 +669,11 @@ ST_FUNC void relocate_section(TCCState *s1, Section *s)
                 /* Relocation infos */
                 to_thumb = val & 1;
                 plt = s1->plt;
-                to_plt = (val >= plt->sh_addr) &&
+                /* ML: no PLT when loading modules (s1->plt stays NULL).
+                   Reading it read address 0x2C: harmless on Digic 4/5
+                   (MPU, low memory readable), a data abort on Digic 7/8,
+                   where Canon leaves 0x0000-0x0FFF unmapped. */
+                to_plt = plt != NULL && (val >= plt->sh_addr) &&
                          (val < plt->sh_addr + plt->data_offset);
                 is_call = (type == R_ARM_THM_CALL);
 
