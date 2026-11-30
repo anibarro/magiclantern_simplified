@@ -1170,9 +1170,32 @@ not on e.g. 1100D, so the profiling build won't load there) adds up
 each task's run time at task switches; between our frame start and
 end, what other tasks ran is time taken from us
 (`lvgl_prof_frame_start/end()`, "others in our frames" with the top
-4 tasks).  Also "port init" and "build ui" split the init.  Next
-camera run: the same session with LiveView and in playback mode,
-to see how much of our frame time is ours.
+4 tasks).  Also "port init" and "build ui" split the init.
+
+EOS M result (LiveView, 49 s session; the EOS M menu only opens in
+LiveView): other tasks ran ~43% of our frame time.  Key press 50.9 ms
+wall, 22.2 ms of it others; animation step 30.4 ms, 12.7 others; so
+ours is ~29 ms per key press and ~18 ms per scroll step.  Top: AeWb
+2.2 s, Evf 1.8 s, LVICV 1.2 s, CtrlSrv 0.9 s: Canon's LiveView
+pipeline, higher priority than ML's menu task.  Build ui 190 ms,
+port init 0.9 ms.  Line breaking 14% of label time, as on the host.
+
+**Pausing LiveView while the menu is open: no.**  The opaque menu
+hides the LiveView image, so `PauseLiveView()` (powersave.c,
+`PROP_LV_ACTION` 1) would give that ~43% back.  But:
+- With `FEATURE_POWERSAVE_LIVEVIEW` (all cams), while LiveView is
+  paused `handle_common_events_by_feature()` takes every key press
+  as a wakeup before `handle_ml_menu_keys()` sees it, and powersave
+  then resumes LiveView: the menu would stop getting keys.
+- `ResumeLiveView()` waits for the property change (up to 1 s), the
+  display, the zoom and an LV frame, on every menu close.
+- Not while recording (ML's menu is usable then), not in transparent
+  mode, not in Canon's menu or play mode; menu entries that read
+  LiveView state would see it paused.
+So it would mean core key routing changes and a slower, black close
+for ~20 ms per key press.  Raising the menu task's priority over
+these tasks risks LiveView and recording instead.  The time left
+that is ours is mostly drawing glyphs.
 
 qemu EOS M stopped opening ML's menu on 2026-11-30 (classic too, and
 with the module of an earlier passing run): ML's module loading waits
