@@ -93,6 +93,20 @@ MODULE_CFLAGS += $(LVGL_CFLAGS) -ffunction-sections -fdata-sections
 # Check the module .dep after changing this.
 LVGL_UI_THUMB ?= y
 
+# Mixed: the hot rendering code stays ARM in the Thumb build.  On EOS M
+# a tight loop ran 1.8x slower as Thumb-1 than as ARM (the profiling
+# build's benchmark), and the render time is in a few places: pixel
+# blending, glyphs, fills, text layout, style lookups.  ARM calls into
+# Thumb code become BLX when TCC loads the module (R_ARM_CALL), calls
+# between files go through registers (-mlong-calls).
+LVGL_UI_ARM_SRCS = $(LVGL_DIR)/src/draw/sw/blend/lv_draw_sw_blend.c \
+                   $(LVGL_DIR)/src/draw/sw/blend/lv_draw_sw_blend_to_l8.c \
+                   $(LVGL_DIR)/src/draw/sw/lv_draw_sw_letter.c \
+                   $(LVGL_DIR)/src/draw/sw/lv_draw_sw_fill.c \
+                   $(LVGL_DIR)/src/draw/lv_draw_label.c
+LVGL_UI_ARM_OBJS = $(patsubst $(LVGL_DIR)/%.c,$(BUILD_DIR)/lvgl/%.o,$(LVGL_UI_ARM_SRCS)) \
+                   $(BUILD_DIR)/lvgl_port.o $(BUILD_DIR)/lvgl_font.o
+
 # In this Thumb multilib memcpy / strlen live in the -stub objects
 # (memcpy.o / strlen.o are the empty ARMv7 asm versions)
 LVGL_UI_LIBC_MEMBERS = libc_a-memcpy-stub.o libc_a-memmove.o libc_a-memset.o \
@@ -108,6 +122,13 @@ endif
 # include modules environment
 include $(TOP_DIR)/modules/Makefile
 .DEFAULT_GOAL := $(BUILD_DIR)/module_complete
+
+# (after the include: the object names need BUILD_DIR)
+ifeq ($(LVGL_UI_THUMB),y)
+# no tail calls from ARM: a B (R_ARM_JUMP24) can't switch to Thumb,
+# TCC would refuse to load the module
+$(LVGL_UI_ARM_OBJS): CFLAGS += -marm -fno-optimize-sibling-calls
+endif
 
 # LVGL is third party code and doesn't build cleanly with our
 # warning flags (-Wundef, -Wdouble-promotion etc, promoted to

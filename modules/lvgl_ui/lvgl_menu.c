@@ -49,7 +49,10 @@
 #define HELP_HOLD_MS      2500
 #define HELP_SCROLL_PX_S  25   // about one line per second
 
-// The selection bar slides to the new row instead of jumping
+// The selection bar can slide to the new row instead of jumping.  Off:
+// each slide frame redraws both rows (~40k px), 4-6 frames per key, ~4x
+// the key press itself; on EOS M that was 20-30 ms per frame.
+#define HIGHLIGHT_SLIDE   0
 #define HIGHLIGHT_MS      120
 
 // Per menu session frame timing, appended to this file on close, so
@@ -704,7 +707,7 @@ static void update_highlight(int row_i, int jump)
         return;
     lv_anim_delete(ui.highlight, anim_set_y);
     set_hidden(ui.highlight, y < 0);
-    if (y < 0 || ui.highlight_y < 0 || jump)
+    if (y < 0 || ui.highlight_y < 0 || jump || !HIGHLIGHT_SLIDE)
     {
         if (y >= 0)
             lv_obj_set_y(ui.highlight, y);

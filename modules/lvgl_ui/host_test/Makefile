@@ -35,7 +35,7 @@ UNUSED_DRAWS = lv_draw_sw_box_shadow lv_draw_sw_image lv_draw_sw_arc \
                lv_draw_line_iterate lv_draw_sw_blur lv_draw_sw_triangle \
                lv_draw_sw_layer lv_draw_sw_mask_rect lv_draw_sw_line \
                lv_fs_init lv_image_decoder_init lv_bin_decoder_init
-WRAPS = $(patsubst %,-Wl$(comma)--wrap=%,$(UNUSED_DRAWS))
+WRAPS = $(patsubst %,-Wl$(comma)--wrap=%,$(UNUSED_DRAWS)) -Wl,--wrap=lv_inv_area
 
 # PROFILE=y: as LVGL_UI_PROFILE=y in ../Makefile (lvgl_prof.c)
 ifeq ($(PROFILE),y)

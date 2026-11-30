@@ -628,6 +628,26 @@ static int frame(const char *dir, const char *name, int full_redraw,
 
 // An animation frame, as menu_redraw_task calls it when the wait
 // from frame_delay() runs out with no redraw pending
+// What LVGL marks for redrawing (lv_inv_area(), wrapped by the
+// Makefile), and how much it renders, to see what invalidates more than
+// what changes.  trace_inv: print each area; inv_px: their total.
+static int trace_inv = 0;
+static long inv_px = 0;
+struct inv_area { int32_t x1, y1, x2, y2; }; // lv_area_t
+void __real_lv_inv_area(void *disp, const struct inv_area *area);
+void __wrap_lv_inv_area(void *disp, const struct inv_area *area)
+{
+    if (area != NULL)
+    {
+        int w = area->x2 - area->x1 + 1;
+        int h = area->y2 - area->y1 + 1;
+        inv_px += (long)w * h;
+        if (trace_inv)
+            printf("    inv %3d,%3d %3dx%3d\n", (int)area->x1, (int)area->y1, w, h);
+    }
+    __real_lv_inv_area(disp, area);
+}
+
 static void anim_frame(const char *dir, const char *name)
 {
     memcpy(prev_vram, vram, sizeof(vram));
@@ -918,6 +938,35 @@ int main(int argc, char **argv)
         renderer->redraw(1);
     double t_full = (now_ms() - t0) / n;
     printf("host timing: step %.3f ms, full redraw %.3f ms\n", t_step, t_full);
+
+    // What one key press invalidates, once nothing animates any more
+    {
+        set_view(m_overlay, NULL, 0);
+        select_entry(m_overlay, 0);
+        fake_ms = 300000;
+        renderer->redraw(0);
+        for (int i = 0; i < 20; i++)
+        {
+            fake_ms += 100;
+            renderer->animate();
+        }
+        printf("invalidated by one step down:\n");
+        trace_inv = 1;
+        inv_px = 0;
+        select_entry(m_overlay, 1);
+        renderer->redraw(0);
+        printf("  redraw: %ld px invalidated\n", inv_px);
+        for (int i = 0; i < 8 && renderer->frame_delay() > 0; i++)
+        {
+            inv_px = 0;
+            fake_ms += 30;
+            renderer->animate();
+            printf("  anim frame %d: %ld px invalidated\n", i, inv_px);
+        }
+        trace_inv = 0;
+        fake_ms = -1;
+        select_entry(m_overlay, 0);
+    }
 
     // close / reopen, like leaving and entering the ML menu
     renderer->close();
