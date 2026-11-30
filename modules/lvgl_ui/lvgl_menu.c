@@ -149,6 +149,10 @@ static struct
     lv_obj_t *pick_items[PICK_ARRAY];
 } ui;
 
+#ifdef LVGL_UI_PROFILE
+static char bench_line[200]; // lvgl_prof_bench(), once, for the next log line
+#endif
+
 // Frame timing for STATS_LOG
 enum { STATS_FULL, STATS_UPDATE, STATS_ANIM, STATS_KINDS };
 // 32 bit us: fine for menu sessions up to ~71 minutes, and avoids
@@ -1008,7 +1012,7 @@ static char *fmt_ms(char *buf, uint32_t us)
 static void stats_write(uint32_t end_us)
 {
     static const char *names[STATS_KINDS] = { "full", "update", "anim" };
-    static char line[900];
+    static char line[1100];
     static char t[5][16];
     uint32_t open_ms = MAX((end_us - stats.open_us) / 1000, 1);
     uint32_t busy_us = 0;
@@ -1043,6 +1047,10 @@ static void stats_write(uint32_t end_us)
     }
 #ifdef LVGL_UI_PROFILE
     len += lvgl_prof_format(line + len, sizeof(line) - len);
+    len = MIN(len, (int)sizeof(line) - 1);
+    len += snprintf(line + len, sizeof(line) - len, "%s", bench_line);
+    len = MIN(len, (int)sizeof(line) - 1);
+    bench_line[0] = '\0';
 #endif
     len += snprintf(line + len, sizeof(line) - len, "\n");
     len = MIN(len, (int)sizeof(line) - 1);
@@ -1105,6 +1113,11 @@ static int lvgl_ui_redraw(int full_redraw)
             goto out;
         build_ui();
         stats.init_us = now_us() - t_init;
+#ifdef LVGL_UI_PROFILE
+        // before the first full frame: the idle buffer is ours to scribble
+        lvgl_prof_bench(bench_line, sizeof(bench_line),
+                        state.double_buffered ? bmp_vram_idle() : NULL);
+#endif
     }
     lvgl_port_set_double_buffered(state.double_buffered);
     if (lvgl_port_display_start() != 0)

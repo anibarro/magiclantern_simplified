@@ -58,6 +58,66 @@ int lvgl_prof_format(char *buf, int size)
     return len < size ? len : size - 1;
 }
 
+// Basic costs on this cam, once: is it the CPU, our code's memory, or
+// the BMP buffer?  Everything in LVGL ran uniformly slow on EOS M.
+// bmp: a buffer we may scribble on (Canon's idle BMP buffer, before
+// the first full frame), or NULL.
+#define BENCH_BYTES (32 * 1024)
+
+static uint32_t __attribute__((noinline)) bench_alu(uint32_t n)
+{
+    volatile uint32_t acc = 1;
+    uint32_t a = acc;
+    for (uint32_t i = 0; i < n; i++)
+        a = a * 3 + i;
+    acc = a;
+    return acc;
+}
+
+static void __attribute__((noinline)) bench_rmw(volatile uint8_t *p, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++)
+        p[i] = p[i] + 1;
+}
+
+static uint32_t bench_us(void)
+{
+    return (uint32_t)get_us_clock();
+}
+
+int lvgl_prof_bench(char *buf, int size, uint8_t *bmp)
+{
+    uint8_t *heap = malloc(BENCH_BYTES);
+    if (heap == NULL)
+        return 0;
+    uint32_t t[8];
+    t[0] = bench_us();
+    bench_alu(100000);
+    t[1] = bench_us();
+    bench_rmw(heap, BENCH_BYTES);
+    t[2] = bench_us();
+    memset(heap, 0, BENCH_BYTES);
+    t[3] = bench_us();
+    for (int i = 0; i < 1000; i++)
+        bench_us();
+    t[4] = bench_us();
+    if (bmp)
+    {
+        bench_rmw(bmp, BENCH_BYTES);
+        t[5] = bench_us();
+        memset(bmp, 0, BENCH_BYTES);
+        t[6] = bench_us();
+    }
+    else
+        t[6] = t[5] = t[4];
+    free(heap);
+    return snprintf(buf, size,
+                    " bench (us): alu 100k %d, heap rmw 32k %d, heap memset 32k %d, 1000 clock reads %d, bmp rmw 32k %d, bmp memset 32k %d, heap %x;",
+                    (int)(t[1] - t[0]), (int)(t[2] - t[1]), (int)(t[3] - t[2]),
+                    (int)(t[4] - t[3]), (int)(t[5] - t[4]), (int)(t[6] - t[5]),
+                    (int)(uintptr_t)heap);
+}
+
 #define PROF_WRAP(what, name) \
     void *__real_##name(void *a, void *b, void *c, void *d); \
     void *__wrap_##name(void *a, void *b, void *c, void *d) \

@@ -19,6 +19,8 @@ uint32_t lvgl_prof_start(int what);
 void lvgl_prof_end(int what, uint32_t t0);
 // Appends the counters since the last call to buf, and clears them
 int lvgl_prof_format(char *buf, int size);
+// Times basic operations (CPU, heap, BMP buffer) into buf, once
+int lvgl_prof_bench(char *buf, int size, uint8_t *bmp);
 #define PROF_START(what) uint32_t prof_t0_##what = lvgl_prof_start(what)
 #define PROF_END(what) lvgl_prof_end(what, prof_t0_##what)
 #else
