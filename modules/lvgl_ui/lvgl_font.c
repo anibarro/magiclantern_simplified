@@ -104,42 +104,50 @@ const void *ml_font_get_bitmap(lv_font_glyph_dsc_t *g_dsc, lv_draw_buf_t *draw_b
 // draw this way (other fonts, rotation, selection, underline, a target
 // that isn't our L8 frame) go to LVGL's own code.
 
-// The colour of one glyph over a few background indices: per
-// background, the result for the 3 visible alpha levels.  Text sits on
-// a handful of backgrounds, so this nearly always hits.
-#define GLYPH_MIX_CACHE 4
+// What a glyph pixel of 2 bit coverage v does to the frame, for one
+// colour and opacity (one label: they don't change within it), the
+// same decision as lvgl_port_l8_blend().
+enum { MIX_KEEP, MIX_SRC, MIX_BLEND };
 
-struct glyph_mix
+static struct
 {
-    uint8_t src;      // glyph colour, palette index
-    lv_opa_t opa;     // glyph opacity
-    uint8_t next;     // round robin slot
-    int16_t dst[GLYPH_MIX_CACHE]; // -1: empty
-    uint8_t out[GLYPH_MIX_CACHE][4];
-};
+    uint8_t src;          // glyph colour, palette index
+    lv_opa_t opa;
+    uint8_t kind[4];      // MIX_*, per v
+    uint8_t alpha[4];     // per v, for MIX_BLEND
+    // blends found so far, per background index: out[v - 1][d] is valid
+    // if bit v of known[d] is set.  Text sits on a few backgrounds, so
+    // each costs one palette search per label at most.
+    uint8_t known[256];
+    uint8_t out[3][256];
+} mix;
 
-// Same per pixel decision as lvgl_port_l8_blend()
-static inline uint8_t glyph_pixel(struct glyph_mix *m, uint8_t d, uint32_t v)
+static void mix_start(uint8_t src, lv_opa_t opa)
 {
-    uint32_t a = m->opa >= LV_OPA_MAX ? opa2[v] : LV_OPA_MIX2(opa2[v], m->opa);
-    if (a <= LV_OPA_MIN)
+    mix.src = src;
+    mix.opa = opa;
+    for (uint32_t v = 1; v < 4; v++)
+    {
+        uint32_t a = opa >= LV_OPA_MAX ? opa2[v] : LV_OPA_MIX2(opa2[v], opa);
+        mix.alpha[v] = a;
+        mix.kind[v] = a <= LV_OPA_MIN ? MIX_KEEP : a >= LV_OPA_MAX ? MIX_SRC : MIX_BLEND;
+    }
+    memset(mix.known, 0, sizeof(mix.known));
+}
+
+static inline uint8_t mix_pixel(uint8_t d, uint32_t v)
+{
+    uint32_t kind = mix.kind[v];
+    if (kind == MIX_KEEP)
         return d;
-    if (a >= LV_OPA_MAX || d == m->src)
-        return m->src;
-    for (int i = 0; i < GLYPH_MIX_CACHE; i++)
+    if (kind == MIX_SRC || d == mix.src)
+        return mix.src;
+    if (!(mix.known[d] & (1 << v)))
     {
-        if (m->dst[i] == d)
-            return m->out[i][v];
+        mix.out[v - 1][d] = lvgl_port_mix_index(mix.src, d, mix.alpha[v]);
+        mix.known[d] |= 1 << v;
     }
-    int i = m->next;
-    m->next = (i + 1) % GLYPH_MIX_CACHE;
-    m->dst[i] = d;
-    for (uint32_t k = 1; k < 4; k++)
-    {
-        uint32_t ak = m->opa >= LV_OPA_MAX ? opa2[k] : LV_OPA_MIX2(opa2[k], m->opa);
-        m->out[i][k] = (ak <= LV_OPA_MIN) ? d : lvgl_port_mix_index(m->src, d, ak);
-    }
-    return m->out[i][v];
+    return mix.out[v - 1][d];
 }
 
 static void one_pass_letter_cb(lv_draw_task_t *t, lv_draw_glyph_dsc_t *glyph,
@@ -161,9 +169,9 @@ static void one_pass_letter_cb(lv_draw_task_t *t, lv_draw_glyph_dsc_t *glyph,
     const uint8_t *bits = &fdsc->glyph_bitmap[gd->bitmap_index];
     int32_t w = gd->box_w;
 
-    struct glyph_mix mix = { .src = lv_color_luminance(glyph->color), .opa = glyph->opa };
-    for (int i = 0; i < GLYPH_MIX_CACHE; i++)
-        mix.dst[i] = -1;
+    uint8_t src = lv_color_luminance(glyph->color);
+    if (src != mix.src || glyph->opa != mix.opa)
+        mix_start(src, glyph->opa); // (once per label)
 
     lv_layer_t *layer = t->target_layer;
     uint32_t stride = layer->draw_buf->header.stride;
@@ -173,13 +181,34 @@ static void one_pass_letter_cb(lv_draw_task_t *t, lv_draw_glyph_dsc_t *glyph,
     {
         uint8_t *dest = (uint8_t *)layer->draw_buf->data
                       + (y - layer->buf_area.y1) * stride - layer->buf_area.x1;
-        // the glyph's pixels are one stream of 2 bit values, rows packed
+        // The glyph's pixels are one stream of 2 bit values, rows
+        // packed, the first in the top bits.  Read a byte at a time;
+        // most of a glyph box is empty, 4 pixels per zero byte.
         uint32_t p = (y - gy0) * w + (area.x1 - gx0);
-        for (int32_t x = area.x1; x <= area.x2; x++, p++)
+        const uint8_t *b = &bits[p >> 2];
+        int32_t shift = 6 - 2 * (p & 3);
+        uint32_t byte = *b++;
+        // (pointers, few live values: the loop stays in registers)
+        uint8_t *d = dest + area.x1;
+        uint8_t *end = dest + area.x2 + 1;
+        while (d < end)
         {
-            uint32_t v = (bits[p >> 2] >> (6 - 2 * (p & 3))) & 3;
+            if (shift < 0)
+            {
+                byte = *b++;
+                shift = 6;
+                if (byte == 0 && end - d >= 4)
+                {
+                    d += 4;
+                    shift = -2;
+                    continue;
+                }
+            }
+            uint32_t v = (byte >> shift) & 3;
+            shift -= 2;
             if (v)
-                dest[x] = glyph_pixel(&mix, dest[x], v);
+                *d = mix_pixel(*d, v);
+            d++;
         }
     }
 }
@@ -200,7 +229,10 @@ void __wrap_lv_draw_sw_label(lv_draw_task_t *t, const lv_draw_label_dsc_t *dsc, 
         && t->target_layer->color_format == LV_COLOR_FORMAT_L8)
     {
         if (dsc->opa > LV_OPA_MIN)
+        {
+            mix.opa = LV_OPA_TRANSP; // new label: mix_start() on its first glyph
             lv_draw_label_iterate_characters(t, dsc, coords, one_pass_letter_cb);
+        }
     }
     else
     {

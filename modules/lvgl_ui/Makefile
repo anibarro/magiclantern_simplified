@@ -60,7 +60,7 @@ LVGL_UI_WRAPS += --wrap=lv_draw_sw_label
 LVGL_UI_PROFILE ?= n
 LVGL_UI_PROFILED = lv_draw_sw_fill lv_draw_sw_border \
                    lv_draw_sw_blend lvgl_port_l8_blend \
-                   ml_font_get_bitmap lv_obj_update_layout \
+                   lv_obj_update_layout \
                    lv_text_get_next_line
 ifeq ($(LVGL_UI_PROFILE),y)
     MODULE_CFLAGS += -DLVGL_UI_PROFILE

@@ -41,7 +41,7 @@ WRAPS = $(patsubst %,-Wl$(comma)--wrap=%,$(UNUSED_DRAWS)) -Wl,--wrap=lv_inv_area
 ifeq ($(PROFILE),y)
     CFLAGS += -DLVGL_UI_PROFILE
     OBJS += $(BUILD)/lvgl_prof.o
-    WRAPS += $(patsubst %,-Wl$(comma)--wrap=%,lv_draw_sw_fill lv_draw_sw_border lv_draw_sw_blend lvgl_port_l8_blend ml_font_get_bitmap lv_obj_update_layout lv_text_get_next_line)
+    WRAPS += $(patsubst %,-Wl$(comma)--wrap=%,lv_draw_sw_fill lv_draw_sw_border lv_draw_sw_blend lvgl_port_l8_blend lv_obj_update_layout lv_text_get_next_line)
 endif
 comma = ,
 

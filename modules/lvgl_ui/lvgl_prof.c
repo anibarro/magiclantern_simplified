@@ -30,7 +30,7 @@ static struct
     [PROF_LABEL]  = { "label" },
     [PROF_BLEND]  = { "blend" },
     [PROF_HOOK]   = { "l8 hook" },
-    [PROF_GLYPH]  = { "glyph" },
+    [PROF_GLYPH]  = { "glyph pixels" },
     [PROF_LAYOUT] = { "layout" },
     [PROF_INFO]   = { "ml info" },
     [PROF_LINES]  = { "text lines" },
@@ -251,6 +251,6 @@ PROF_WRAP(PROF_BORDER, lv_draw_sw_border)
 // PROF_LABEL: timed in lvgl_font.c, which wraps lv_draw_sw_label
 PROF_WRAP(PROF_BLEND, lv_draw_sw_blend)
 PROF_WRAP(PROF_HOOK, lvgl_port_l8_blend)
-PROF_WRAP(PROF_GLYPH, ml_font_get_bitmap)
+// PROF_GLYPH: timed in lvgl_font.c, our glyph drawing
 PROF_WRAP(PROF_LAYOUT, lv_obj_update_layout)
 PROF_WRAP(PROF_LINES, lv_text_get_next_line)
