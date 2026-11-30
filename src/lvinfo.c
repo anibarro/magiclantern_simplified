@@ -580,7 +580,16 @@ void lvinfo_display(int top, int bottom)
     
     if (top)
     {
-        lvinfo_align_and_display(top_items, top_count, 0, get_ml_topbar_pos(), TOTAL_WIDTH, 32);
+        /* with LiveView behind the menu, the menu draws its Q (back)
+         * icon at the top right: leave room for it */
+        static int prev_width = TOTAL_WIDTH;
+        int width = TOTAL_WIDTH - (menu_active_but_hidden() ? 40 : 0);
+        if (width != prev_width)
+        {
+            lvinfo_justify_items(top_items, top_count, width);
+            prev_width = width;
+        }
+        lvinfo_align_and_display(top_items, top_count, 0, get_ml_topbar_pos(), width, 32);
     }
     
     if (bottom)
