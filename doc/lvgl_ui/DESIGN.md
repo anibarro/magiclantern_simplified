@@ -1,9 +1,10 @@
 LVGL based ML menu - study and design
 =====================================
 
-Branch: `lvgl_ui`.  Status: prototype, builds, **not yet run in qemu
-or on a camera**.  Default builds are unchanged: nothing here is
-enabled unless you build and load the `lvgl_ui` module.
+Branch: `lvgl_ui`.  Status: prototype; runs on physical EOS M, 6D and
+M50 cams (2026-11-30; build steps in section 5).  Default builds are
+unchanged: nothing here is enabled unless you build and load the
+`lvgl_ui` module.
 
 LLM note (see LLM_POLICY.md): this study, the core hook and the
 prototype module were written with an LLM (Claude).  Per policy the
@@ -370,15 +371,62 @@ without changing the menu API for existing users:
 
 ## 5. Building
 
+The module needs core changes from this branch (`struct
+menu_renderer`, `menu_view_state`, text pages, TCC fixes), so build the
+cam's core from the same branch, not only the module.  One `.mo` runs
+on every cam.  On Linux or WSL, from the repo root:
+
 ```
 cd modules/lvgl_ui
-./fetch_lvgl.sh          # clones LVGL v9.6.0 into ./lvgl (gitignored)
-make                     # ARM, 212 kB
-make LVGL_UI_THUMB=y     # Thumb, 147 kB, see 5.1
+./fetch_lvgl.sh          # once: clones LVGL v9.6.0 into ./lvgl (gitignored)
+cd ../..
+make -C platform/6D.116                         # the cam's core: autoexec.bin, 6D_116.sym
+make -C platform/6D.116 build/magiclantern.zip  # zip with the cam's modules
+make -C modules/lvgl_ui                         # build/lvgl_ui.mo, ~130 kB
 ```
 
-Then copy `build/lvgl_ui.mo` to `ML/modules/` on the card and enable
-it in the Modules menu.  It is not in the default module list.
+The fonts are generated at build time and need `python3-pil`.  The
+platform directory names are in `platform/` (`EOSM.202`, `6D.116`,
+...).
+
+On the card (FAT32 or exFAT):
+
+1. the zip's contents (`autoexec.bin`, `ML/...`), and the boot flag
+   installer it carries if ML isn't on the card yet;
+2. `lvgl_ui.mo` in `ML/modules/` (not in any cam's default module
+   list);
+3. an empty file `ML/SETTINGS/lvgl_ui.en`: enables the module, as the
+   Modules menu does.  Delete it to get the classic menu back.
+
+`autoexec.bin` and `ML/modules/<CAM>.sym` must come from the same
+build: module.c checks the build stamp in the `.sym` and loads no
+module if it doesn't match ("Modules not loaded: copy ...").  After a
+core rebuild, always copy both.
+
+Close the ML menu before switching off: the module writes one line
+per menu session to `ML/LOGS/LVGL_UI.LOG` at the close.
+
+Tested on physical cams (2026-11-30): EOS M, 6D, M50.  Not yet: other
+Digic 4 / 5 cams, low memory cams (1100D: core memory and the module's
+RAM unknown), Digic 6 / 7 / X.
+
+**M50: don't build it from this branch.**  This branch's M50 port is
+upstream's: it still has the ROM backup that hangs the M50 at start
+and lacks the start-up fixes of the `m50-platform` branch.  Build the
+M50 from `m50-platform` with this branch merged in (local test branch
+`lvgl_ui-m50`), and run `tools/m50/check_m50_build.sh <ROM0.BIN>`
+there.  The M50 zip doesn't carry `lvgl_ui`: add it and the `.en` file
+as above.
+
+Profiling build (where the render time goes, appended to the stats
+log; needs `CONFIG_TSKMON`, so not on e.g. 1100D):
+
+```
+make -C modules/lvgl_ui clean && make -C modules/lvgl_ui LVGL_UI_PROFILE=y
+```
+
+Clean when switching `LVGL_UI_PROFILE` or `LVGL_UI_THUMB`: the objects
+don't depend on the flags, so a plain `make` keeps the old build.
 
 LVGL is not vendored on this branch, to keep the history small while
 this is experimental.  For merge, vendor a trimmed copy (only `src/`,
@@ -429,11 +477,13 @@ Digic 4 / 5: the hot paths are LVGL's pixel blending and
 `flush_cb()`.  Not measured yet; qemu timing is meaningless, it
 needs a physical cam.
 
-**Which to use.**  ARM is the default: it is how every other module
-is built, and it is the faster one.  Use Thumb when memory matters
-more.  Thumb needed core and TCC fixes for ARMv5 interworking (risk 2
-in section 6); it works in qemu (EOS M), but hasn't run on a
-physical cam yet.
+**Which to use.**  Since 2026-11-30 the default is Thumb with the hot
+drawing code in ARM (`LVGL_UI_THUMB ?= y`, `LVGL_UI_ARM_SRCS` in the
+Makefile; 8.9): about 117 kB of code, and it runs on physical EOS M,
+6D and M50 cams.  `make LVGL_UI_THUMB=n` builds all ARM.  The sizes in
+the table above are from before the memory cuts of 8.9.  Thumb needed
+core and TCC fixes for interworking (risk 2 in section 6), plus the
+Digic 7 / 8 PLT fix of 8.9.
 
 **What the Thumb build does differently** (`modules/lvgl_ui/Makefile`):
 
@@ -450,8 +500,8 @@ physical cam yet.
 changing, so clean first:
 
 ```
-make clean && make LVGL_UI_THUMB=y   # Thumb
-make clean && make                   # back to ARM
+make clean && make LVGL_UI_THUMB=n   # ARM
+make clean && make                   # back to the default (Thumb)
 ```
 
 **Telling them apart**: Thumb function symbols have bit 0 set.
