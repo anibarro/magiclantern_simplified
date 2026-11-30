@@ -1232,6 +1232,14 @@ platform issues: Canon's UI flashes every ~2 s (`CONFIG_MENU_TIMEOUT_FIX`
 re-requests Canon's dialog, which redraws into the RGBA layer ML shares
 with it), and LiveView adjust mode doesn't work properly.
 
+**6D** (2026-11-30, Digic 5, fixed reserve: core 567 of 592 kB, 38 kB
+free).  Built from lvgl_ui as is; works well on a physical 6D, "much
+smoother than on the EOS M" (user).  Two sessions: key press 29-31 ms
+(~90k px), scroll step 11-12.5 ms (70-82k px), first open 273-343 ms;
+~0.15 us per pixel, half the EOS M's ~0.30.  Not measured why; the 6D
+has an optical viewfinder, so likely no LiveView tasks taking CPU
+(EOS M: ~40% of our frame time, above).
+
 qemu EOS M stopped opening ML's menu on 2026-11-30 (classic too, and
 with the module of an earlier passing run): ML's module loading waits
 on a Canon memory allocation (srm) that never returns.  Not a code
