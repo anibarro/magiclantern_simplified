@@ -14,7 +14,8 @@ heap from the first menu open; frees 47 kB of ML's own fonts.
 Not for low memory cams yet.
 
 Build: ``./fetch_lvgl.sh``, then ``make`` (ARM) or
-``make LVGL_UI_THUMB=y`` (Thumb).  See doc/lvgl_ui/DESIGN.md.
+``make LVGL_UI_THUMB=y`` (Thumb); the fonts need python3-pil.
+See doc/lvgl_ui/DESIGN.md.
 
 :Author: anibarro
 :License: GPL; LVGL is MIT, the Montserrat font OFL

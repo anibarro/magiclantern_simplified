@@ -12,6 +12,10 @@
 #define SYM_DEGREE      "\x83"
 #define SYM_MICRO       "\x84"
 #define SYM_TIMES       "\x88"
+#define SYM_PLUSMINUS   "\x85"
+#define SYM_INFTY       "\x8B"
+#define SYM_COPYRIGHT   "\x8D"
+#define SYM_THIN_FBOX   "\x91"
 #define SYM_WARNING     "\x8C"
 
 uint8_t *bmp_vram(void);

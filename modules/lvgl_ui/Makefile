@@ -15,11 +15,15 @@ endif
 LVGL_SRCS = $(shell find $(LVGL_DIR)/src -name '*.c')
 LVGL_OBJS = $(patsubst $(LVGL_DIR)/%.c,$(BUILD_DIR)/lvgl/%.o,$(LVGL_SRCS))
 
-# ML's fonts, made from LVGL's Montserrat at build time (fonts/subset_font.py):
-# the menu uses 20, ML's text 20 / 24 / 28 (lvgl_font.c).  2 bits per pixel:
-# half the size of LVGL's 4, still anti-aliased.
+# ML's fonts, made at build time by fonts/ttf_font.py (needs python3-pil)
+# from the TrueType fonts LVGL ships: Montserrat, DejaVu Sans for symbols
+# it lacks, FontAwesome for icons.  The menu uses 20, ML's text 20 / 24 /
+# 28 (lvgl_font.c).  2 bits per pixel: half of LVGL's usual 4, still
+# anti-aliased.
 LVGL_UI_FONT_SIZES = 20 24 28
 LVGL_UI_FONT_BPP = 2
+LVGL_UI_TTF_DIR = $(LVGL_DIR)/scripts/generators/built_in_font
+LVGL_UI_TTFS = $(LVGL_UI_TTF_DIR)/Montserrat-Medium.ttf                $(LVGL_UI_TTF_DIR)/DejaVuSans.ttf                $(LVGL_UI_TTF_DIR)/FontAwesome5-Solid+Brands+Regular.woff
 LVGL_UI_FONT_OBJS = $(patsubst %,$(BUILD_DIR)/ml_font_sans_%.o,$(LVGL_UI_FONT_SIZES))
 
 LVGL_UI_OBJS = $(BUILD_DIR)/lvgl_menu.o \
@@ -94,12 +98,14 @@ $(BUILD_DIR)/lvgl/%.o: $(LVGL_DIR)/%.c | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -w $(CDEPS_FLAGS) -c -o $@ $<
 
-$(BUILD_DIR)/ml_font_sans_%.c: $(LVGL_DIR)/src/font/lv_font_montserrat_%.c fonts/subset_font.py | $(BUILD_DIR)
-	python3 fonts/subset_font.py $< ml_font_sans_$* $(LVGL_UI_FONT_BPP) > $@.tmp
+# static pattern: only our fonts (a plain pattern rule would also match
+# e.g. the .d files make looks for)
+$(LVGL_UI_FONT_OBJS:.o=.c): $(BUILD_DIR)/ml_font_sans_%.c: fonts/ttf_font.py $(LVGL_UI_TTFS) | $(BUILD_DIR)
+	python3 fonts/ttf_font.py ml_font_sans_$* $* $(LVGL_UI_FONT_BPP) $(LVGL_UI_TTFS) > $@.tmp
 	mv $@.tmp $@
 
 # generated, third party data: same flags as LVGL
-$(BUILD_DIR)/ml_font_sans_%.o: $(BUILD_DIR)/ml_font_sans_%.c
+$(LVGL_UI_FONT_OBJS): $(BUILD_DIR)/ml_font_sans_%.o: $(BUILD_DIR)/ml_font_sans_%.c
 	$(CC) $(CFLAGS) -w -c -o $@ $<
 
 $(LVGL_UI_OBJS): $(BUILD_DIR)/module_strings.h | $(BUILD_DIR)

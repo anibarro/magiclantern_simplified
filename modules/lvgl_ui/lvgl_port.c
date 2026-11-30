@@ -335,26 +335,41 @@ void lvgl_port_invalidate_all(void)
     lv_obj_invalidate(lv_display_get_screen_active(lvgl_display));
 }
 
-// Double buffered, LVGL keeps its frame in the idle buffer and we copy
-// only what changed to the visible one.  Others may draw on the visible
-// buffer too: Canon, while menu_redraw_flood() re-enables its front
-// buffer after the menu opens (classic hides that by repainting the
-// whole screen on every redraw).  So on menu redraws we compare a
-// sparse grid of the visible buffer with our frame, and copy the whole
-// frame only when they differ: a few hundred reads normally, a full
-// copy (~11-16 ms on EOS M) only after someone drew over us.
+// LVGL redraws only what changed in its own frame.  Others may draw on
+// the screen while the menu is open (ML or Canon code; e.g.
+// menu_redraw_flood() lets Canon draw on the front buffer again after
+// the menu opens), which classic hides by repainting everything on
+// every redraw.  We check instead: on menu redraws, a sparse grid of the
+// screen against our frame, a few hundred reads.
+//  - Double buffered (Digic 4 / 5): our frame is intact in the idle
+//    buffer; compare the visible one with it, copy the whole frame if
+//    they differ (~11-16 ms on EOS M).
+//  - Not (Digic 6+): LVGL draws in the only buffer, so we keep the grid
+//    of what we drew, compare before the next redraw, and redraw all if
+//    it changed.
+// Rows from foreign_rows_y down (audio meters) are left out.
 #define CHECK_STEP_X 45  // 16 columns
 #define CHECK_STEP_Y 30  // 16 rows
+#define CHECK_COUNT ((LVGL_PORT_H / CHECK_STEP_Y) * (LVGL_PORT_W / CHECK_STEP_X))
 
-static int visible_frame_differs(const uint8_t *real)
+static uint8_t frame_samples[CHECK_COUNT]; // single buffer: what we drew there
+static int frame_samples_valid = 0;
+
+// Compares the grid of a with b, or with frame_samples if b is NULL;
+// with save, stores a's grid in frame_samples instead.  Returns 1 if
+// they differ.
+static int check_grid(const uint8_t *a, const uint8_t *b, int save)
 {
-    const uint8_t *ours = draw_buf;
+    int n = 0;
     for (int y = CHECK_STEP_Y / 2; y < foreign_rows_y; y += CHECK_STEP_Y)
     {
         uint32_t row = y * BMPPITCH;
-        for (int x = CHECK_STEP_X / 2; x < LVGL_PORT_W; x += CHECK_STEP_X)
+        for (int x = CHECK_STEP_X / 2; x < LVGL_PORT_W; x += CHECK_STEP_X, n++)
         {
-            if (real[row + x] != ours[row + x])
+            uint8_t v = a[row + x];
+            if (save)
+                frame_samples[n] = v;
+            else if (v != (b ? b[row + x] : frame_samples[n]))
                 return 1;
         }
     }
@@ -376,6 +391,8 @@ static void copy_whole_frame(uint8_t *real)
 void lvgl_port_set_foreign_rows(int y)
 {
     y = MAX(0, MIN(y, LVGL_PORT_H));
+    if (y != foreign_rows_y)
+        frame_samples_valid = 0; // the grid changes
     if (y > foreign_rows_y && lvgl_display != NULL)
     {
         // others stop drawing there: show our frame again
@@ -402,6 +419,14 @@ int lvgl_port_refresh(int check_overdraw)
                                            LV_DISPLAY_RENDER_MODE_DIRECT);
         draw_buf = vram;
         lvgl_port_invalidate_all();
+        frame_samples_valid = 0;
+    }
+
+    if (check_overdraw && !double_buffered && frame_samples_valid
+        && check_grid(draw_buf, NULL, 0))
+    {
+        lvgl_port_invalidate_all();
+        port_stats.overdrawn++;
     }
 
     // runs LVGL's timers: animations, deferred deletes etc.  Returns
@@ -420,8 +445,13 @@ int lvgl_port_refresh(int check_overdraw)
     port_stats.render_us += (t1 - t0) - (port_stats.flush_us - flush_us);
     uint8_t *real = bmp_vram_real();
     if (check_overdraw && double_buffered && real != NULL && (void *)real != draw_buf
-        && visible_frame_differs(real))
+        && check_grid(real, draw_buf, 0))
         copy_whole_frame(real);
+    if (!double_buffered)
+    {
+        check_grid(draw_buf, NULL, 1); // what we drew, for the next check
+        frame_samples_valid = 1;
+    }
     // LVGL's anim timer only pauses on the run after the last
     // animation ends; don't ask for a frame just for that.
     if (next == LV_NO_TIMER_READY || lv_anim_count_running() == 0)

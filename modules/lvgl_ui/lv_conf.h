@@ -104,8 +104,8 @@
  * (ML/fonts/), so they cost no autoexec.bin space. */
 #define LV_FONT_MONTSERRAT_14   0
 #define LV_FONT_MONTSERRAT_20   0
-/* ML's fonts: LVGL's Montserrat cut down to what ML uses, 2 bpp, made
- * at build time by fonts/subset_font.py (Makefile).  Also draw all of
+/* ML's fonts: Montserrat with ML's symbols, 2 bpp, made at build time
+ * by fonts/ttf_font.py (Makefile).  Also draw all of
  * ML's text, see lvgl_font.c. */
 #define LV_FONT_CUSTOM_DECLARE  LV_FONT_DECLARE(ml_font_sans_20)
 #define LV_FONT_DEFAULT         &ml_font_sans_20

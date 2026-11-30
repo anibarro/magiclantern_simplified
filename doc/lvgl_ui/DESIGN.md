@@ -859,26 +859,32 @@ or flips its frame).
   keeps the on / off icon and shows advice only as yellow help text;
   it dims "not working" icons.  The indicator now does the same
   (green / gray, dim green when on but not working).
-- After the first open, the screen stayed empty (with the audio
-  meters) until a tab change, and meter remnants stayed at the bottom.
-  In direct mode LVGL redraws only what changed in its own frame (the
-  idle buffer) and copied only that; anything others drew on the
-  visible buffer (ML's audio meters, clears while the menu opens)
-  stayed.  Who draws there: Canon, because `menu_redraw_flood()`
-  (right after opening) re-enables Canon's front buffer on each pass
-  and leaves it enabled; classic hides that by repainting the whole
-  screen on every redraw.  Fix, without repainting: each menu redraw
-  compares a 16 x 16 grid of the visible buffer with our frame and
-  copies the whole frame only when they differ (`overdrawn` in the
-  stats log counts it); the audio meter rows are left out of the check
-  while the meters are shown, and redrawn once when they go.  Host test
-  covers both.  (A first fix copied the whole frame on every redraw,
-  ~11-16 ms each: dropped.)  On Digic 6+ (no idle buffer) overdraw is
-  not detected: TODO.
+- After the first open, the menu was empty (no rows, no tab selected)
+  with ML's audio meters at the bottom, until a key moved to another
+  tab.  Cause (reproduced in qemu, start tab Audio, no beta screen
+  first): `menus_display()` doesn't only draw, it also settles the
+  menu state (start tab, never an empty menu, My Menu / Modified
+  rebuilds, `advanced_mode`); with a renderer drawing, that never ran,
+  so the menu opened on Audio, all hidden in photo mode on EOS M.  Fix
+  in core: `menu_prepare_view()`, called by `menus_display()` and
+  before the renderer draws.  (A first guess blamed Canon drawing over
+  the menu; wrong for this.)
+- Others drawing on the screen while the menu is open: the meter rows
+  are left out while the meters are shown and redrawn once they go.
+  Anything else (`menu_redraw_flood()` lets Canon draw on the front
+  buffer again after the menu opens; classic hides such things by
+  repainting everything on every redraw) is caught by a 16 x 16 grid
+  check on each menu redraw: double buffered, the visible buffer
+  against our frame in the idle buffer, copying the whole frame only if
+  they differ; on Digic 6+, the buffer against the grid we saved after
+  drawing, redrawing all if it changed.  `overdrawn` in the stats log
+  counts detections; not seen yet outside the host test's deliberate
+  one.  (A first version copied the whole frame on every redraw,
+  ~11-16 ms each: dropped.)
 - ML's symbol codes 0x7F-0x9F (`SYM_*`: degree, micro, times,
-  warning...) are not UTF-8; LVGL showed placeholder boxes.  They are
-  now mapped to glyphs the font has (degree, bullet, warning and play
-  icons) or plain text (micro as "u" for now).
+  warning...) are not UTF-8; LVGL showed placeholder boxes.  They now
+  map to the glyphs of our fonts (8.8), for the menu labels and for
+  ML's text; ISO, f/, 1/, LV, DR, ETTR (RBF ligatures) become text.
 
 ### 8.8 LVGL fonts for all of ML, instead of RBF?
 
@@ -939,22 +945,29 @@ FONT_MED_LARGE, FONT_LARGE) with LVGL fonts, for all of ML's text.
   them into `bmp_vram()` in palette space: no LVGL calls, no shared
   buffers, safe from any task.  Background fill, shadow (outline) and
   condensed as RBF does them.
-- Fonts (`fonts/subset_font.py`, run by the Makefile): LVGL's stock
-  Montserrat cut to ASCII + degree + bullet + 3 icons, at 2 bpp.  The
-  menu uses the same 20 px font.  Sizes (ARM objects): 7.8 / 9.3 /
-  11.1 kB, 28 kB in all, against 47 kB of RBF glyphs freed (argnor23,
+- Fonts (`fonts/ttf_font.py`, run by the Makefiles, needs python3-pil):
+  made from the TrueType fonts LVGL ships (scripts/generators/
+  built_in_font): Montserrat Medium, DejaVu Sans for the one symbol
+  Montserrat lacks (filled circle), FontAwesome for 3 icons.  ASCII +
+  ML's symbols (degree, micro, plus-minus, times, infinity, bullet,
+  ellipsis, (c), (R), TM, boxes, circle) + play / right / warning
+  icons, 2 bpp, no kerning (ML's text never had it; ~3 kB per font).
+  The menu uses the same 20 px font.  Sizes (ARM objects): 5.0 / 6.7 /
+  8.6 kB, 20 kB in all, against 47 kB of RBF glyphs freed (argnor23,
   28, 32) and the 21 kB stock Montserrat 20 the menu carried.
 - The palette table (RGB444 -> index) is now filled lazily, per colour
   used: building all of it took 200-300 ms on EOS M at first menu open.
 - Not yet: the two monospaced terminal fonts (FONT_SMALL = term12,
-  FONT_MONO_20) stay RBF until there is a monospaced font to use; mu,
-  plus-minus, times, infinity are ASCII stand-ins until the fonts are
-  made with those glyphs; Latin-1 shows '?'.
+  FONT_MONO_20, 7 kB of RBF) stay RBF: the only monospaced font in
+  LVGL's tree is unscii (a pixel font).  A monospaced TrueType font
+  (e.g. DejaVu Sans Mono) would have to be added, and ttf_font.py can
+  make it.  Latin-1 shows '?' (ML's strings are ASCII; adding it would
+  cost ~60 % more per font).
 
 ### 8.7 Next steps, in order, each reporting its memory cost
 
 1. Done: L8 is the only path, `LV_MEM_SIZE` 40 kB (64 kB in the 64 bit host test).
-2. LVGL font driver over ML's RBF fonts; drop Montserrat.
+2. Done: ML's text in LVGL fonts (8.8), but the two monospaced fonts.
 3. Layout from font metrics; host test with 1100D fonts, 320x240
    simulation.
 4. Then plan the move into core (`CONFIG_LVGL_UI`, per cam), the

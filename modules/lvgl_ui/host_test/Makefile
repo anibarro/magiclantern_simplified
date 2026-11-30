@@ -23,6 +23,8 @@ LVGL_OBJS = $(patsubst $(LVGL_DIR)/%.c,$(BUILD)/lvgl/%.o,$(LVGL_SRCS))
 # ML's fonts, made as in ../Makefile
 FONT_SIZES = 20 24 28
 FONT_BPP = 2
+TTF_DIR = $(LVGL_DIR)/scripts/generators/built_in_font
+TTFS = $(TTF_DIR)/Montserrat-Medium.ttf $(TTF_DIR)/DejaVuSans.ttf        $(TTF_DIR)/FontAwesome5-Solid+Brands+Regular.woff
 FONT_OBJS = $(patsubst %,$(BUILD)/ml_font_sans_%.o,$(FONT_SIZES))
 
 OBJS = $(BUILD)/host_test.o $(BUILD)/lvgl_menu.o $(BUILD)/lvgl_port.o \
@@ -31,12 +33,12 @@ OBJS = $(BUILD)/host_test.o $(BUILD)/lvgl_menu.o $(BUILD)/lvgl_port.o \
 $(BUILD)/host_test: $(OBJS)
 	$(HOST_CC) -o $@ $^
 
-$(BUILD)/ml_font_sans_%.c: $(LVGL_DIR)/src/font/lv_font_montserrat_%.c ../fonts/subset_font.py
+$(FONT_OBJS:.o=.c): $(BUILD)/ml_font_sans_%.c: ../fonts/ttf_font.py $(TTFS)
 	@mkdir -p $(dir $@)
-	python3 ../fonts/subset_font.py $< ml_font_sans_$* $(FONT_BPP) > $@.tmp
+	python3 ../fonts/ttf_font.py ml_font_sans_$* $* $(FONT_BPP) $(TTFS) > $@.tmp
 	mv $@.tmp $@
 
-$(BUILD)/ml_font_sans_%.o: $(BUILD)/ml_font_sans_%.c
+$(FONT_OBJS): $(BUILD)/ml_font_sans_%.o: $(BUILD)/ml_font_sans_%.c
 	$(HOST_CC) $(CFLAGS) -w -c -o $@ $<
 
 $(BUILD)/lvgl/%.o: $(LVGL_DIR)/%.c

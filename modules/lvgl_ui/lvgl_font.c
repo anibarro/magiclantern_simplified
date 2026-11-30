@@ -8,8 +8,8 @@
  * height, so layouts made for them still fit; widths are the LVGL
  * font's, which ML's text functions take into account by themselves.
  *
- * The fonts are LVGL's Montserrat, cut down to what ML uses
- * (fonts/subset_font.py), the same the LVGL menu uses.  The two
+ * The fonts are Montserrat with ML's symbols, made from the TrueType
+ * fonts LVGL ships (fonts/ttf_font.py); the LVGL menu uses them too.  The two
  * monospaced terminal fonts stay RBF for now: they need a monospaced
  * replacement.  See doc/lvgl_ui/DESIGN.md section 8.8.
  *
@@ -38,32 +38,98 @@ struct ml_symbol
     const char *text;
 };
 
+// The fonts have these code points (fonts/ttf_font.py, SYMBOLS).  RBF's
+// ISO, f/, 1/, LV, DR, ETTR are small ligature glyphs; as text they read
+// the same.
 static const struct ml_symbol ml_symbols[] = {
-    [0x7F - 0x7F] = { 0, "..." },        // SYM_DOTS
+    [0x7F - 0x7F] = { 0x2026, NULL },    // SYM_DOTS
     [0x80 - 0x7F] = { 0, "ISO" },        // SYM_ISO
     [0x81 - 0x7F] = { 0, "f/" },         // SYM_F_SLASH
     [0x82 - 0x7F] = { 0, "1/" },         // SYM_1_SLASH
     [0x83 - 0x7F] = { 0x00B0, NULL },    // SYM_DEGREE
-    [0x84 - 0x7F] = { 0, "u" },          // SYM_MICRO
-    [0x85 - 0x7F] = { 0, "+/-" },        // SYM_PLUSMINUS
+    [0x84 - 0x7F] = { 0x00B5, NULL },    // SYM_MICRO
+    [0x85 - 0x7F] = { 0x00B1, NULL },    // SYM_PLUSMINUS
     [0x86 - 0x7F] = { 0, "LV" },         // SYM_LV
     [0x87 - 0x7F] = { 0x2022, NULL },    // SYM_BULLET
-    [0x88 - 0x7F] = { 0, "x" },          // SYM_TIMES
+    [0x88 - 0x7F] = { 0x00D7, NULL },    // SYM_TIMES
     [0x89 - 0x7F] = { 0, "c" },          // SYM_SMALL_C
     [0x8A - 0x7F] = { 0, "m" },          // SYM_SMALL_M
-    [0x8B - 0x7F] = { 0, "inf" },        // SYM_INFTY
+    [0x8B - 0x7F] = { 0x221E, NULL },    // SYM_INFTY
     [0x8C - 0x7F] = { 0xF071, NULL },    // SYM_WARNING, LV_SYMBOL_WARNING
-    [0x8D - 0x7F] = { 0, "(c)" },        // SYM_COPYRIGHT
-    [0x8E - 0x7F] = { 0, "(R)" },        // SYM_REGTRMARK
-    [0x8F - 0x7F] = { 0, "TM" },         // SYM_TRADEMARK
-    [0x90 - 0x7F] = { 0, "[ ]" },        // SYM_THIN_BOX
-    [0x91 - 0x7F] = { 0, "[x]" },        // SYM_THIN_FBOX
-    [0x92 - 0x7F] = { 0, "#" },          // SYM_FILLRSQUARE
-    [0x93 - 0x7F] = { 0x2022, NULL },    // SYM_FILLCIRCLE
+    [0x8D - 0x7F] = { 0x00A9, NULL },    // SYM_COPYRIGHT
+    [0x8E - 0x7F] = { 0x00AE, NULL },    // SYM_REGTRMARK
+    [0x8F - 0x7F] = { 0x2122, NULL },    // SYM_TRADEMARK
+    [0x90 - 0x7F] = { 0x25A1, NULL },    // SYM_THIN_BOX
+    [0x91 - 0x7F] = { 0x25A0, NULL },    // SYM_THIN_FBOX
+    [0x92 - 0x7F] = { 0x25A0, NULL },    // SYM_FILLRSQUARE
+    [0x93 - 0x7F] = { 0x25CF, NULL },    // SYM_FILLCIRCLE
     [0x94 - 0x7F] = { 0xF04B, NULL },    // SYM_PLAYICON, LV_SYMBOL_PLAY
     [0x9E - 0x7F] = { 0, "DR" },         // SYM_DR
     [0x9F - 0x7F] = { 0, "ETTR" },       // SYM_ETTR
 };
+
+// UTF-8 of code point cp into out (room for 4); returns the length
+static int utf8_encode(uint32_t cp, char *out)
+{
+    if (cp < 0x80)
+    {
+        out[0] = cp;
+        return 1;
+    }
+    if (cp < 0x800)
+    {
+        out[0] = 0xC0 | (cp >> 6);
+        out[1] = 0x80 | (cp & 0x3F);
+        return 2;
+    }
+    out[0] = 0xE0 | (cp >> 12);
+    out[1] = 0x80 | ((cp >> 6) & 0x3F);
+    out[2] = 0x80 | (cp & 0x3F);
+    return 3;
+}
+
+const char *lvgl_font_to_utf8(const char *text, char *buf, int size)
+{
+    int plain = 1;
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++)
+        if (*p >= 0x7F)
+            plain = 0;
+    if (plain || size < 1)
+        return text;
+
+    int len = 0;
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++)
+    {
+        char tmp[8];
+        const char *add = tmp;
+        int n;
+        if (*p < 0x7F)
+        {
+            tmp[0] = *p;
+            n = 1;
+        }
+        else if (*p - 0x7F < COUNT(ml_symbols) && ml_symbols[*p - 0x7F].text != NULL)
+        {
+            add = ml_symbols[*p - 0x7F].text;
+            n = strlen(add);
+        }
+        else if (*p - 0x7F < COUNT(ml_symbols) && ml_symbols[*p - 0x7F].cp != 0)
+        {
+            n = utf8_encode(ml_symbols[*p - 0x7F].cp, tmp);
+        }
+        else
+        {
+            tmp[0] = '?'; // Latin-1 and unused codes: not in our fonts
+            n = 1;
+        }
+        if (len + n > size - 1)
+            break;
+        memcpy(buf + len, add, n);
+        len += n;
+    }
+    buf[len] = '\0';
+    return buf;
+}
 
 // ML's proportional slots and the font drawing each; slot heights are
 // 23, 28, 32 (22 for FONT_SANS_23 on low resolution LCDs), line

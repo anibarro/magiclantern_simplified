@@ -744,11 +744,10 @@ int main(int argc, char **argv)
     set_view(m_expo, NULL, 0);
     frame(dir, "15_after_classic", 1, 0);
 
-    // Others draw on the visible buffer behind our back (ML's audio
-    // meters, screen clears when the menu opens).  Double buffered, a
-    // menu redraw copies the whole frame, so they must be gone after
-    // one, even with nothing changed in the menu.
-    if (host_double_buffered)
+    // Others draw on the screen behind our back (ML's audio meters, other
+    // code drawing while the menu is open).  A menu redraw must notice
+    // and restore our frame, even with nothing changed in the menu:
+    // double buffered by copying it again, otherwise by redrawing it.
     {
         memcpy(prev_vram, vram, sizeof(vram));
         for (int y = 456; y < 480; y++)
@@ -848,7 +847,8 @@ int main(int argc, char **argv)
     }
     for (int yy = 0; yy < SCREEN_H; yy++)       // gray, then "LiveView"
         memset(vram + yy * BMPPITCH, yy < 300 ? 0x30 : 0x00, SCREEN_W);
-    const char *sample = "Magic Lantern 1/50 f/2.8 ISO 800 12" SYM_DEGREE " 5" SYM_MICRO "s " SYM_WARNING;
+    const char *sample = "1/50 f/2.8 12" SYM_DEGREE " 5" SYM_MICRO "s " SYM_PLUSMINUS "1 "
+                         SYM_INFTY " 2" SYM_TIMES " " SYM_COPYRIGHT " " SYM_THIN_FBOX " " SYM_WARNING;
     int y = 10;
     int widths[5] = { 0 };
     for (int i = 2; i <= 4; i++)
