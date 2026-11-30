@@ -117,7 +117,7 @@
 #define LV_USE_THEME_SIMPLE         0
 #define LV_USE_THEME_MONO           0
 
-#define LV_USE_FLEX             1
+#define LV_USE_FLEX             0 /* placed by hand, see lvgl_menu.c */
 #define LV_USE_GRID             0
 
 /* Widgets, keep this list short: lvgl_menu.c only uses plain objects

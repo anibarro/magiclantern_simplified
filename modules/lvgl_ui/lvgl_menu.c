@@ -34,6 +34,14 @@
 #define RINFO_W_MAX  160 // e.g. "Av4.0", "ISO 100 f/5.6"
 #define AUDIO_METERS_Y 456 // ML's audio meters may cover y >= this
 
+// Placed by hand, not with LVGL's flex layout (6 kB): every part has a
+// fixed or LVGL computed size, so its place is simple arithmetic.
+#define TAB_W        96
+#define ROW_W        704
+#define ROW_NAME_X   28  // indicator at 10, 6 wide, then a gap
+#define ROW_RIGHT    692 // value, rinfo and arrow end here
+#define ROW_GAP      12
+
 // Help text that doesn't fit scrolls smoothly: wait at the top, scroll
 // down, wait at the bottom, scroll back up, repeat.  An LVGL animation;
 // menu.c gives us frames for it (struct menu_renderer, animate()).
@@ -209,6 +217,31 @@ static void set_hidden(lv_obj_t *obj, int hidden)
     lv_obj_set_hidden(obj, hidden);
 }
 
+// Positions and sizes are styles too, so these also compare first
+static void set_x_if_changed(lv_obj_t *obj, int32_t x)
+{
+    if (lv_obj_get_style_x(obj, LV_PART_MAIN) != x)
+        lv_obj_set_x(obj, x);
+}
+
+static void set_y_if_changed(lv_obj_t *obj, int32_t y)
+{
+    if (lv_obj_get_style_y(obj, LV_PART_MAIN) != y)
+        lv_obj_set_y(obj, y);
+}
+
+static void set_width_if_changed(lv_obj_t *obj, int32_t w)
+{
+    if (lv_obj_get_style_width(obj, LV_PART_MAIN) != w)
+        lv_obj_set_width(obj, w);
+}
+
+static void set_height_if_changed(lv_obj_t *obj, int32_t h)
+{
+    if (lv_obj_get_style_height(obj, LV_PART_MAIN) != h)
+        lv_obj_set_height(obj, h);
+}
+
 static lv_obj_t *create_label(lv_obj_t *parent, uint32_t rgb)
 {
     lv_obj_t *label = lv_label_create(parent);
@@ -249,19 +282,18 @@ static void build_ui(void)
     lv_obj_set_scrollable(ui.screen, false);
 
     // Top bar: one tab per top level menu, around the selected one
+    // (spread evenly, see update_tabs())
     lv_obj_t *topbar = create_box(ui.screen, THEME_PANEL);
     lv_obj_set_size(topbar, 720, geo.topbar_h);
-    lv_obj_set_flex_flow(topbar, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(topbar, LV_FLEX_ALIGN_SPACE_EVENLY,
-                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     for (int i = 0; i < TABS_MAX; i++)
     {
         lv_obj_t *tab = create_box(topbar, THEME_PANEL);
-        lv_obj_set_size(tab, 96, geo.topbar_h - 12);
+        lv_obj_set_size(tab, TAB_W, geo.topbar_h - 12);
+        lv_obj_set_y(tab, 6);
         lv_obj_set_style_radius(tab, 8, LV_PART_MAIN);
         lv_obj_t *label = create_label(tab, THEME_TEXT_DIM);
         // long names ("File Manager") get "...", not clipped both sides
-        lv_obj_set_width(label, 96 - 8);
+        lv_obj_set_width(label, TAB_W - 8);
         lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
         limit_lines(label, 1);
         lv_obj_center(label);
@@ -279,7 +311,7 @@ static void build_ui(void)
     // Selection bar: one box behind the (transparent) rows, so it can
     // slide between them; see update_highlight()
     ui.highlight = create_box(ui.body, THEME_ROW_SEL);
-    lv_obj_set_size(ui.highlight, 704, geo.row_h - 4);
+    lv_obj_set_size(ui.highlight, ROW_W, geo.row_h - 4);
     lv_obj_set_x(ui.highlight, 8);
     lv_obj_set_style_radius(ui.highlight, 8, LV_PART_MAIN);
     lv_obj_set_hidden(ui.highlight, true);
@@ -290,25 +322,18 @@ static void build_ui(void)
         struct menu_row *row = &ui.rows[i];
         row->obj = create_box(ui.body, THEME_BG);
         lv_obj_set_style_bg_opa(row->obj, LV_OPA_TRANSP, LV_PART_MAIN);
-        lv_obj_set_size(row->obj, 704, geo.row_h - 4);
+        lv_obj_set_size(row->obj, ROW_W, geo.row_h - 4);
         lv_obj_set_pos(row->obj, 8, i * geo.row_h + 2);
 
-        // Flex row: indicator, name, value, rinfo, submenu arrow.
-        // Everything is one line; the name takes the space left and
-        // is the first to be cut with "...", so nothing overlaps.
-        lv_obj_set_flex_flow(row->obj, LV_FLEX_FLOW_ROW);
-        lv_obj_set_flex_align(row->obj, LV_FLEX_ALIGN_START,
-                              LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_left(row->obj, 10, LV_PART_MAIN);
-        lv_obj_set_style_pad_right(row->obj, 12, LV_PART_MAIN);
-        lv_obj_set_style_pad_column(row->obj, 12, LV_PART_MAIN);
-
+        // One line: indicator, name, value, rinfo, submenu arrow,
+        // placed by layout_row()
         row->indicator = create_box(row->obj, THEME_TEXT_DIM);
         lv_obj_set_size(row->indicator, 6, geo.row_h - 16);
+        lv_obj_set_pos(row->indicator, 10, 6);
         lv_obj_set_style_radius(row->indicator, 3, LV_PART_MAIN);
 
         row->name = create_label(row->obj, THEME_TEXT);
-        lv_obj_set_flex_grow(row->name, 1);
+        lv_obj_set_x(row->name, ROW_NAME_X);
         limit_lines(row->name, 1);
 
         row->value = create_label(row->obj, THEME_TEXT);
@@ -321,12 +346,17 @@ static void build_ui(void)
 
         row->submenu = create_label(row->obj, THEME_TEXT_DIM);
         lv_label_set_text(row->submenu, LV_SYMBOL_RIGHT);
+
+        // the labels are one line high, centred
+        lv_obj_t *labels[] = { row->name, row->value, row->rinfo, row->submenu };
+        for (int j = 0; j < COUNT(labels); j++)
+            lv_obj_set_y(labels[j], (geo.row_h - 4 - geo.line) / 2);
     }
 
     // Bottom bar: help, warning and help2 for the selected entry, as a
     // column of wrapped labels (help_inner) inside a clipping window
-    // (help_box).  update_help() sizes the window and scrolls the
-    // column when the text doesn't fit.
+    // (help_box).  layout_help() stacks them, scroll_help() sizes the
+    // window and scrolls the column when the text doesn't fit.
     ui.bottombar = create_box(ui.screen, THEME_PANEL);
     lv_obj_set_size(ui.bottombar, 720, geo.bottombar_h);
     lv_obj_align(ui.bottombar, LV_ALIGN_BOTTOM_MID, 0, 0);
@@ -334,8 +364,7 @@ static void build_ui(void)
     lv_obj_set_pos(ui.help_box, 20, 4);
     lv_obj_set_size(ui.help_box, 680, geo.bottombar_h - 8);
     ui.help_inner = create_box(ui.help_box, THEME_PANEL);
-    lv_obj_set_size(ui.help_inner, 680, LV_SIZE_CONTENT);
-    lv_obj_set_flex_flow(ui.help_inner, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_width(ui.help_inner, 680);
     for (int i = 0; i < COUNT(ui.help_lines); i++)
     {
         ui.help_lines[i] = create_label(ui.help_inner, THEME_TEXT_DIM);
@@ -346,9 +375,7 @@ static void build_ui(void)
     // Pick list: a panel of choices over the rows, created last so it
     // draws on top.  Hidden unless editing an entry with choices.
     ui.pick = create_box(ui.screen, THEME_PANEL);
-    lv_obj_set_width(ui.pick, PICK_W);
-    lv_obj_set_height(ui.pick, LV_SIZE_CONTENT);
-    lv_obj_set_flex_flow(ui.pick, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_width(ui.pick, PICK_W); // height: update_pick()
     lv_obj_set_style_radius(ui.pick, 8, LV_PART_MAIN);
     lv_obj_set_style_border_width(ui.pick, 1, LV_PART_MAIN);
     lv_obj_set_style_border_color(ui.pick, ui_colour(THEME_OFF), LV_PART_MAIN);
@@ -357,6 +384,7 @@ static void build_ui(void)
     {
         lv_obj_t *item = create_box(ui.pick, THEME_PANEL);
         lv_obj_set_size(item, PICK_W - 10, geo.pick_item_h);
+        lv_obj_set_y(item, i * geo.pick_item_h);
         lv_obj_set_style_radius(item, 6, LV_PART_MAIN);
         lv_obj_t *label = create_label(item, THEME_TEXT);
         lv_obj_set_width(label, PICK_W - 34);
@@ -425,6 +453,10 @@ static void update_tabs(struct menu_view_state *state)
         set_text_colour_if_changed(label, sel ? THEME_TEXT : THEME_TEXT_DIM);
         set_text_if_changed(label, m->name);
     }
+    // Spread the shown ones evenly, equal gaps between and at both ends
+    int32_t gap = (720 - slot * TAB_W) / (slot + 1);
+    for (int j = 0; j < slot; j++)
+        set_x_if_changed(ui.tabs[j], gap + j * (TAB_W + gap));
     for (; slot < TABS_MAX; slot++)
         set_hidden(ui.tabs[slot], 1);
 }
@@ -456,6 +488,42 @@ static void anim_set_y(void *obj, int32_t y)
     lv_obj_set_y(obj, y);
 }
 
+// Stack the shown help lines; their heights are LVGL's, from the
+// wrapped text, so after lv_obj_update_layout()
+static void layout_help(void)
+{
+    int32_t y = 0;
+    for (int i = 0; i < COUNT(ui.help_lines); i++)
+    {
+        lv_obj_t *label = ui.help_lines[i];
+        if (lv_obj_is_hidden(label))
+            continue;
+        set_y_if_changed(label, y);
+        y += lv_obj_get_height(label);
+    }
+    set_height_if_changed(ui.help_inner, y);
+}
+
+// One line, left to right: indicator, name, value, rinfo, arrow.  The
+// value, rinfo and arrow are as wide as their text (up to a maximum)
+// and end at the right; the name takes the space left, so it's the
+// first to be cut with "..." and nothing overlaps.  Needs the labels'
+// sizes, so after lv_obj_update_layout().
+static void layout_row(struct menu_row *row)
+{
+    lv_obj_t *right[] = { row->submenu, row->rinfo, row->value };
+    int32_t x = ROW_RIGHT;
+    for (int i = 0; i < COUNT(right); i++)
+    {
+        if (lv_obj_is_hidden(right[i]))
+            continue;
+        x -= lv_obj_get_width(right[i]);
+        set_x_if_changed(right[i], x);
+        x -= ROW_GAP;
+    }
+    set_width_if_changed(row->name, MAX(x - ROW_NAME_X, 0));
+}
+
 // Scroll the help column if it's taller than the visible window: an
 // endless animation, set up again only when the text or sizes change.
 // The window ends above AUDIO_METERS_Y when the meters are drawn.
@@ -468,8 +536,7 @@ static void scroll_help(struct menu_view_state *state)
     if (lv_obj_get_height(ui.help_box) != view_h)
         lv_obj_set_height(ui.help_box, view_h);
 
-    lv_obj_update_layout(ui.help_inner);
-    int32_t extra_h = lv_obj_get_height(ui.help_inner) - view_h;
+    int32_t extra_h = lv_obj_get_style_height(ui.help_inner, LV_PART_MAIN) - view_h;
     if (!ui.help_changed && view_h == ui.help_view_h && extra_h == ui.help_extra_h)
         return; // keep the running animation, if any
     ui.help_changed = 0;
@@ -593,8 +660,9 @@ static void update_pick(struct menu_view_state *state,
     y = MAX(y, geo.topbar_h + 2);
     y = MIN(y, 480 - geo.bottombar_h - 2 - h);
     int32_t x = 720 - 8 - PICK_W;
-    if (lv_obj_get_x(ui.pick) != x || lv_obj_get_y(ui.pick) != y)
-        lv_obj_set_pos(ui.pick, x, y);
+    set_x_if_changed(ui.pick, x);
+    set_y_if_changed(ui.pick, y);
+    set_height_if_changed(ui.pick, h);
     set_hidden(ui.pick, 0);
 }
 
@@ -671,6 +739,7 @@ static int update_rows(struct menu_view_state *state)
             sel_row = row_i - 1;
         }
     }
+    int rows_shown = row_i;
     for (; row_i < geo.rows; row_i++)
         set_hidden(ui.rows[row_i].obj, 1);
     if (!help_shown)
@@ -679,6 +748,12 @@ static int update_rows(struct menu_view_state *state)
         for (int line = 0; line < COUNT(ui.help_lines); line++)
             set_help_line(line, "", THEME_TEXT_DIM);
     }
+
+    // LVGL sizes the labels for the new texts, then we place them
+    lv_obj_update_layout(ui.screen);
+    for (row_i = 0; row_i < rows_shown; row_i++)
+        layout_row(&ui.rows[row_i]);
+    layout_help();
 
     // Slide the bar only when moving within the same view; if the
     // menu changed or the list scrolled, the rows moved under it.
