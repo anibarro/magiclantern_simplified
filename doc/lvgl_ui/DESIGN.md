@@ -1224,7 +1224,8 @@ problem; not investigated further.
    mode (8.9).  Customize mode, junkie menu, help browser: each adds
    module code while classic's stays in core, so worth doing together
    with the move into core, when classic's drawing code can go.
-   Done (2026-11-30), as text pages, no new module code:
+   Done (2026-11-30), as text pages, no new module code; both work on
+   a physical EOS M:
    - First-run warning: `menu_view_state.page` (menu.h), set by core
      while `beta_should_warn()`, from `beta_warning_page()`
      (menuhelp.c, the same lines classic's `draw_beta_warning()`
