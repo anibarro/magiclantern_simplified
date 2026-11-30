@@ -1024,6 +1024,22 @@ of gain:
    handled), trading ~3 ms per open for 40 kB while closed.
 With 1-3 the total comes to roughly today's.
 
+**The move into core doesn't fit everywhere** (checked 2026-11-30).
+ML's binary plus its bss must fit in the memory ML reserves at boot.
+With `boot-d45-am` (100D, 1100D, 550D, 6D, 70D) that is a fixed patch
+of Canon's AllocMem range: 512 kB (1100D, 100D...), 576 kB (550D,
+600D-class), 592 kB (6D, 70D, 100D variant).  The 550D build uses
+563.5 kB of its 576 kB today: 12.5 kB free.  LVGL in core is ~110 kB
+(Thumb); removing classic's drawing code and RBF (~40 kB) doesn't
+close that.  `boot-d45` cams (EOS M, 5D3, 650D, 700D...) take ML's size
+from Canon's heap, so there it only costs Canon heap; Digic 6+ has room.
+A module is loaded into ML's general heap instead, so it fits wherever
+the classic UI does.  Options: (a) LVGL stays a binary loaded at boot
+(the module, made mandatory when core is built for it), core drops
+classic's drawing code; (b) core on boot-d45 / D6+ cams only, module
+elsewhere; (c) enlarge the fixed reserve per cam (Canon heap patch,
+per cam risk).
+
 **Module About pages** (user report: the description overflowed into
 the key / value lines; classic drew it with RBF metrics).  Core gives
 renderers whole pages as text: `struct menu_text_page` (title, body,
