@@ -150,7 +150,7 @@ static struct
 } ui;
 
 #ifdef LVGL_UI_PROFILE
-static char bench_line[200]; // lvgl_prof_bench(), once, for the next log line
+static char bench_line[420]; // lvgl_prof_bench(), once, for the next log line
 #endif
 
 // Frame timing for STATS_LOG
@@ -1012,7 +1012,7 @@ static char *fmt_ms(char *buf, uint32_t us)
 static void stats_write(uint32_t end_us)
 {
     static const char *names[STATS_KINDS] = { "full", "update", "anim" };
-    static char line[1100];
+    static char line[1400];
     static char t[5][16];
     uint32_t open_ms = MAX((end_us - stats.open_us) / 1000, 1);
     uint32_t busy_us = 0;
