@@ -24,11 +24,11 @@
 #include "lvgl_port.h"
 #include "lvgl_font.h"
 
-// Layout, for the 720x480 ML screen
-#define TOPBAR_H     48
-#define BOTTOMBAR_H  80
-#define ROW_H        38
-#define ROWS_MAX     9   // (480 - TOPBAR_H - BOTTOMBAR_H) / ROW_H
+// Layout, for the 720x480 ML screen.  Heights follow the font's line
+// height (layout_init()), so a bigger font (e.g. for a 320x240 class
+// LCD) re-flows the menu by itself: 22 px lines give rows of 38, 9 of
+// them, as before.
+#define ROWS_ARRAY   16  // most rows a font could leave room for
 #define TABS_MAX     7
 #define VALUE_W_MAX  260
 #define RINFO_W_MAX  160 // e.g. "Av4.0", "ISO 100 f/5.6"
@@ -49,10 +49,33 @@
 
 // Pick list shown when editing an entry with more than two choices,
 // like classic's pickbox.  Classic shows up to 11 around the current
-// one; 10 is what fits between the tab bar and the help bar here.
-#define PICK_MAX     10
-#define PICK_ITEM_H  32
+// one; with 22 px lines, 10 fit between the tab bar and the help bar.
+#define PICK_ARRAY   10
 #define PICK_W       260
+
+// Heights from the font, see layout_init()
+static struct
+{
+    int32_t line;        // font line height
+    int32_t topbar_h;    // tabs
+    int32_t bottombar_h; // help: 3 lines
+    int32_t row_h;
+    int32_t rows;        // menu rows that fit, <= ROWS_ARRAY
+    int32_t pick_item_h;
+    int32_t pick_max;    // pick list items that fit, <= PICK_ARRAY
+} geo;
+
+static void layout_init(const lv_font_t *font)
+{
+    geo.line = lv_font_get_line_height(font);
+    geo.topbar_h = geo.line + 26;
+    geo.bottombar_h = 3 * geo.line + 14;
+    geo.row_h = geo.line + 16;
+    geo.pick_item_h = geo.line + 10;
+    int32_t body_h = 480 - geo.topbar_h - geo.bottombar_h;
+    geo.rows = MIN(body_h / geo.row_h, ROWS_ARRAY);
+    geo.pick_max = MIN((body_h - 10) / geo.pick_item_h, PICK_ARRAY);
+}
 
 // Theme colours.  These are exact entries in the portable ML palette
 // (see lvgl_port.c), so large areas quantize without error;
@@ -88,7 +111,7 @@ static struct
     lv_obj_t *tabs[TABS_MAX];
     lv_obj_t *title;     // submenu name, replaces tabs when in a submenu
     lv_obj_t *body;
-    struct menu_row rows[ROWS_MAX];
+    struct menu_row rows[ROWS_ARRAY];
     lv_obj_t *bottombar;
     lv_obj_t *help_box;      // clips help_inner, the visible lines
     lv_obj_t *help_inner;    // column of help_lines, moved to scroll
@@ -99,7 +122,7 @@ static struct
     lv_obj_t *highlight;     // selection bar, behind the rows
     int32_t highlight_y;     // where it is going, -1: hidden
     lv_obj_t *pick;          // pick list panel
-    lv_obj_t *pick_items[PICK_MAX];
+    lv_obj_t *pick_items[PICK_ARRAY];
 } ui;
 
 // Frame timing for STATS_LOG
@@ -217,6 +240,7 @@ static lv_obj_t *create_box(lv_obj_t *parent, uint32_t rgb)
 
 static void build_ui(void)
 {
+    layout_init(LV_FONT_DEFAULT);
     ui.screen = lv_display_get_screen_active(lv_display_get_default());
     lv_obj_remove_style_all(ui.screen);
     lv_obj_set_style_bg_opa(ui.screen, LV_OPA_COVER, LV_PART_MAIN);
@@ -225,14 +249,14 @@ static void build_ui(void)
 
     // Top bar: one tab per top level menu, around the selected one
     lv_obj_t *topbar = create_box(ui.screen, THEME_PANEL);
-    lv_obj_set_size(topbar, 720, TOPBAR_H);
+    lv_obj_set_size(topbar, 720, geo.topbar_h);
     lv_obj_set_flex_flow(topbar, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(topbar, LV_FLEX_ALIGN_SPACE_EVENLY,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     for (int i = 0; i < TABS_MAX; i++)
     {
         lv_obj_t *tab = create_box(topbar, THEME_PANEL);
-        lv_obj_set_size(tab, 96, TOPBAR_H - 12);
+        lv_obj_set_size(tab, 96, geo.topbar_h - 12);
         lv_obj_set_style_radius(tab, 8, LV_PART_MAIN);
         lv_obj_t *label = create_label(tab, THEME_TEXT_DIM);
         // long names ("File Manager") get "...", not clipped both sides
@@ -248,25 +272,25 @@ static void build_ui(void)
 
     // Body: fixed rows
     ui.body = create_box(ui.screen, THEME_BG);
-    lv_obj_set_size(ui.body, 720, ROW_H * ROWS_MAX);
-    lv_obj_set_pos(ui.body, 0, TOPBAR_H);
+    lv_obj_set_size(ui.body, 720, geo.row_h * geo.rows);
+    lv_obj_set_pos(ui.body, 0, geo.topbar_h);
 
     // Selection bar: one box behind the (transparent) rows, so it can
     // slide between them; see update_highlight()
     ui.highlight = create_box(ui.body, THEME_ROW_SEL);
-    lv_obj_set_size(ui.highlight, 704, ROW_H - 4);
+    lv_obj_set_size(ui.highlight, 704, geo.row_h - 4);
     lv_obj_set_x(ui.highlight, 8);
     lv_obj_set_style_radius(ui.highlight, 8, LV_PART_MAIN);
     lv_obj_set_hidden(ui.highlight, true);
     ui.highlight_y = -1;
 
-    for (int i = 0; i < ROWS_MAX; i++)
+    for (int i = 0; i < geo.rows; i++)
     {
         struct menu_row *row = &ui.rows[i];
         row->obj = create_box(ui.body, THEME_BG);
         lv_obj_set_style_bg_opa(row->obj, LV_OPA_TRANSP, LV_PART_MAIN);
-        lv_obj_set_size(row->obj, 704, ROW_H - 4);
-        lv_obj_set_pos(row->obj, 8, i * ROW_H + 2);
+        lv_obj_set_size(row->obj, 704, geo.row_h - 4);
+        lv_obj_set_pos(row->obj, 8, i * geo.row_h + 2);
 
         // Flex row: indicator, name, value, rinfo, submenu arrow.
         // Everything is one line; the name takes the space left and
@@ -279,7 +303,7 @@ static void build_ui(void)
         lv_obj_set_style_pad_column(row->obj, 12, LV_PART_MAIN);
 
         row->indicator = create_box(row->obj, THEME_TEXT_DIM);
-        lv_obj_set_size(row->indicator, 6, ROW_H - 16);
+        lv_obj_set_size(row->indicator, 6, geo.row_h - 16);
         lv_obj_set_style_radius(row->indicator, 3, LV_PART_MAIN);
 
         row->name = create_label(row->obj, THEME_TEXT);
@@ -303,11 +327,11 @@ static void build_ui(void)
     // (help_box).  update_help() sizes the window and scrolls the
     // column when the text doesn't fit.
     ui.bottombar = create_box(ui.screen, THEME_PANEL);
-    lv_obj_set_size(ui.bottombar, 720, BOTTOMBAR_H);
+    lv_obj_set_size(ui.bottombar, 720, geo.bottombar_h);
     lv_obj_align(ui.bottombar, LV_ALIGN_BOTTOM_MID, 0, 0);
     ui.help_box = create_box(ui.bottombar, THEME_PANEL);
     lv_obj_set_pos(ui.help_box, 20, 4);
-    lv_obj_set_size(ui.help_box, 680, BOTTOMBAR_H - 8);
+    lv_obj_set_size(ui.help_box, 680, geo.bottombar_h - 8);
     ui.help_inner = create_box(ui.help_box, THEME_PANEL);
     lv_obj_set_size(ui.help_inner, 680, LV_SIZE_CONTENT);
     lv_obj_set_flex_flow(ui.help_inner, LV_FLEX_FLOW_COLUMN);
@@ -328,10 +352,10 @@ static void build_ui(void)
     lv_obj_set_style_border_width(ui.pick, 1, LV_PART_MAIN);
     lv_obj_set_style_border_color(ui.pick, ui_colour(THEME_OFF), LV_PART_MAIN);
     lv_obj_set_style_pad_all(ui.pick, 4, LV_PART_MAIN);
-    for (int i = 0; i < PICK_MAX; i++)
+    for (int i = 0; i < geo.pick_max; i++)
     {
         lv_obj_t *item = create_box(ui.pick, THEME_PANEL);
-        lv_obj_set_size(item, PICK_W - 10, PICK_ITEM_H);
+        lv_obj_set_size(item, PICK_W - 10, geo.pick_item_h);
         lv_obj_set_style_radius(item, 6, LV_PART_MAIN);
         lv_obj_t *label = create_label(item, THEME_TEXT);
         lv_obj_set_width(label, PICK_W - 34);
@@ -437,7 +461,7 @@ static void anim_set_y(void *obj, int32_t y)
 static void scroll_help(struct menu_view_state *state)
 {
     int32_t line_h = lv_font_get_line_height(LV_FONT_DEFAULT);
-    int32_t box_top = 480 - BOTTOMBAR_H + 4;
+    int32_t box_top = 480 - geo.bottombar_h + 4;
     int32_t box_bottom = state->audio_meters ? AUDIO_METERS_Y : 480 - 4;
     int32_t view_h = (box_bottom - box_top) / line_h * line_h;
     if (lv_obj_get_height(ui.help_box) != view_h)
@@ -476,7 +500,7 @@ static void scroll_help(struct menu_view_state *state)
 // Jumps instead when it wasn't shown, or the list scrolled under it.
 static void update_highlight(int row_i, int jump)
 {
-    int32_t y = row_i < 0 ? -1 : row_i * ROW_H + 2;
+    int32_t y = row_i < 0 ? -1 : row_i * geo.row_h + 2;
     if (y == ui.highlight_y)
         return;
     lv_anim_delete(ui.highlight, anim_set_y);
@@ -525,7 +549,7 @@ static void update_help(struct menu_view_state *state, struct menu_entry *entry,
 
 // Pick list for the selected entry in edit mode, placed so the
 // current choice sits on the entry's row, inside the body area.
-// Shows up to PICK_MAX choices around the current one, like classic.
+// Shows up to geo.pick_max choices around the current one, like classic.
 static void update_pick(struct menu_view_state *state,
                         struct menu_entry *entry, int row_i)
 {
@@ -540,13 +564,13 @@ static void update_pick(struct menu_view_state *state,
     }
 
     int first = 0;
-    if (n > PICK_MAX)
+    if (n > geo.pick_max)
     {
-        first = MAX(0, selected - PICK_MAX / 2);
-        first = MIN(first, n - PICK_MAX);
+        first = MAX(0, selected - geo.pick_max / 2);
+        first = MIN(first, n - geo.pick_max);
     }
-    int shown = MIN(n, PICK_MAX);
-    for (int i = 0; i < PICK_MAX; i++)
+    int shown = MIN(n, geo.pick_max);
+    for (int i = 0; i < geo.pick_max; i++)
     {
         lv_obj_t *item = ui.pick_items[i];
         set_hidden(item, i >= shown);
@@ -562,11 +586,11 @@ static void update_pick(struct menu_view_state *state,
     }
 
     // 4 px padding + 1 px border around the items
-    int32_t h = shown * PICK_ITEM_H + 10;
-    int32_t row_y = TOPBAR_H + row_i * ROW_H + 2;
-    int32_t y = row_y + (ROW_H - 4 - PICK_ITEM_H) / 2 - 5 - (selected - first) * PICK_ITEM_H;
-    y = MAX(y, TOPBAR_H + 2);
-    y = MIN(y, 480 - BOTTOMBAR_H - 2 - h);
+    int32_t h = shown * geo.pick_item_h + 10;
+    int32_t row_y = geo.topbar_h + row_i * geo.row_h + 2;
+    int32_t y = row_y + (geo.row_h - 4 - geo.pick_item_h) / 2 - 5 - (selected - first) * geo.pick_item_h;
+    y = MAX(y, geo.topbar_h + 2);
+    y = MIN(y, 480 - geo.bottombar_h - 2 - h);
     int32_t x = 720 - 8 - PICK_W;
     if (lv_obj_get_x(ui.pick) != x || lv_obj_get_y(ui.pick) != y)
         lv_obj_set_pos(ui.pick, x, y);
@@ -591,8 +615,8 @@ static int update_rows(struct menu_view_state *state)
             selected = n_visible;
         n_visible++;
     }
-    int first = selected - ROWS_MAX / 2;
-    first = MIN(first, n_visible - ROWS_MAX);
+    int first = selected - geo.rows / 2;
+    first = MIN(first, n_visible - geo.rows);
     first = MAX(first, 0);
 
     struct menu_display_info info;
@@ -601,7 +625,7 @@ static int update_rows(struct menu_view_state *state)
     int sel_row = 0;
     int i = 0;
     int row_i = 0;
-    for (struct menu_entry *e = menu->children; e != NULL && row_i < ROWS_MAX; e = e->next)
+    for (struct menu_entry *e = menu->children; e != NULL && row_i < geo.rows; e = e->next)
     {
         if (!menu_entry_is_visible(e))
             continue;
@@ -646,7 +670,7 @@ static int update_rows(struct menu_view_state *state)
             sel_row = row_i - 1;
         }
     }
-    for (; row_i < ROWS_MAX; row_i++)
+    for (; row_i < geo.rows; row_i++)
         set_hidden(ui.rows[row_i].obj, 1);
     if (!help_shown)
     {
