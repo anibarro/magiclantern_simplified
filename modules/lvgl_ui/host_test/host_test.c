@@ -212,6 +212,7 @@ struct fake_info
     const char *warning;
     const char *rinfo;
     int custom_drawing;
+    const struct menu_text_page *page; // with CUSTOM_DRAW_THIS_MENU
     int choice;          // current index into entry->choices
 };
 
@@ -265,6 +266,7 @@ void menu_get_entry_display_info(struct menu_entry *entry,
     info->enabled = f ? f->enabled : 0;
     info->warning_level = f ? f->warning_level : MENU_WARN_NONE;
     info->custom_drawing = f ? f->custom_drawing : CUSTOM_DRAW_DISABLE;
+    info->page = f ? f->page : NULL;
 }
 
 // Simplified: the real one also picks per-choice lines and lists
@@ -359,6 +361,27 @@ static void select_entry(struct fake_menu *m, int index)
 static struct fake_menu *m_audio, *m_expo, *m_overlay, *m_movie, *m_shoot;
 static struct fake_menu *m_focus, *m_display, *m_prefs, *m_debug, *m_modules;
 static struct fake_menu *m_help, *m_empty, *m_sub_zebras, *m_file_man;
+static struct fake_menu *m_sub_about;
+
+// Like a module's About page (module.c): longer than the screen
+static const struct menu_text_page about_page = {
+    .title = "Dual ISO",
+    .body = "Dynamic range improvement by using two ISOs in one picture. "
+            "Half of the sensor lines are read at one ISO, the other half "
+            "at another one, so the bright parts of the scene come from "
+            "the low ISO lines and the dark ones from the high ISO lines.\n\n"
+            "The pictures must be post-processed on a computer: the lines "
+            "are interpolated and blended back into one image, with a "
+            "wider dynamic range than either ISO alone gives.  Fine detail "
+            "and aliasing suffer a little, mostly in the highlights and "
+            "deep shadows, where only half of the lines carry information.\n\n"
+            "Works for photos and for raw video.  Set the second ISO in "
+            "the submenu; the difference between the two decides the "
+            "extra range.  Two stops are a safe start, more needs care "
+            "with the transition between the two exposures.",
+    .footer = "Author: example\nLicense: GPL\n"
+              "Built on 2026-11-30 by host_test.",
+};
 
 static void build_menus(void)
 {
@@ -458,6 +481,11 @@ static void build_menus(void)
     add_entry(m_sub_zebras, "Underexposure", "5%", 1, "Underexposure threshold.");
     add_entry(m_sub_zebras, "Overexposure", "95%", 1, "Overexposure threshold.");
     add_entry(m_sub_zebras, "When recording", "Show", 0, "You can hide zebras when recording.");
+
+    m_sub_about = add_menu("Module", 1); // as in module.c
+    add_entry(m_sub_about, "Module info", "", 0, "");
+    m_sub_about->infos[0].custom_drawing = CUSTOM_DRAW_THIS_MENU;
+    m_sub_about->infos[0].page = &about_page;
 
     m_file_man = add_menu("File Manager", 0);
     add_entry(m_file_man, "A:/DCIM", "", 0, "");
@@ -738,6 +766,27 @@ int main(int argc, char **argv)
     // custom drawn menu: must hand the frame to classic
     set_view(m_file_man, NULL, 0);
     frame(dir, "14_file_man", 0, 1);
+
+    // a page of text (module About page): drawn by us, the body scrolls
+    // like the help, the footer stays at the bottom
+    set_view(m_modules, m_sub_about, 0);
+    fake_ms = 200000;
+    frame(dir, "14b_about_page", 0, 0);
+    if (renderer->frame_delay() <= 0)
+    {
+        printf("FAIL: about page: the long body doesn't scroll\n");
+        failures++;
+    }
+    fake_ms += HELP_HOLD_MS + 4000;
+    anim_frame(dir, "14c_about_scrolled");
+    set_view(m_modules, NULL, 0);
+    frame(dir, "14d_page_closed", 0, 0);
+    if (renderer->frame_delay() > 0)
+    {
+        printf("FAIL: page closed, but still asking for frames\n");
+        failures++;
+    }
+    fake_ms = -1;
 
     // classic drew in between, so core asks for a full redraw
     memset(vram, 0x26, SCREEN_W); // scribble, like classic would

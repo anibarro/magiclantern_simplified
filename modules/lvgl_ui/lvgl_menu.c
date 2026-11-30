@@ -112,6 +112,17 @@ struct menu_row
     lv_obj_t *submenu;   // arrow: this entry has a submenu (Q or equivalent)
 };
 
+// A column (inner) in a clipping window (box), scrolled up and down
+// when it's taller than the window; see scroll_column()
+struct scroller
+{
+    lv_obj_t *box;
+    lv_obj_t *inner;
+    int changed;     // text changed since the scroll was set up
+    int32_t view_h;  // the scroll was set up for these sizes
+    int32_t extra_h;
+};
+
 static struct
 {
     int built;
@@ -121,14 +132,14 @@ static struct
     lv_obj_t *body;
     struct menu_row rows[ROWS_ARRAY];
     lv_obj_t *bottombar;
-    lv_obj_t *help_box;      // clips help_inner, the visible lines
-    lv_obj_t *help_inner;    // column of help_lines, moved to scroll
+    struct scroller help;    // column of help_lines
     lv_obj_t *help_lines[3]; // help, warning, help2
-    int help_changed;        // text changed since the scroll was set up
-    int32_t help_view_h;     // the scroll was set up for these sizes
-    int32_t help_extra_h;
     lv_obj_t *highlight;     // selection bar, behind the rows
     int32_t highlight_y;     // where it is going, -1: hidden
+    lv_obj_t *page;          // a page of text, instead of rows and help
+    lv_obj_t *page_title;
+    struct scroller page_body; // inner: the body label
+    lv_obj_t *page_footer;
     lv_obj_t *pick;          // pick list panel
     lv_obj_t *pick_items[PICK_ARRAY];
 } ui;
@@ -354,23 +365,48 @@ static void build_ui(void)
     }
 
     // Bottom bar: help, warning and help2 for the selected entry, as a
-    // column of wrapped labels (help_inner) inside a clipping window
-    // (help_box).  layout_help() stacks them, scroll_help() sizes the
-    // window and scrolls the column when the text doesn't fit.
+    // column of wrapped labels inside a clipping window (ui.help).
+    // layout_help() stacks them, scroll_help() sizes the window and
+    // scrolls the column when the text doesn't fit.
     ui.bottombar = create_box(ui.screen, THEME_PANEL);
     lv_obj_set_size(ui.bottombar, 720, geo.bottombar_h);
     lv_obj_align(ui.bottombar, LV_ALIGN_BOTTOM_MID, 0, 0);
-    ui.help_box = create_box(ui.bottombar, THEME_PANEL);
-    lv_obj_set_pos(ui.help_box, 20, 4);
-    lv_obj_set_size(ui.help_box, 680, geo.bottombar_h - 8);
-    ui.help_inner = create_box(ui.help_box, THEME_PANEL);
-    lv_obj_set_width(ui.help_inner, 680);
+    ui.help.box = create_box(ui.bottombar, THEME_PANEL);
+    lv_obj_set_pos(ui.help.box, 20, 4);
+    lv_obj_set_size(ui.help.box, 680, geo.bottombar_h - 8);
+    ui.help.inner = create_box(ui.help.box, THEME_PANEL);
+    lv_obj_set_width(ui.help.inner, 680);
     for (int i = 0; i < COUNT(ui.help_lines); i++)
     {
-        ui.help_lines[i] = create_label(ui.help_inner, THEME_TEXT_DIM);
+        ui.help_lines[i] = create_label(ui.help.inner, THEME_TEXT_DIM);
         lv_label_set_long_mode(ui.help_lines[i], LV_LABEL_LONG_MODE_WRAP);
         lv_obj_set_width(ui.help_lines[i], 680);
     }
+
+    // Page of text (struct menu_text_page), e.g. a module's About page,
+    // over the rows and the help bar.  The body scrolls like the help
+    // when it's too long, the footer stays at the bottom; see
+    // update_page().
+    ui.page = create_box(ui.screen, THEME_BG);
+    lv_obj_set_pos(ui.page, 0, geo.topbar_h);
+    lv_obj_set_size(ui.page, 720, 480 - geo.topbar_h);
+    ui.page_title = create_label(ui.page, THEME_ACCENT);
+    lv_obj_set_pos(ui.page_title, 20, 8);
+    lv_obj_set_width(ui.page_title, 680);
+    limit_lines(ui.page_title, 1);
+    ui.page_body.box = create_box(ui.page, THEME_BG);
+    lv_obj_set_pos(ui.page_body.box, 20, geo.line + 16);
+    lv_obj_set_width(ui.page_body.box, 680);
+    ui.page_body.inner = create_label(ui.page_body.box, THEME_TEXT);
+    ui.page_footer = create_label(ui.page, THEME_TEXT_DIM);
+    lv_obj_set_x(ui.page_footer, 20);
+    lv_obj_t *wrapped[] = { ui.page_body.inner, ui.page_footer };
+    for (int i = 0; i < COUNT(wrapped); i++)
+    {
+        lv_label_set_long_mode(wrapped[i], LV_LABEL_LONG_MODE_WRAP);
+        lv_obj_set_width(wrapped[i], 680);
+    }
+    lv_obj_set_hidden(ui.page, true);
 
     // Pick list: a panel of choices over the rows, created last so it
     // draws on top.  Hidden unless editing an entry with choices.
@@ -479,7 +515,7 @@ static int set_help_line(int line, const char *text, uint32_t rgb)
     set_text_colour_if_changed(ui.help_lines[line], rgb);
     set_hidden(ui.help_lines[line], text[0] == '\0');
     int changed = set_text_if_changed(ui.help_lines[line], text);
-    ui.help_changed |= changed; // scroll_help() restarts from the top
+    ui.help.changed |= changed; // the scroll restarts from the top
     return changed;
 }
 
@@ -501,7 +537,7 @@ static void layout_help(void)
         set_y_if_changed(label, y);
         y += lv_obj_get_height(label);
     }
-    set_height_if_changed(ui.help_inner, y);
+    set_height_if_changed(ui.help.inner, y);
 }
 
 // One line, left to right: indicator, name, value, rinfo, arrow.  The
@@ -524,34 +560,27 @@ static void layout_row(struct menu_row *row)
     set_width_if_changed(row->name, MAX(x - ROW_NAME_X, 0));
 }
 
-// Scroll the help column if it's taller than the visible window: an
-// endless animation, set up again only when the text or sizes change.
-// The window ends above AUDIO_METERS_Y when the meters are drawn.
-static void scroll_help(struct menu_view_state *state)
+// Scroll a column if it's taller than its window, view_h (whole lines):
+// an endless animation, set up again only when the text or sizes change.
+static void scroll_column(struct scroller *s, int32_t view_h, int32_t content_h)
 {
-    int32_t line_h = lv_font_get_line_height(LV_FONT_DEFAULT);
-    int32_t box_top = 480 - geo.bottombar_h + 4;
-    int32_t box_bottom = state->audio_meters ? AUDIO_METERS_Y : 480 - 4;
-    int32_t view_h = (box_bottom - box_top) / line_h * line_h;
-    if (lv_obj_get_height(ui.help_box) != view_h)
-        lv_obj_set_height(ui.help_box, view_h);
-
-    int32_t extra_h = lv_obj_get_style_height(ui.help_inner, LV_PART_MAIN) - view_h;
-    if (!ui.help_changed && view_h == ui.help_view_h && extra_h == ui.help_extra_h)
+    set_height_if_changed(s->box, view_h);
+    int32_t extra_h = content_h - view_h;
+    if (!s->changed && view_h == s->view_h && extra_h == s->extra_h)
         return; // keep the running animation, if any
-    ui.help_changed = 0;
-    ui.help_view_h = view_h;
-    ui.help_extra_h = extra_h;
+    s->changed = 0;
+    s->view_h = view_h;
+    s->extra_h = extra_h;
 
-    lv_anim_delete(ui.help_inner, anim_set_y);
-    lv_obj_set_y(ui.help_inner, 0); // new text starts at the top
+    lv_anim_delete(s->inner, anim_set_y);
+    lv_obj_set_y(s->inner, 0); // new text starts at the top
     if (extra_h <= 0)
         return;
 
     uint32_t scroll_ms = extra_h * 1000 / HELP_SCROLL_PX_S;
     lv_anim_t a;
     lv_anim_init(&a);
-    lv_anim_set_var(&a, ui.help_inner);
+    lv_anim_set_var(&a, s->inner);
     lv_anim_set_exec_cb(&a, anim_set_y);
     lv_anim_set_values(&a, 0, -extra_h);
     lv_anim_set_delay(&a, HELP_HOLD_MS);
@@ -562,6 +591,66 @@ static void scroll_help(struct menu_view_state *state)
     lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
     lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
     lv_anim_start(&a);
+}
+
+// While hidden: no animation frames for it; it restarts when shown
+static void stop_scroll(struct scroller *s)
+{
+    lv_anim_delete(s->inner, anim_set_y);
+    s->changed = 1;
+}
+
+static int32_t whole_lines(int32_t h)
+{
+    return MAX(h, 0) / geo.line * geo.line;
+}
+
+// The help window ends above AUDIO_METERS_Y when the meters are drawn
+static void scroll_help(struct menu_view_state *state)
+{
+    int32_t box_top = 480 - geo.bottombar_h + 4;
+    int32_t box_bottom = state->audio_meters ? AUDIO_METERS_Y : 480 - 4;
+    scroll_column(&ui.help, whole_lines(box_bottom - box_top),
+                  lv_obj_get_style_height(ui.help.inner, LV_PART_MAIN));
+}
+
+// Show a page of text instead of the rows and help, or (NULL) hide it
+static void update_page(const struct menu_text_page *page)
+{
+    int was_shown = !lv_obj_is_hidden(ui.page);
+    set_hidden(ui.page, page == NULL);
+    set_hidden(ui.body, page != NULL);
+    set_hidden(ui.bottombar, page != NULL);
+    if (page == NULL)
+    {
+        if (was_shown)
+            stop_scroll(&ui.page_body);
+        return;
+    }
+    if (!was_shown)
+        stop_scroll(&ui.help);
+    set_hidden(ui.pick, 1);
+
+    const char *footer = page->footer ? page->footer : "";
+    set_text_if_changed(ui.page_title, page->title ? page->title : "");
+    ui.page_body.changed |= set_text_if_changed(ui.page_body.inner, page->body ? page->body : "");
+    set_text_if_changed(ui.page_footer, footer);
+    set_hidden(ui.page_footer, footer[0] == '\0');
+
+    // the footer as high as its text, at the bottom; the body window
+    // takes the space between the title and the footer
+    lv_obj_update_layout(ui.screen);
+    int32_t page_h = 480 - geo.topbar_h;
+    int32_t body_bottom = page_h - 8;
+    if (footer[0])
+    {
+        int32_t footer_y = page_h - 8 - lv_obj_get_height(ui.page_footer);
+        set_y_if_changed(ui.page_footer, footer_y);
+        body_bottom = footer_y - 12;
+    }
+    int32_t body_top = geo.line + 16;
+    scroll_column(&ui.page_body, whole_lines(body_bottom - body_top),
+                  lv_obj_get_height(ui.page_body.inner));
 }
 
 // Slide the selection bar to row_i (-1: no selection, hide it).
@@ -703,7 +792,12 @@ static int update_rows(struct menu_view_state *state)
 
         menu_get_entry_display_info(e, &info);
         if (info.custom_drawing == CUSTOM_DRAW_THIS_MENU)
-            return 1; // e.g. file_man; let classic handle it
+        {
+            if (info.page == NULL)
+                return 1; // e.g. file_man; let classic handle it
+            update_page(info.page);
+            return 0;
+        }
 
         struct menu_row *row = &ui.rows[row_i++];
         set_hidden(row->obj, 0);
@@ -748,6 +842,8 @@ static int update_rows(struct menu_view_state *state)
         for (int line = 0; line < COUNT(ui.help_lines); line++)
             set_help_line(line, "", THEME_TEXT_DIM);
     }
+
+    update_page(NULL);
 
     // LVGL sizes the labels for the new texts, then we place them
     lv_obj_update_layout(ui.screen);

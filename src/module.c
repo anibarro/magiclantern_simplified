@@ -1846,18 +1846,118 @@ static int module_show_about_page(int mod_number)
     return 0;
 }
 
+/* The pages above as text, for a menu renderer (struct menu_text_page).
+ * One buffer for the About page footer or the info page body; the
+ * renderer uses it before the next update. */
+static char module_page_buf[1024];
+static struct menu_text_page module_page;
+
+#define PAGE_APPEND(fmt, ...) \
+    snprintf(module_page_buf + strlen(module_page_buf), \
+             sizeof(module_page_buf) - strlen(module_page_buf), fmt, ## __VA_ARGS__)
+
+static void module_page_end(void)
+{
+    /* no empty line at the end */
+    int len = strlen(module_page_buf);
+    if (len > 0 && module_page_buf[len - 1] == '\n')
+        module_page_buf[len - 1] = '\0';
+}
+
+static int module_about_page_text(int mod_number)
+{
+    const char* desc = module_get_string(mod_number, "Description");
+    const char* name = module_get_string(mod_number, "Name");
+    if (!name || !desc)
+        return 0;
+
+    const char* module_build_user = module_get_string(mod_number, "Build user");
+    const char* module_build_date = module_get_string(mod_number, "Build date");
+    const char* module_last_update = module_get_string(mod_number, "Last update");
+
+    module_page_buf[0] = '\0';
+    for (module_strpair_t *strings = module_list[mod_number].strings; strings->name != NULL; strings++)
+    {
+        if (!module_is_special_string(strings->name))
+            PAGE_APPEND("%s: %s\n", strings->name, strings->value);
+    }
+    if (module_last_update)
+        PAGE_APPEND("Last update: %s\n", module_last_update);
+    if (module_build_date && module_build_user)
+        PAGE_APPEND("Built on %s by %s.", module_build_date, module_build_user);
+    module_page_end();
+
+    module_page.title = name;
+    module_page.body = desc;
+    module_page.footer = module_page_buf;
+    return 1;
+}
+
+static void module_info_page_text(int mod_number)
+{
+    module_page_buf[0] = '\0';
+    if (!module_list[mod_number].valid || module_list[mod_number].error)
+    {
+        PAGE_APPEND("More info after you load this module.");
+    }
+    else
+    {
+        module_strpair_t *strings = module_list[mod_number].strings;
+        module_prophandler_t **props = module_list[mod_number].prop_handlers;
+        module_cbr_t *cbr = module_list[mod_number].cbr;
+        if (strings)
+        {
+            PAGE_APPEND("Information:\n");
+            for ( ; strings->name != NULL; strings++)
+            {
+                /* multi-line strings are on the About page */
+                if (strings->value && !strchr(strings->value, '\n'))
+                    PAGE_APPEND("    %s: %s\n", strings->name, strings->value);
+            }
+        }
+        if (props && *props)
+        {
+            #if defined(CONFIG_UNREGISTER_PROP)
+            PAGE_APPEND("Properties:\n");
+            #else
+            PAGE_APPEND("Properties (no support):\n");
+            #endif
+            for (; *props != NULL; props++)
+                PAGE_APPEND("    %s\n", (*props)->name);
+        }
+        if (cbr)
+        {
+            PAGE_APPEND("Callbacks:\n");
+            for ( ; cbr->name != NULL; cbr++)
+                PAGE_APPEND("    %s: %s\n", cbr->name, cbr->symbol);
+        }
+    }
+    module_page_end();
+    module_page.title = module_list[mod_number].long_filename;
+    module_page.body = module_page_buf;
+    module_page.footer = NULL;
+}
+
 static MENU_UPDATE_FUNC(module_menu_info_update)
 {
     int mod_number = (int) module_submenu[0].priv;
-    
+
     int x = info->x;
     int y = info->y;
     int x_val = info->x_val;
     if (!x || !y)
     {
-        /* alternative renderer: have classic draw this page */
+        /* alternative renderer: give it the page as text */
         if (info->for_renderer)
+        {
             info->custom_drawing = CUSTOM_DRAW_THIS_MENU;
+            if (!(module_info_type == 0 && strlen(module_list[mod_number].long_filename)
+                  && module_about_page_text(mod_number)))
+            {
+                module_info_page_text(mod_number);
+            }
+            info->page = &module_page;
+        }
         return;
     }
 

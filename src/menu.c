@@ -2532,6 +2532,7 @@ entry_default_display_info(
     info->custom_drawing = 0;
     info->can_custom_draw = 1;
     info->for_renderer = 0;
+    info->page = NULL;
     info->icon = 0;
     info->icon_arg = 0;
 

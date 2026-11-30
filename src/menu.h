@@ -75,7 +75,18 @@ struct menu_display_info
     // custom_drawing = CUSTOM_DRAW_THIS_MENU, so the page is drawn by
     // the classic menu instead of showing up empty.
     int for_renderer;
+    // A page of text a renderer can show instead of custom drawing
+    // (for_renderer only, with CUSTOM_DRAW_THIS_MENU), e.g. a module's
+    // About page.  NULL: none, the classic menu draws the page.
+    const struct menu_text_page *page;
     // etc
+};
+
+struct menu_text_page
+{
+    const char *title;
+    const char *body;   // any length; scrolled if it doesn't fit
+    const char *footer; // short lines, '\n' separated; may be NULL
 };
 
 #define MENU_MAX_NAME_LEN 35
