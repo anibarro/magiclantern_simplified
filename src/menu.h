@@ -502,6 +502,9 @@ struct menu_view_state
     int audio_meters;        // ML audio meters cover the bottom ~25 px
     int double_buffered;     // classic draws into Canon's idle BMP buffer,
                              // then copies (Digic 4 / 5); a renderer may too
+    int low_res_display;     // the LCD is ~320x240 (CONFIG_LOW_RESOLUTION_DISPLAY):
+                             // the 720x480 frame is scaled down, so text
+                             // must be larger; classic uses a bolder font
 };
 void menu_get_view_state(struct menu_view_state *state);
 

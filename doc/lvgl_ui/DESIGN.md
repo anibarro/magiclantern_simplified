@@ -1208,9 +1208,16 @@ problem; not investigated further.
 2. Done: ML's text in LVGL fonts (8.8); the two monospaced fonts stay
    RBF (8.8, too small to gain from).
 3. Done: layout from the font's line height (`layout_init()`); a
-   24 px font re-flows to 8 rows.  Still open: choosing the font per
-   cam (the module can't see `CONFIG_LOW_RESOLUTION_DISPLAY`; the core
-   would have to tell it, e.g. in `menu_view_state`).
+   24 px font re-flows to 8 rows.  Done (2026-11-30): the font per
+   cam.  Core sets `menu_view_state.low_res_display` from
+   `CONFIG_LOW_RESOLUTION_DISPLAY` (1100D among maintained cams), the
+   module then builds the menu with the 24 px font, which it already
+   has (classic uses a bolder font there; a bold one would add its
+   glyphs).  Tabs scale with the font, as many as fit (6 instead of
+   7).  Host test `HOST_LOW_RES=1`, viewed box-filtered to 320x240:
+   readable, names no longer cut.  Other cams draw exactly as before
+   (all 35 host frames identical).  ML's own text (`lvgl_font.c`)
+   still maps FONT_MED to 20 px on all cams.  Needs a 1100D to test.
 4. Done: memory cuts to 165 kB ARM / 121 kB Thumb (8.9), Thumb the
    default.
 5. Done, untested on a cam: module About pages and LiveView transparent

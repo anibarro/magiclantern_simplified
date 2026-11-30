@@ -25,19 +25,21 @@
 #include "lvgl_font.h"
 #include "lvgl_prof.h"
 
+LV_FONT_DECLARE(ml_font_sans_24) // the menu font on low resolution LCDs
+
 // Layout, for the 720x480 ML screen.  Heights follow the font's line
 // height (layout_init()), so a bigger font (e.g. for a 320x240 class
 // LCD) re-flows the menu by itself: 22 px lines give rows of 38, 9 of
 // them, as before.
 #define ROWS_ARRAY   16  // most rows a font could leave room for
-#define TABS_MAX     7
+#define TABS_MAX     7   // at most; fewer with a larger font
 #define VALUE_W_MAX  260
 #define RINFO_W_MAX  160 // e.g. "Av4.0", "ISO 100 f/5.6"
 #define AUDIO_METERS_Y 456 // ML's audio meters may cover y >= this
 
 // Placed by hand, not with LVGL's flex layout (6 kB): every part has a
 // fixed or LVGL computed size, so its place is simple arithmetic.
-#define TAB_W        96
+#define TAB_W        96  // for 22 px lines, scales with the font
 #define ROW_W        704
 #define ROW_NAME_X   28  // indicator at 10, 6 wide, then a gap
 #define ROW_RIGHT    692 // value, rinfo and arrow end here
@@ -75,6 +77,8 @@ static struct
     int32_t rows;        // menu rows that fit, <= ROWS_ARRAY
     int32_t pick_item_h;
     int32_t pick_max;    // pick list items that fit, <= PICK_ARRAY
+    int32_t tab_w;
+    int32_t tabs;        // tabs shown, <= TABS_MAX
 } geo;
 
 static void layout_init(const lv_font_t *font)
@@ -87,6 +91,8 @@ static void layout_init(const lv_font_t *font)
     int32_t body_h = 480 - geo.topbar_h - geo.bottombar_h;
     geo.rows = MIN(body_h / geo.row_h, ROWS_ARRAY);
     geo.pick_max = MIN((body_h - 10) / geo.pick_item_h, PICK_ARRAY);
+    geo.tab_w = TAB_W * geo.line / 22;
+    geo.tabs = MIN(720 / geo.tab_w, TABS_MAX);
 }
 
 // Theme colours.  These are exact entries in the portable ML palette
@@ -280,8 +286,7 @@ static lv_obj_t *create_label(lv_obj_t *parent, uint32_t rgb)
 // "...".  LVGL only does that when the label's height is limited.
 static void limit_lines(lv_obj_t *label, int max_lines)
 {
-    int32_t line_h = lv_font_get_line_height(LV_FONT_DEFAULT);
-    lv_obj_set_style_max_height(label, line_h * max_lines, LV_PART_MAIN);
+    lv_obj_set_style_max_height(label, geo.line * max_lines, LV_PART_MAIN);
 }
 
 // Plain rectangle: no theme styles, not clickable or scrollable.
@@ -304,11 +309,22 @@ static void make_scrollable(lv_obj_t *box)
     lv_obj_set_scrollbar_mode(box, LV_SCROLLBAR_MODE_OFF);
 }
 
-static void build_ui(void)
+// The menu's font: on ~320x240 LCDs the 720x480 frame is scaled down
+// to less than half, and 20 px text came out thin and small (DESIGN.md
+// 4.3), so a size up there.  Classic uses a bolder font instead; 24 px
+// is already in the module, a bold one would add its glyphs.
+static const lv_font_t *menu_font(const struct menu_view_state *state)
 {
-    layout_init(LV_FONT_DEFAULT);
+    return state->low_res_display ? &ml_font_sans_24 : &ml_font_sans_20;
+}
+
+static void build_ui(const lv_font_t *font)
+{
+    layout_init(font);
     ui.screen = lv_display_get_screen_active(lv_display_get_default());
     lv_obj_remove_style_all(ui.screen);
+    // inherited by every label
+    lv_obj_set_style_text_font(ui.screen, font, LV_PART_MAIN);
     lv_obj_set_style_bg_opa(ui.screen, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_bg_color(ui.screen, ui_colour(THEME_BG), LV_PART_MAIN);
     lv_obj_set_scrollable(ui.screen, false);
@@ -321,12 +337,12 @@ static void build_ui(void)
     for (int i = 0; i < TABS_MAX; i++)
     {
         lv_obj_t *tab = create_box(topbar, THEME_PANEL);
-        lv_obj_set_size(tab, TAB_W, geo.topbar_h - 12);
+        lv_obj_set_size(tab, geo.tab_w, geo.topbar_h - 12);
         lv_obj_set_y(tab, 6);
         lv_obj_set_style_radius(tab, 8, LV_PART_MAIN);
         lv_obj_t *label = create_label(tab, THEME_TEXT_DIM);
         // long names ("File Manager") get "...", not clipped both sides
-        lv_obj_set_width(label, TAB_W - 8);
+        lv_obj_set_width(label, geo.tab_w - 8);
         lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
         limit_lines(label, 1);
         lv_obj_center(label);
@@ -505,13 +521,13 @@ static void update_tabs(struct menu_view_state *state)
             selected = n_tabs;
         n_tabs++;
     }
-    int first = selected - TABS_MAX / 2;
-    first = MIN(first, n_tabs - TABS_MAX);
+    int first = selected - geo.tabs / 2;
+    first = MIN(first, n_tabs - geo.tabs);
     first = MAX(first, 0);
 
     int i = 0;
     int slot = 0;
-    for (struct menu *m = state->root; m != NULL && slot < TABS_MAX; m = m->next)
+    for (struct menu *m = state->root; m != NULL && slot < geo.tabs; m = m->next)
     {
         if (!is_tab(m))
             continue;
@@ -526,9 +542,9 @@ static void update_tabs(struct menu_view_state *state)
         set_text_if_changed(label, m->name);
     }
     // Spread the shown ones evenly, equal gaps between and at both ends
-    int32_t gap = (720 - slot * TAB_W) / (slot + 1);
+    int32_t gap = (720 - slot * geo.tab_w) / (slot + 1);
     for (int j = 0; j < slot; j++)
-        set_x_if_changed(ui.tabs[j], gap + j * (TAB_W + gap));
+        set_x_if_changed(ui.tabs[j], gap + j * (geo.tab_w + gap));
     for (; slot < TABS_MAX; slot++)
         set_hidden(ui.tabs[slot], 1);
 }
@@ -1098,7 +1114,8 @@ static int lvgl_ui_redraw(int full_redraw)
 {
     uint32_t t0 = now_us();
     PROF_FRAME_START();
-    struct menu_view_state state;
+    // zeroed: a core older than this module leaves newer fields unset
+    struct menu_view_state state = { 0 };
     menu_get_view_state(&state);
 
     // Not handled yet, see DESIGN.md "Phases"
@@ -1119,7 +1136,7 @@ static int lvgl_ui_redraw(int full_redraw)
         if (port_rc != 0)
             goto out;
         PROF_START(PROF_BUILD);
-        build_ui();
+        build_ui(menu_font(&state));
         PROF_END(PROF_BUILD);
         stats.init_us = now_us() - t_init;
 #ifdef LVGL_UI_PROFILE

@@ -4914,6 +4914,11 @@ void menu_get_view_state(struct menu_view_state *state)
     state->customize_mode = customize_mode;
     state->audio_meters = audio_meters_are_drawn();
     state->double_buffered = DOUBLE_BUFFERING;
+#ifdef CONFIG_LOW_RESOLUTION_DISPLAY
+    state->low_res_display = 1;
+#else
+    state->low_res_display = 0;
+#endif
 }
 
 // Note entry_default_display_info() uses static storage for strings;

@@ -119,6 +119,10 @@ static int draw_text(uint32_t fontspec, int x, int y, const char *s)
 // double buffers (Digic 4 / 5), like DOUBLE_BUFFERING in menu.c
 static int host_double_buffered = 0;
 
+// HOST_LOW_RES=1: a ~320x240 LCD cam (CONFIG_LOW_RESOLUTION_DISPLAY,
+// 1100D), the module picks a larger font
+static int host_low_res = 0;
+
 // >= 0: fake time for get_ms_clock(), to test time based behaviour
 static int fake_ms = -1;
 
@@ -523,6 +527,7 @@ static void set_view(struct fake_menu *selected, struct fake_menu *submenu,
         menus[i].menu.selected = (&menus[i] == selected);
     memset(&view, 0, sizeof(view));
     view.double_buffered = host_double_buffered;
+    view.low_res_display = host_low_res;
     view.root = &menus[0].menu;
     view.selected_menu = &selected->menu;
     view.submenu = submenu ? &submenu->menu : NULL;
@@ -692,6 +697,8 @@ int main(int argc, char **argv)
     out_dir = dir;
     const char *db = getenv("HOST_DOUBLE_BUFFERED");
     host_double_buffered = (db != NULL && db[0] == '1');
+    const char *lr = getenv("HOST_LOW_RES");
+    host_low_res = (lr != NULL && lr[0] == '1');
 
     // 0xee marks "never written"; it's not a valid index for us
     memset(vram, 0xee, sizeof(vram));
