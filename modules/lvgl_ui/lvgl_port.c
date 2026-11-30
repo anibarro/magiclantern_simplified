@@ -402,6 +402,57 @@ static void copy_whole_frame(uint8_t *real)
     port_stats.overdrawn++;
 }
 
+// Double buffered: scrolled in the idle buffer, to copy after rendering
+static lv_area_t scrolled;
+static int scrolled_pending = 0;
+
+void lvgl_port_scroll_area(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t dy)
+{
+    lv_area_t a = { x1, y1, x2, y2 };
+    const lv_area_t *area = &a;
+    lv_obj_t *screen = lv_display_get_screen_active(lvgl_display);
+    int32_t h = lv_area_get_height(area);
+    if (draw_buf == NULL || dy >= h || -dy >= h)
+    {
+        lv_obj_invalidate_area(screen, area);
+        return;
+    }
+    if (dy == 0)
+        return;
+
+    // rows move by dy; start from the side they move to
+    uint8_t *buf = draw_buf;
+    int32_t w = lv_area_get_width(area);
+    lv_area_t uncovered = *area;
+    if (dy < 0)
+    {
+        for (int32_t y = area->y1; y <= area->y2 + dy; y++)
+            memcpy(buf + y * BMPPITCH + area->x1, buf + (y - dy) * BMPPITCH + area->x1, w);
+        uncovered.y1 = area->y2 + dy + 1;
+    }
+    else
+    {
+        for (int32_t y = area->y2; y >= area->y1 + dy; y--)
+            memcpy(buf + y * BMPPITCH + area->x1, buf + (y - dy) * BMPPITCH + area->x1, w);
+        uncovered.y2 = area->y1 + dy - 1;
+    }
+    lv_obj_invalidate_area(screen, &uncovered);
+
+    if (double_buffered)
+    {
+        if (scrolled_pending)
+        {
+            scrolled.x1 = MIN(scrolled.x1, area->x1);
+            scrolled.y1 = MIN(scrolled.y1, area->y1);
+            scrolled.x2 = MAX(scrolled.x2, area->x2);
+            scrolled.y2 = MAX(scrolled.y2, area->y2);
+        }
+        else
+            scrolled = *area;
+        scrolled_pending = 1;
+    }
+}
+
 static void invalidate_owned(void)
 {
     if (lvgl_display != NULL && owned.x1 <= owned.x2 && owned.y1 <= owned.y2)
@@ -467,6 +518,20 @@ int lvgl_port_refresh(int check_overdraw)
     uint32_t t1 = (uint32_t)get_us_clock();
     port_stats.render_us += (t1 - t0) - (port_stats.flush_us - flush_us);
     uint8_t *real = bmp_vram_real();
+    if (scrolled_pending)
+    {
+        // flush_cb copied only the uncovered rows
+        if (double_buffered && real != NULL && (void *)real != draw_buf)
+        {
+            for (int32_t y = scrolled.y1; y <= scrolled.y2; y++)
+            {
+                uint32_t offset = y * BMPPITCH + scrolled.x1;
+                memcpy(real + offset, (uint8_t *)draw_buf + offset, lv_area_get_width(&scrolled));
+            }
+            port_stats.px += lv_area_get_size(&scrolled);
+        }
+        scrolled_pending = 0;
+    }
     if (check_overdraw && double_buffered && real != NULL && (void *)real != draw_buf
         && check_grid(real, draw_buf, 0))
         copy_whole_frame(real);

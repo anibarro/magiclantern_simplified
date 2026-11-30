@@ -579,6 +579,29 @@ static void layout_row(struct menu_row *row)
     set_width_if_changed(row->name, MAX(x - ROW_NAME_X, 0));
 }
 
+// A scroll step: the column moves by a few rows, so move what is
+// already drawn in the window and render only the rows uncovered
+// (lvgl_port_scroll_area()), instead of the whole window every step;
+// on EOS M that was ~25 ms per step for a full About page.
+static void scroll_set_y(void *obj, int32_t y)
+{
+    lv_obj_t *inner = obj;
+    lv_obj_t *box = lv_obj_get_parent(inner);
+    lv_display_t *disp = lv_obj_get_display(inner);
+    lv_obj_update_layout(inner); // anything pending, as usual
+    int32_t dy = y - lv_obj_get_y(inner);
+    if (dy == 0)
+        return;
+    lv_area_t window;
+    lv_obj_get_coords(box, &window);
+
+    lv_display_enable_invalidation(disp, false);
+    lv_obj_set_y(inner, y);
+    lv_obj_update_layout(inner); // moved, but nothing to redraw
+    lv_display_enable_invalidation(disp, true);
+    lvgl_port_scroll_area(window.x1, window.y1, window.x2, window.y2, dy);
+}
+
 // Scroll a column if it's taller than its window, view_h (whole lines):
 // an endless animation, set up again only when the text or sizes change.
 static void scroll_column(struct scroller *s, int32_t view_h, int32_t content_h)
@@ -591,7 +614,7 @@ static void scroll_column(struct scroller *s, int32_t view_h, int32_t content_h)
     s->view_h = view_h;
     s->extra_h = extra_h;
 
-    lv_anim_delete(s->inner, anim_set_y);
+    lv_anim_delete(s->inner, scroll_set_y);
     lv_obj_set_y(s->inner, 0); // new text starts at the top
     if (extra_h <= 0)
         return;
@@ -600,7 +623,7 @@ static void scroll_column(struct scroller *s, int32_t view_h, int32_t content_h)
     lv_anim_t a;
     lv_anim_init(&a);
     lv_anim_set_var(&a, s->inner);
-    lv_anim_set_exec_cb(&a, anim_set_y);
+    lv_anim_set_exec_cb(&a, scroll_set_y);
     lv_anim_set_values(&a, 0, -extra_h);
     lv_anim_set_delay(&a, HELP_HOLD_MS);
     lv_anim_set_duration(&a, scroll_ms);
@@ -615,7 +638,7 @@ static void scroll_column(struct scroller *s, int32_t view_h, int32_t content_h)
 // While hidden: no animation frames for it; it restarts when shown
 static void stop_scroll(struct scroller *s)
 {
-    lv_anim_delete(s->inner, anim_set_y);
+    lv_anim_delete(s->inner, scroll_set_y);
     s->changed = 1;
 }
 
@@ -972,8 +995,15 @@ static char *fmt_ms(char *buf, uint32_t us)
     return buf;
 }
 
+// which build wrote a log line, to compare ARM and Thumb timings
+#ifdef __thumb__
+#define INSTRUCTION_SET "thumb"
+#else
+#define INSTRUCTION_SET "arm"
+#endif
+
 // One line per menu session in STATS_LOG, e.g.
-// "12345 ms open, cpu 3.1%, init 0.0 (lut 0.0), heap 30000 / 65536, vram 4..., buf 0...:
+// "thumb, 12345 ms open, cpu 3.1%, init 0.0 (lut 0.0), heap 30000 / 65536, vram 4..., buf 0...:
 //  full 2 x 41.2 ms (max 60.1) 345600 px 10 fl, menu 1.0 render 30.1 flush 10.1; ..."
 // Times after the px count are averages per frame, parts of the first:
 // menu is ML's side (update functions, our widget updates).
@@ -993,8 +1023,8 @@ static void stats_write(uint32_t end_us)
     // No "%%": Canon's vsnprintf takes an argument for it, which
     // shifts all later ones (ML code passes a dummy 0 instead)
     int len = snprintf(line, sizeof(line),
-                       "%d ms open, cpu %d.%d%s, init %s (lut %s), heap %d / %d, l8 unhandled %d, unused draws %d, overdrawn %d, vram %x, buf %x:",
-                       (int)open_ms,
+                       "%s, %d ms open, cpu %d.%d%s, init %s (lut %s), heap %d / %d, l8 unhandled %d, unused draws %d, overdrawn %d, vram %x, buf %x:",
+                       INSTRUCTION_SET, (int)open_ms,
                        (int)(permille / 10), (int)(permille % 10), "%",
                        fmt_ms(t[0], stats.init_us), fmt_ms(t[1], stats.lut_us),
                        (int)stats.heap_peak, (int)stats.heap_total, (int)stats.l8_unhandled, (int)stats.unused_draws, (int)stats.overdrawn,

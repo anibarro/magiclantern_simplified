@@ -61,7 +61,8 @@ MODULE_CFLAGS += $(LVGL_CFLAGS) -ffunction-sections -fdata-sections
 # and armv5te supports interworking with ARM core code.
 # But no other module uses Thumb, and it needed core and TCC fixes
 # for ARMv5 interworking (see DESIGN.md, risk 2).  Works in qemu
-# (EOS M); off by default until tested on a physical cam.
+# (EOS M) and on a physical EOS M (2026-11-30); not yet tried on
+# Digic 4.  LVGL_UI_THUMB=n builds ARM.
 #
 # Thumb-1 code calls libgcc helpers (__gnu_thumb1_case_*, __aeabi_lmul
 # etc) that ML core doesn't export, so we link the Thumb libgcc
@@ -78,7 +79,7 @@ MODULE_CFLAGS += $(LVGL_CFLAGS) -ffunction-sections -fdata-sections
 # export, so the module would fail to load.  snprintf etc. come from
 # core, which is fine: only the dietlibc functions were the problem.
 # Check the module .dep after changing this.
-LVGL_UI_THUMB ?= n
+LVGL_UI_THUMB ?= y
 
 # In this Thumb multilib memcpy / strlen live in the -stub objects
 # (memcpy.o / strlen.o are the empty ARMv7 asm versions)

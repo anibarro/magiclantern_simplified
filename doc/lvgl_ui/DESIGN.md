@@ -1010,8 +1010,10 @@ The floor is LVGL's essential part, ~105 kB ARM (objects, styles,
 refresh, draw core, label, text, heap), more than all of classic's
 drawing code.  Getting to "no more than today" needs, roughly in order
 of gain:
-1. Thumb (5.1): -30 % of the module, ~-50 kB.  Works in qemu; needs a
-   cam test.
+1. Done: Thumb (5.1), the default since 2026-11-30: 165.4 -> 121.4 kB.
+   Works on the user's EOS M (About page, transparent mode, menu);
+   not yet tried on Digic 4.  The stats log line now starts with
+   "arm" or "thumb", to compare timings.
 2. The move into core, then removing classic's drawing code (menu
    drawing ~7 kB, then the info bars / notify / console ~25 kB once
    they are LVGL screens too) and the RBF engine (~5 kB) with its last
@@ -1030,6 +1032,17 @@ module.c fills it for the About and the technical info page.  lvgl_ui
 shows the body in a window that scrolls up and down like the help text
 (one shared scroller), the footer at the bottom.  Pages without text
 (file_man) still go to classic.
+
+The About page scrolled at a few frames per second on EOS M (user,
+2026-11-30; anim frames 28 ms average, up to 237 ms): each scroll step
+moved the text label, so LVGL rendered the whole window again, ~200k
+pixels of anti-aliased text.  Now a step moves the pixels already
+drawn (`lvgl_port_scroll_area()`, a row copy) and LVGL renders only
+the rows uncovered: the label is moved with invalidation off
+(`lv_display_enable_invalidation()`, public API).  Double buffered, the
+moved window is copied to the visible buffer after rendering.  The help
+text uses the same scroller.  Host frames are identical to full
+rendering.
 
 **LiveView transparent mode** (ISO, WB etc. with LiveView behind).
 Classic clears the screen to transparent, draws the histogram, the
@@ -1065,7 +1078,8 @@ icon; and other tasks draw too while it lasts (zebras, peaking:
    24 px font re-flows to 8 rows.  Still open: choosing the font per
    cam (the module can't see `CONFIG_LOW_RESOLUTION_DISPLAY`; the core
    would have to tell it, e.g. in `menu_view_state`).
-4. Done: memory cuts to 165 kB (8.9).  Next: Thumb on a cam.
+4. Done: memory cuts to 165 kB ARM / 121 kB Thumb (8.9), Thumb the
+   default.
 5. Done, untested on a cam: module About pages and LiveView transparent
    mode (8.9).  Customize mode, junkie menu, help browser: each adds
    module code while classic's stays in core, so worth doing together
