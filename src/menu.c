@@ -4035,15 +4035,13 @@ show_vscroll(struct menu * parent){
     }
 }
 
+// Menu state to settle before a frame is drawn, by classic or by a
+// renderer: rebuilt My Menu / Modified, the selected tab, never an empty
+// menu, the submenu still there, advanced entries shown or not.
+// Returns the open submenu, or NULL.
 static EXCLUDES(menu_sem)
-void menus_display(
-    struct menu *       menu,
-    int         orig_x,
-    int         y
-)
+struct menu * menu_prepare_view()
 {
-    g_submenu_width = 720;
-
     if (duplicate_check_dirty)
         check_duplicate_entries();
 
@@ -4072,8 +4070,21 @@ void menus_display(
             edit_mode = 1;
         }
     }
-    
+
     advanced_mode = submenu ? submenu->advanced : 1;
+    return submenu;
+}
+
+static EXCLUDES(menu_sem)
+void menus_display(
+    struct menu *       menu,
+    int         orig_x,
+    int         y
+)
+{
+    g_submenu_width = 720;
+
+    struct menu * submenu = menu_prepare_view();
 
     if (junkie_mode) junkie_sync_selection();
     
@@ -4824,6 +4835,9 @@ static int menu_renderer_draws_frame(int drew_last)
         goto out;
     if (beta_should_warn())
         goto out;
+    // what menus_display() settles for classic, e.g. never showing an
+    // empty menu (EOS M opened on Audio, all hidden in photo mode)
+    menu_prepare_view();
     drew = menu_renderer->redraw(!drew_last) == 0;
 out:
     menu_renderer_drew_last = drew;
