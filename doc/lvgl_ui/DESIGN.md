@@ -1210,6 +1210,28 @@ step 10.3 ms, was 17.7 (others again ~40% of the wall time); labels
 61% of rendering, were 80%.  Key presses changed twice the pixels
 of the last run, ~0.29 us of our time per pixel, was ~0.31.
 
+**First Digic 8 cam: M50** (2026-11-30).  Built from a local branch,
+`lvgl_ui-m50` (m50-platform with lvgl_ui merged: this branch's M50
+port lacks m50-platform's start-up fixes and still has the ROM backup
+that hangs it); M50 build gate and ROM check pass.  Two core fixes,
+both on lvgl_ui:
+- TCC read `s1->plt->sh_addr` for every `R_ARM_THM_CALL`, with
+  `s1->plt` always NULL when loading modules: address 0x2C.  Readable
+  on Digic 4/5 (MPU), a data abort on Digic 7/8, where Canon leaves VA
+  0x0000-0x0FFF unmapped (M50 ROM0 MMU table).  Only Thumb module code
+  has these relocations, so on the M50 the module task died in
+  `tcc_relocate()`: no module loaded, empty Modules menu.  Found with a
+  load log (test branch only).
+- Renderer animation frames now set `ml_refresh_display_needed` on
+  `FEATURE_VRAM_RGBA` cams, as menu redraws do; else scrolling showed
+  only at the next redraw.
+The menu works on a physical M50 (Thumb module, single buffered path,
+ARMv7): key press 3.5-5 ms, scroll step 3.9 ms, first open 109 ms
+(EOS M: ~36, ~15, ~550).  Same problems as classic there, both M50
+platform issues: Canon's UI flashes every ~2 s (`CONFIG_MENU_TIMEOUT_FIX`
+re-requests Canon's dialog, which redraws into the RGBA layer ML shares
+with it), and LiveView adjust mode doesn't work properly.
+
 qemu EOS M stopped opening ML's menu on 2026-11-30 (classic too, and
 with the module of an earlier passing run): ML's module loading waits
 on a Canon memory allocation (srm) that never returns.  Not a code
