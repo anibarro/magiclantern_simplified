@@ -23,6 +23,7 @@
 #include "lvgl.h"
 #include "lvgl_port.h"
 #include "lvgl_font.h"
+#include "lvgl_prof.h"
 
 // Layout, for the 720x480 ML screen.  Heights follow the font's line
 // height (layout_init()), so a bigger font (e.g. for a 320x240 class
@@ -881,7 +882,9 @@ static int update_rows(struct menu_view_state *state)
         if (i++ < first)
             continue;
 
+        PROF_START(PROF_INFO);
         menu_get_entry_display_info(e, &info);
+        PROF_END(PROF_INFO);
         // (in transparent mode classic doesn't custom draw either)
         if (info.custom_drawing == CUSTOM_DRAW_THIS_MENU && !lv)
         {
@@ -1005,7 +1008,7 @@ static char *fmt_ms(char *buf, uint32_t us)
 static void stats_write(uint32_t end_us)
 {
     static const char *names[STATS_KINDS] = { "full", "update", "anim" };
-    static char line[640];
+    static char line[900];
     static char t[5][16];
     uint32_t open_ms = MAX((end_us - stats.open_us) / 1000, 1);
     uint32_t busy_us = 0;
@@ -1038,6 +1041,9 @@ static void stats_write(uint32_t end_us)
                         fmt_ms(t[3], stats.render_us[k] / n), fmt_ms(t[4], stats.flush_us[k] / n));
         len = MIN(len, (int)sizeof(line) - 1);
     }
+#ifdef LVGL_UI_PROFILE
+    len += lvgl_prof_format(line + len, sizeof(line) - len);
+#endif
     len += snprintf(line + len, sizeof(line) - len, "\n");
     len = MIN(len, (int)sizeof(line) - 1);
 

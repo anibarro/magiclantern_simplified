@@ -53,6 +53,18 @@ LVGL_UI_UNUSED_DRAWS = lv_draw_sw_box_shadow lv_draw_sw_image lv_draw_sw_arc \
                        lv_fs_init lv_image_decoder_init lv_bin_decoder_init
 LVGL_UI_WRAPS = $(patsubst %,--wrap=%,$(LVGL_UI_UNUSED_DRAWS))
 
+# Profiling build: where the render time goes, in the stats log (see
+# lvgl_prof.c).  Off by default: it times every draw call.
+LVGL_UI_PROFILE ?= n
+LVGL_UI_PROFILED = lv_draw_sw_fill lv_draw_sw_border lv_draw_sw_label \
+                   lv_draw_sw_blend lvgl_port_l8_blend \
+                   lv_font_get_bitmap_fmt_txt lv_obj_update_layout
+ifeq ($(LVGL_UI_PROFILE),y)
+    MODULE_CFLAGS += -DLVGL_UI_PROFILE
+    LVGL_UI_OBJS += $(BUILD_DIR)/lvgl_prof.o
+    LVGL_UI_WRAPS += $(patsubst %,--wrap=%,$(LVGL_UI_PROFILED))
+endif
+
 LVGL_CFLAGS = -DLV_CONF_INCLUDE_SIMPLE -I$(LVGL_DIR)
 MODULE_CFLAGS += $(LVGL_CFLAGS) -ffunction-sections -fdata-sections
 

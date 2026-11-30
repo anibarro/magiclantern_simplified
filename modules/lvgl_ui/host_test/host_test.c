@@ -938,7 +938,7 @@ int main(int argc, char **argv)
     }
     else
     {
-        char line[400];
+        char line[1200];
         while (fgets(line, sizeof(line), log))
         {
             printf("log: %s", line);

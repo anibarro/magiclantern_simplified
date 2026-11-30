@@ -1084,6 +1084,29 @@ icon; and other tasks draw too while it lasts (zebras, peaking:
   undone, the full menu comes back after.  Needs a cam test: qemu has
   no LiveView.
 
+**Classic stays as the fallback** (user, 2026-11-30): with LVGL as a
+boot-loaded module, removing classic's drawing code would save only
+~12-15 kB of core (measured: of menu.o's 42.7 kB, ~30 kB is the model,
+keys and editing the renderer uses), and classic is what keeps ML
+usable when modules don't load.  So the LVGL UI stays a module.
+
+**Render speed.**  Full redraws take ~200 ms of render on EOS M (0.3 ms
+on the host); per pixel 0.47-0.6 us, against 0.30 us for the old RGB565
+build into a malloc'd buffer, so the BMP memory costs ~1.5x but LVGL
+itself is slow on this CPU.  `LVGL_UI_PROFILE=y` (lvgl_prof.c) wraps
+LVGL's fill / border / label draws, the pixel blend, our palette
+blend hook, glyph decoding and layout at link time and appends their
+call counts and times to the stats log line.  Host (one test run):
+labels 109 ms inclusive, blending 77 ms of which our palette hook 50,
+glyph decoding 32, fills 35, layout 20.  Faster rendering would make
+scrolling smooth and could let the 40 kB pool be freed while the menu
+is closed (init now ~190 ms per open on EOS M).
+
+qemu EOS M stopped opening ML's menu on 2026-11-30 (classic too, and
+with the module of an earlier passing run): ML's module loading waits
+on a Canon memory allocation (srm) that never returns.  Not a code
+problem; not investigated further.
+
 ### 8.7 Next steps, in order, each reporting its memory cost
 
 1. Done: L8 is the only path, `LV_MEM_SIZE` 40 kB (64 kB in the 64 bit host test).
