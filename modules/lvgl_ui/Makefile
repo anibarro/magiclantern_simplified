@@ -29,6 +29,7 @@ LVGL_UI_FONT_OBJS = $(patsubst %,$(BUILD_DIR)/ml_font_sans_%.o,$(LVGL_UI_FONT_SI
 LVGL_UI_OBJS = $(BUILD_DIR)/lvgl_menu.o \
                $(BUILD_DIR)/lvgl_port.o \
                $(BUILD_DIR)/lvgl_font.o \
+               $(BUILD_DIR)/lvgl_trim.o \
                $(LVGL_UI_FONT_OBJS) \
                $(LVGL_OBJS)
 
@@ -43,6 +44,14 @@ MODULE_OBJS = $(BUILD_DIR)/lvgl_ui_gc.o
 
 LVGL_UI_GC_ROOTS = -u __module_info_$(MODULE_NAME) \
                    -u __module_strings_$(MODULE_NAME)
+
+# Draw types our UI never uses: their calls go to stubs in lvgl_trim.c,
+# so the gc link drops LVGL's code for them (~30 kB, see lvgl_trim.c)
+LVGL_UI_UNUSED_DRAWS = lv_draw_sw_box_shadow lv_draw_sw_image lv_draw_sw_arc \
+                       lv_draw_line_iterate lv_draw_sw_blur lv_draw_sw_triangle \
+                       lv_draw_sw_layer lv_draw_sw_mask_rect lv_draw_sw_line \
+                       lv_fs_init lv_image_decoder_init lv_bin_decoder_init
+LVGL_UI_WRAPS = $(patsubst %,--wrap=%,$(LVGL_UI_UNUSED_DRAWS))
 
 LVGL_CFLAGS = -DLV_CONF_INCLUDE_SIMPLE -I$(LVGL_DIR)
 MODULE_CFLAGS += $(LVGL_CFLAGS) -ffunction-sections -fdata-sections
@@ -110,6 +119,9 @@ $(LVGL_UI_FONT_OBJS): $(BUILD_DIR)/ml_font_sans_%.o: $(BUILD_DIR)/ml_font_sans_%
 
 $(LVGL_UI_OBJS): $(BUILD_DIR)/module_strings.h | $(BUILD_DIR)
 
+# all of LVGL is configured by lv_conf.h, which no .d file lists for it
+$(LVGL_OBJS) $(LVGL_UI_OBJS): lv_conf.h
+
 # libgcc objects carry ARM EHABI unwind tables (.ARM.exidx / .extab).
 # ML has no unwinder, and the module loader (TCC, built without
 # TCC_ARM_EABI) can't load these sections, so drop them.  Only the
@@ -119,6 +131,6 @@ $(LVGL_UI_LIBC_OBJS): | $(BUILD_DIR)
 	cd $(BUILD_DIR)/libc && $(AR) x $(LVGL_UI_LIBC_A) $(LVGL_UI_LIBC_MEMBERS)
 
 $(BUILD_DIR)/lvgl_ui_gc.o: $(LVGL_UI_OBJS) $(LVGL_UI_LIBS) | $(BUILD_DIR)
-	$(LD) -r --gc-sections $(LVGL_UI_GC_ROOTS) -o $@ $(LVGL_UI_OBJS) $(LVGL_UI_LIBS)
+	$(LD) -r --gc-sections $(LVGL_UI_GC_ROOTS) $(LVGL_UI_WRAPS) -o $@ $(LVGL_UI_OBJS) $(LVGL_UI_LIBS)
 	$(OBJCOPY) --remove-section=.ARM.exidx* --remove-section=.rel.ARM.exidx* \
 	           --remove-section=.ARM.extab* --remove-section=.rel.ARM.extab* $@

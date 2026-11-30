@@ -28,10 +28,21 @@ TTFS = $(TTF_DIR)/Montserrat-Medium.ttf $(TTF_DIR)/DejaVuSans.ttf        $(TTF_D
 FONT_OBJS = $(patsubst %,$(BUILD)/ml_font_sans_%.o,$(FONT_SIZES))
 
 OBJS = $(BUILD)/host_test.o $(BUILD)/lvgl_menu.o $(BUILD)/lvgl_port.o \
-       $(BUILD)/lvgl_font.o $(FONT_OBJS) $(LVGL_OBJS)
+       $(BUILD)/lvgl_font.o $(BUILD)/lvgl_trim.o $(FONT_OBJS) $(LVGL_OBJS)
+
+# the same draw types cut as in ../Makefile, so the test sees if one is used
+UNUSED_DRAWS = lv_draw_sw_box_shadow lv_draw_sw_image lv_draw_sw_arc \
+               lv_draw_line_iterate lv_draw_sw_blur lv_draw_sw_triangle \
+               lv_draw_sw_layer lv_draw_sw_mask_rect lv_draw_sw_line \
+               lv_fs_init lv_image_decoder_init lv_bin_decoder_init
+WRAPS = $(patsubst %,-Wl$(comma)--wrap=%,$(UNUSED_DRAWS))
+comma = ,
 
 $(BUILD)/host_test: $(OBJS)
-	$(HOST_CC) -o $@ $^
+	$(HOST_CC) -o $@ $^ $(WRAPS)
+
+# all of LVGL is configured by lv_conf.h, which no .d file lists for it
+$(OBJS): ../lv_conf.h
 
 $(FONT_OBJS:.o=.c): $(BUILD)/ml_font_sans_%.c: ../fonts/ttf_font.py $(TTFS)
 	@mkdir -p $(dir $@)

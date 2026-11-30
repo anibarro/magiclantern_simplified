@@ -234,6 +234,11 @@ int lvgl_port_l8_blend(void *arg)
     return LV_RESULT_OK;
 }
 
+void lvgl_port_count_unused_draw(void)
+{
+    port_stats.unused_draws++;
+}
+
 int lvgl_port_l8_unhandled(void)
 {
     port_stats.l8_unhandled++;

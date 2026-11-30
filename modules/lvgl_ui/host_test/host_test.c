@@ -825,7 +825,16 @@ int main(int argc, char **argv)
     {
         char line[400];
         while (fgets(line, sizeof(line), log))
+        {
             printf("log: %s", line);
+            // the draw types cut out of the module (lvgl_trim.c) and
+            // blends outside palette space must never be needed
+            if (!strstr(line, "unused draws 0,") || !strstr(line, "l8 unhandled 0,"))
+            {
+                printf("FAIL: a cut draw type or an unhandled blend was used\n");
+                failures++;
+            }
+        }
         fclose(log);
     }
 

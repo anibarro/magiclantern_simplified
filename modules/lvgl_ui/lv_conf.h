@@ -112,12 +112,8 @@
 #define LV_USE_FONT_PLACEHOLDER 1
 #define LV_USE_FONT_COMPRESSED  0
 
-/* Themes.  Default theme gives the modern look; dark variant
- * because ML is used outdoors at night as much as in daylight. */
-#define LV_USE_THEME_DEFAULT        1
-#define LV_THEME_DEFAULT_DARK       1
-#define LV_THEME_DEFAULT_GROW       0
-#define LV_THEME_DEFAULT_TRANSITION_TIME 0
+/* Themes: none, lvgl_menu.c styles every object itself (5 kB saved) */
+#define LV_USE_THEME_DEFAULT        0
 #define LV_USE_THEME_SIMPLE         0
 #define LV_USE_THEME_MONO           0
 

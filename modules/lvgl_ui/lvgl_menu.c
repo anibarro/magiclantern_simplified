@@ -137,6 +137,7 @@ static struct
     uint32_t heap_peak;      // LVGL heap, peak use since init
     uint32_t heap_total;
     uint32_t l8_unhandled;   // blends not in palette space, should be 0
+    uint32_t unused_draws;   // draw types cut out (lvgl_trim.c) reached, should be 0
     uint32_t overdrawn;      // redraws that found others' pixels over ours
     uint32_t buf_addr;       // draw buffer and BMP VRAM, to see
     uint32_t vram_addr;      // if they are cacheable
@@ -707,6 +708,7 @@ static void stats_add(int kind, uint32_t t0_us)
     stats.flush_us[kind] += port.flush_us;
     stats.lut_us += port.lut_us;
     stats.l8_unhandled += port.l8_unhandled;
+    stats.unused_draws += port.unused_draws;
     stats.overdrawn += port.overdrawn;
 }
 
@@ -739,11 +741,11 @@ static void stats_write(uint32_t end_us)
     // No "%%": Canon's vsnprintf takes an argument for it, which
     // shifts all later ones (ML code passes a dummy 0 instead)
     int len = snprintf(line, sizeof(line),
-                       "%d ms open, cpu %d.%d%s, init %s (lut %s), heap %d / %d, l8 unhandled %d, overdrawn %d, vram %x, buf %x:",
+                       "%d ms open, cpu %d.%d%s, init %s (lut %s), heap %d / %d, l8 unhandled %d, unused draws %d, overdrawn %d, vram %x, buf %x:",
                        (int)open_ms,
                        (int)(permille / 10), (int)(permille % 10), "%",
                        fmt_ms(t[0], stats.init_us), fmt_ms(t[1], stats.lut_us),
-                       (int)stats.heap_peak, (int)stats.heap_total, (int)stats.l8_unhandled, (int)stats.overdrawn,
+                       (int)stats.heap_peak, (int)stats.heap_total, (int)stats.l8_unhandled, (int)stats.unused_draws, (int)stats.overdrawn,
                        (int)stats.vram_addr, (int)stats.buf_addr);
     // libc snprintf returns the untruncated length; keep within line
     len = MIN(len, (int)sizeof(line) - 1);

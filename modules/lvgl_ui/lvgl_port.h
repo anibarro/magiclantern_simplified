@@ -65,9 +65,13 @@ struct lvgl_port_stats
     uint32_t flush_us;  // copying finished areas to the screen
     uint32_t lut_us;    // palette tables init, once
     uint32_t l8_unhandled; // blends not done in palette space, should be 0
+    uint32_t unused_draws; // draw types cut out (lvgl_trim.c) reached, should be 0
     uint32_t overdrawn; // others drew over the visible screen, whole frame copied
 };
 void lvgl_port_take_stats(struct lvgl_port_stats *stats);
+
+// A draw type cut out of the module was reached (lvgl_trim.c)
+void lvgl_port_count_unused_draw(void);
 
 // For the stats log: LVGL heap (LV_MEM_SIZE pool) peak use since
 // init and its size, in bytes; where LVGL draws (cacheable?)
