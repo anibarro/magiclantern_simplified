@@ -1056,6 +1056,24 @@ Where it stands against classic (Digic 4 / 5, ARM):
 | heap | - | 40 kB pool, from the first menu open on |
 | net | - | about +160 kB |
 
+**Update (2026-11-30, Thumb build, measured):** core +5.1 kB for this
+branch's core changes (EOS M 536.5 -> 541.6 kB, 6D 561.9 -> 567.0 kB,
+built at the branch point 142472e95 and now); module 117 kB code,
+1 kB data, 12 kB bss; 40 kB pool (peak ~26 kB); 47 kB RBF freed.  Net
+about +130 kB.
+
+**Hidden cost, fixed:** ML's TCC loader reserves 10 kB more per
+section with relocations (`tcc/tccrun.c`, `tcc_relocate()`: `offset
++= extra_ram + 10240`, a FIXME from a module that overflowed), and
+module.c mallocs it all at once, which ML's allocator (> 2 MB) takes
+from shoot memory.  The gc link left one section per function: 552
+relocated sections, ~5.5 MB.  A second partial link
+(`merge_sections.ld`) merges them into .text / .rodata / .data / .bss:
+4 relocated sections, ~40 kB; the same relocations (2499, same types),
+imports and symbols, +71 bytes alignment.  Probably also why the qemu
+EOS M waited on a shoot memory allocation (below).  Not yet confirmed
+on a cam (ML's Debug > Free Memory would show it).
+
 The floor is LVGL's essential part, ~105 kB ARM (objects, styles,
 refresh, draw core, label, text, heap), more than all of classic's
 drawing code.  Getting to "no more than today" needs, roughly in order

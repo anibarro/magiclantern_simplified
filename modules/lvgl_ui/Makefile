@@ -40,6 +40,10 @@ LVGL_UI_OBJS = $(BUILD_DIR)/lvgl_menu.o \
 # per function / object, hence the extra CFLAGS.
 #
 # Without this, the module is about 360 kB of code, see DESIGN.md.
+#
+# Then a second partial link merges those sections again
+# (merge_sections.ld): ML's TCC loader reserves 10 kB per section with
+# relocations, ~5.5 MB for ~550 of them.
 MODULE_OBJS = $(BUILD_DIR)/lvgl_ui_gc.o
 
 LVGL_UI_GC_ROOTS = -u __module_info_$(MODULE_NAME) \
@@ -167,7 +171,9 @@ $(LVGL_UI_LIBC_OBJS): | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)/libc
 	cd $(BUILD_DIR)/libc && $(AR) x $(LVGL_UI_LIBC_A) $(LVGL_UI_LIBC_MEMBERS)
 
-$(BUILD_DIR)/lvgl_ui_gc.o: $(LVGL_UI_OBJS) $(LVGL_UI_LIBS) | $(BUILD_DIR)
-	$(LD) -r --gc-sections $(LVGL_UI_GC_ROOTS) $(LVGL_UI_WRAPS) -o $@ $(LVGL_UI_OBJS) $(LVGL_UI_LIBS)
+$(BUILD_DIR)/lvgl_ui_gc.o: $(LVGL_UI_OBJS) $(LVGL_UI_LIBS) merge_sections.ld | $(BUILD_DIR)
+	$(LD) -r --gc-sections $(LVGL_UI_GC_ROOTS) $(LVGL_UI_WRAPS) -o $@.gc $(LVGL_UI_OBJS) $(LVGL_UI_LIBS)
 	$(OBJCOPY) --remove-section=.ARM.exidx* --remove-section=.rel.ARM.exidx* \
-	           --remove-section=.ARM.extab* --remove-section=.rel.ARM.extab* $@
+	           --remove-section=.ARM.extab* --remove-section=.rel.ARM.extab* $@.gc
+	$(LD) -r -T merge_sections.ld -o $@ $@.gc
+	rm $@.gc
