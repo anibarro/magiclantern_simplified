@@ -1071,8 +1071,13 @@ relocated sections, ~5.5 MB.  A second partial link
 (`merge_sections.ld`) merges them into .text / .rodata / .data / .bss:
 4 relocated sections, ~40 kB; the same relocations (2499, same types),
 imports and symbols, +71 bytes alignment.  Probably also why the qemu
-EOS M waited on a shoot memory allocation (below).  Not yet confirmed
-on a cam (ML's Debug > Free Memory would show it).
+EOS M waited on a shoot memory allocation (below).  Confirmed on the
+6D (Debug > Free Memory): with the merged module, shoot_malloc 32 MB,
+0 used, shoot total 83 MB; the old module used extra shoot memory
+(user, same screen).  Other modules don't have the problem: they have
+3-5 relocated sections, and TCC loads all modules into one state,
+merging sections of the same name, so they share a handful.  One
+`.mo` for all cams, so every cam gets the fix with the module.
 
 The floor is LVGL's essential part, ~105 kB ARM (objects, styles,
 refresh, draw core, label, text, heap), more than all of classic's
