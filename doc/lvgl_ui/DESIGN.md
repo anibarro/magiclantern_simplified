@@ -845,13 +845,12 @@ patch or our own draw unit.  The font goes with the RBF font driver
 (8.7 step 2).
 
 **Screens still drawn by classic** (the renderer declines them, so the
-classic code in menu.c stays for now): LiveView transparent mode, the
-small one-entry overlay over LiveView when SET is pressed on an entry
-with `EM_SHOW_LIVEVIEW` (ISO, shutter, WB...), or Zoom-In in the menu,
-or from focus.c; customize mode; the junkie menu; the help browser;
-the first-run warning; menus with `CUSTOM_DRAW_THIS_MENU` (e.g.
-file_man); HDMI / RCA output and the upside-down menu (classic scales
-or flips its frame).
+classic code in menu.c stays for now): customize mode; the junkie
+menu; the help browser; the first-run warning; menus with
+`CUSTOM_DRAW_THIS_MENU` that give no text page (e.g. file_man); HDMI /
+RCA output and the upside-down menu (classic scales or flips its
+frame).  LiveView transparent mode and module About pages moved to the
+renderer on 2026-11-30 (8.9).
 
 **Fixed after the first L8 cam use (2026-11-29):**
 - The row indicator was yellow for entries with an advice warning
@@ -957,35 +956,118 @@ FONT_MED_LARGE, FONT_LARGE) with LVGL fonts, for all of ML's text.
   28, 32) and the 21 kB stock Montserrat 20 the menu carried.
 - The palette table (RGB444 -> index) is now filled lazily, per colour
   used: building all of it took 200-300 ms on EOS M at first menu open.
-- Not yet: the two monospaced terminal fonts (FONT_SMALL = term12,
-  FONT_MONO_20, 7 kB of RBF) stay RBF: the only monospaced font in
-  LVGL's tree is unscii (a pixel font).  A monospaced TrueType font
-  (e.g. DejaVu Sans Mono) would have to be added, and ttf_font.py can
-  make it.  Latin-1 shows '?' (ML's strings are ASCII; adding it would
-  cost ~60 % more per font).
+- The two monospaced terminal fonts (FONT_SMALL = term12,
+  FONT_MONO_20) stay RBF, decided 2026-11-30: they are small (term12
+  1.8 kB, term20 5.4 kB in RAM), and the only monospaced font in
+  LVGL's tree, unscii-8, is an 8 px pixel font: at 20 px it scales by
+  2.5, blocky, and would save at most ~1.5 kB on term20, nothing on
+  term12.  Worth redoing only when RBF goes entirely (then rbf_font.c
+  goes too, ~4 kB); a monospaced TrueType font (e.g. DejaVu Sans Mono)
+  would have to be added for that, ttf_font.py can make it.
+- Latin-1 shows '?' (ML's strings are ASCII; adding it would cost
+  ~60 % more per font).
+
+### 8.9 Memory cuts, About pages, transparent mode (2026-11-30)
+
+Module size (ARM, gc'd object, text + data + bss):
+
+| step | kB | |
+|---|---|---|
+| fonts from TrueType (8.8) | 227.6 | |
+| draw types we never use cut (`lvgl_trim.c`) | 196.2 | -31 |
+| image decoders, file system, default theme cut | 169.2 | -27 |
+| flex layout replaced by placing by hand | 163.4 | -6 |
+| About pages, transparent mode added | 165.4 | +2 |
+
+- `lvgl_trim.c`: LVGL's SW renderer calls every draw task type from one
+  switch, so the linker kept shadows, images, arcs, lines, blur,
+  triangles, layers and mask rectangles.  The module link wraps them
+  (`--wrap`) to stubs that count calls ("unused draws" in the stats
+  log; the host test fails if one is reached).  The same for
+  `lv_fs_init()` / `lv_image_decoder_init()` / `lv_bin_decoder_init()`,
+  which `lv_init()` calls even with no images.  No LVGL patch.
+  `lv_deinit()` would trip over the missing caches; we never call it.
+- Theme off: lvgl_menu.c styles every object itself.
+- No flex: each part has a fixed size or one LVGL computes for its text;
+  one `lv_obj_update_layout()` after the texts change, then plain
+  arithmetic (tabs spread evenly, row parts from the right, the name
+  taking the rest).  Host frames identical.
+- LVGL objects now depend on lv_conf.h in both Makefiles (they were not
+  rebuilt on a config change; the first theme-off build still had it).
+- Kept: rounded corners.  `LV_DRAW_SW_COMPLEX 0` would save only the
+  3.2 kB of masks still linked, and square everything.
+
+Where it stands against classic (Digic 4 / 5, ARM):
+
+| | classic | LVGL now |
+|---|---|---|
+| UI code + const | ~55 kB (8.1; ~7 kB of it menu drawing) | classic's, plus the module's 165 kB |
+| fonts in RAM | 55 kB RBF | 20 kB in the module + 7 kB RBF (term12 / 20); 47 kB RBF freed |
+| heap | - | 40 kB pool, from the first menu open on |
+| net | - | about +160 kB |
+
+The floor is LVGL's essential part, ~105 kB ARM (objects, styles,
+refresh, draw core, label, text, heap), more than all of classic's
+drawing code.  Getting to "no more than today" needs, roughly in order
+of gain:
+1. Thumb (5.1): -30 % of the module, ~-50 kB.  Works in qemu; needs a
+   cam test.
+2. The move into core, then removing classic's drawing code (menu
+   drawing ~7 kB, then the info bars / notify / console ~25 kB once
+   they are LVGL screens too) and the RBF engine (~5 kB) with its last
+   two fonts.
+3. The pool: 25 kB peak on EOS M in a 40 kB pool.  Smaller costs
+   margin (TLSF overhead); freeing it on menu close needs LVGL torn
+   down and rebuilt (`lv_deinit()`, so the trimmed caches must be
+   handled), trading ~3 ms per open for 40 kB while closed.
+With 1-3 the total comes to roughly today's.
+
+**Module About pages** (user report: the description overflowed into
+the key / value lines; classic drew it with RBF metrics).  Core gives
+renderers whole pages as text: `struct menu_text_page` (title, body,
+footer) in `menu_display_info.page`, with `CUSTOM_DRAW_THIS_MENU`.
+module.c fills it for the About and the technical info page.  lvgl_ui
+shows the body in a window that scrolls up and down like the help text
+(one shared scroller), the footer at the bottom.  Pages without text
+(file_man) still go to classic.
+
+**LiveView transparent mode** (ISO, WB etc. with LiveView behind).
+Classic clears the screen to transparent, draws the histogram, the
+selected entry, its warning at y 425, then ML's info bars and the Q
+icon; and other tasks draw too while it lasts (zebras, peaking:
+`menu_active_but_hidden()`).  Now:
+- Core (`menu_renderer_draws_frame()`): the renderer is no longer
+  skipped in this mode.  Core draws the histogram before it and the
+  bars and Q icon after it, as classic does (shared helpers
+  `menu_lv_draw_histogram()` / `menu_lv_draw_bars()`), straight to the
+  visible buffer.
+- lvgl_ui: the screen is transparent (palette index 0, `THEME_CLEAR`),
+  no tabs or help bar; the selected entry is a card at its place in
+  the list, its warning in a box right below.
+- Port: "foreign rows" (audio meters) became an owned area,
+  `lvgl_port_set_owned_area()`.  Only it is checked for overdraw and
+  restored; in this mode it is just the card, so the histogram and
+  overlays elsewhere are left alone.  On Digic 6+ an overdraw now
+  redraws only the owned area, not the whole screen.
+- Checked: nothing else uses Canon's idle BMP buffer while the menu is
+  open in LiveView (flexinfo only in its developer editor, shoot.c only
+  for the photo mode info screen).
+- Host test: drawing outside the card stays, drawing over it is
+  undone, the full menu comes back after.  Needs a cam test: qemu has
+  no LiveView.
 
 ### 8.7 Next steps, in order, each reporting its memory cost
 
 1. Done: L8 is the only path, `LV_MEM_SIZE` 40 kB (64 kB in the 64 bit host test).
-2. Done: ML's text in LVGL fonts (8.8), but the two monospaced fonts.
+2. Done: ML's text in LVGL fonts (8.8); the two monospaced fonts stay
+   RBF (8.8, too small to gain from).
 3. Done: layout from the font's line height (`layout_init()`); a
    24 px font re-flows to 8 rows.  Still open: choosing the font per
    cam (the module can't see `CONFIG_LOW_RESOLUTION_DISPLAY`; the core
    would have to tell it, e.g. in `menu_view_state`).
-4. Monospaced fonts (FONT_SMALL, FONT_MONO_20): needs a monospaced
-   TrueType font added to the build (none in LVGL's tree but unscii);
-   ttf_font.py can make it.  Waiting for a decision on adding one.
-5. Screens still drawn by classic.  LiveView transparent mode first,
-   but it needs a design, not just drawing: classic clears the screen
-   to transparent and, every few redraws, draws the histogram /
-   waveform into the same buffer (`draw_histogram_and_waveform()`).
-   With LVGL keeping its frame in the idle buffer and copying changes,
-   that core drawing would land in the visible buffer and be seen as
-   overdraw (whole frame copied over it), or, drawn into the idle
-   buffer, corrupt LVGL's frame.  Options: give those overlays a
-   foreign area like the audio meters, or let core draw them after the
-   renderer's copy.  Needs LiveView, so a cam test (qemu EOS M has no
-   LiveView).  Customize mode, junkie menu, help browser: each adds
+4. Done: memory cuts to 165 kB (8.9).  Next: Thumb on a cam.
+5. Done, untested on a cam: module About pages and LiveView transparent
+   mode (8.9).  Customize mode, junkie menu, help browser: each adds
    module code while classic's stays in core, so worth doing together
    with the move into core, when classic's drawing code can go.
 6. Then plan the move into core (`CONFIG_LVGL_UI`, per cam), the
