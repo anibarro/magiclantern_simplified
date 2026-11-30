@@ -1236,9 +1236,10 @@ with it), and LiveView adjust mode doesn't work properly.
 free).  Built from lvgl_ui as is; works well on a physical 6D, "much
 smoother than on the EOS M" (user).  Two sessions: key press 29-31 ms
 (~90k px), scroll step 11-12.5 ms (70-82k px), first open 273-343 ms;
-~0.15 us per pixel, half the EOS M's ~0.30.  Not measured why; the 6D
-has an optical viewfinder, so likely no LiveView tasks taking CPU
-(EOS M: ~40% of our frame time, above).
+~0.15 us per pixel, half the EOS M's ~0.30, also in movie LiveView
+(as the EOS M runs).  Not explained yet: the profiling build's bench
+and "others in our frames" would show whether it's the CPU / memory
+or less time taken by Canon's LiveView tasks.
 
 qemu EOS M stopped opening ML's menu on 2026-11-30 (classic too, and
 with the module of an earlier passing run): ML's module loading waits
