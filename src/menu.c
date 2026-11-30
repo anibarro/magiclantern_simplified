@@ -4896,6 +4896,12 @@ static void menu_renderer_animate()
                       !menu_redraw_blocked &&
                       DISPLAY_IS_ON;
     menu_renderer_next_ms = can_animate ? menu_renderer->animate() : 0;
+#ifdef FEATURE_VRAM_RGBA
+    // As after a redraw (menu_redraw_do()): the frame is in ML's indexed
+    // buffer, refresh_yuv_from_rgb_task() shows it
+    if (can_animate)
+        ml_refresh_display_needed = 1;
+#endif
 }
 
 void menu_get_view_state(struct menu_view_state *state)
