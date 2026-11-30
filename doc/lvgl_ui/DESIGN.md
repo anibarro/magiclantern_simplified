@@ -968,8 +968,26 @@ FONT_MED_LARGE, FONT_LARGE) with LVGL fonts, for all of ML's text.
 
 1. Done: L8 is the only path, `LV_MEM_SIZE` 40 kB (64 kB in the 64 bit host test).
 2. Done: ML's text in LVGL fonts (8.8), but the two monospaced fonts.
-3. Layout from font metrics; host test with 1100D fonts, 320x240
-   simulation.
-4. Then plan the move into core (`CONFIG_LVGL_UI`, per cam), the
+3. Done: layout from the font's line height (`layout_init()`); a
+   24 px font re-flows to 8 rows.  Still open: choosing the font per
+   cam (the module can't see `CONFIG_LOW_RESOLUTION_DISPLAY`; the core
+   would have to tell it, e.g. in `menu_view_state`).
+4. Monospaced fonts (FONT_SMALL, FONT_MONO_20): needs a monospaced
+   TrueType font added to the build (none in LVGL's tree but unscii);
+   ttf_font.py can make it.  Waiting for a decision on adding one.
+5. Screens still drawn by classic.  LiveView transparent mode first,
+   but it needs a design, not just drawing: classic clears the screen
+   to transparent and, every few redraws, draws the histogram /
+   waveform into the same buffer (`draw_histogram_and_waveform()`).
+   With LVGL keeping its frame in the idle buffer and copying changes,
+   that core drawing would land in the visible buffer and be seen as
+   overdraw (whole frame copied over it), or, drawn into the idle
+   buffer, corrupt LVGL's frame.  Options: give those overlays a
+   foreign area like the audio meters, or let core draw them after the
+   renderer's copy.  Needs LiveView, so a cam test (qemu EOS M has no
+   LiveView).  Customize mode, junkie menu, help browser: each adds
+   module code while classic's stays in core, so worth doing together
+   with the move into core, when classic's drawing code can go.
+6. Then plan the move into core (`CONFIG_LVGL_UI`, per cam), the
    `bmp_printf()` / info bar / notify box migration, and what stays
    direct-to-VRAM.
