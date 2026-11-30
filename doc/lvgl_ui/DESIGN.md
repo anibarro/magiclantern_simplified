@@ -1197,6 +1197,19 @@ for ~20 ms per key press.  Raising the menu task's priority over
 these tasks risks LiveView and recording instead.  The time left
 that is ours is mostly drawing glyphs.
 
+**Faster glyph pixel loop** (2026-11-30).  Host: glyph pixels are ~2/3
+of label time (the same frames with the pixel loop skipped), LVGL's
+per character work the rest.  The loop now decides the colour once
+per label (a per label table of blends by background) and reads the
+2 bit values from a running byte, 4 empty pixels per zero byte;
+frames identical.  ARM code per pixel: ~11 instructions empty
+(was ~17), ~16 inked (was ~25).  EOS M, LiveView, 47 s session
+(sessions differ, so normalised): label time per line of text
+drawn (`text lines` calls) 1.4 ms, was 2.9; our own time per scroll
+step 10.3 ms, was 17.7 (others again ~40% of the wall time); labels
+61% of rendering, were 80%.  Key presses changed twice the pixels
+of the last run, ~0.29 us of our time per pixel, was ~0.31.
+
 qemu EOS M stopped opening ML's menu on 2026-11-30 (classic too, and
 with the module of an earlier passing run): ML's module loading waits
 on a Canon memory allocation (srm) that never returns.  Not a code
