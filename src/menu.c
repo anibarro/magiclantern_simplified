@@ -4812,13 +4812,34 @@ static void menu_renderer_close()
         menu_renderer->close();
 }
 
+// LiveView behind the menu (menu_lv_transparent_mode): the histogram,
+// slow, so not right after a key press (hist_countdown)
+static void menu_lv_draw_histogram()
+{
+    if (hist_countdown == 0 && !should_draw_zoom_overlay())
+        draw_histogram_and_waveform(0);
+    else
+        hist_countdown--;
+}
+
+// ... and ML's info bars, with the Q (back) icon
+static void menu_lv_draw_bars()
+{
+    draw_ml_topbar();
+    draw_ml_bottombar();
+    bfnt_draw_char(ICON_ML_Q_BACK, 680, -5, COLOR_WHITE, NO_BG_ERASE);
+}
+
 // Returns 1 if an alternative renderer drew this frame.
 // drew_last: did it draw the previous frame?  If not, the screen holds
 // something else and the renderer must redraw everything.
 //
-// Transparent mode (LV behind the menu, used for ISO, WB etc) and
-// customize mode stay classic for now, they mix menu drawing with
-// overlays in ways that need more thought.
+// Transparent mode (LV behind the menu, used for ISO, WB etc): the
+// renderer draws the selected entry, or passes; core draws ML's
+// overlays under and over it, as for classic.  Other tasks draw too
+// (zebras, focus peaking: menu_active_but_hidden()).
+//
+// Customize mode stays classic for now.
 //
 // Upside down and external monitors are handled by the classic
 // DOUBLE_BUFFERING copy (bmp_flip(), bmp_zoom()), which renderers skip.
@@ -4830,7 +4851,7 @@ static int menu_renderer_draws_frame(int drew_last)
     int drew = 0;
     if (menu_renderer == NULL || menu_renderer_refused)
         goto out;
-    if (menu_lv_transparent_mode || customize_mode)
+    if (customize_mode)
         goto out;
     if (menu_upside_down || EXT_MONITOR_CONNECTED)
         goto out;
@@ -4839,7 +4860,15 @@ static int menu_renderer_draws_frame(int drew_last)
     // what menus_display() settles for classic, e.g. never showing an
     // empty menu (EOS M opened on Audio, all hidden in photo mode)
     menu_prepare_view();
+    // LiveView behind the menu: the histogram goes under the menu, as
+    // for classic.  If the renderer passes, classic draws it again.
+    if (menu_lv_transparent_mode)
+        menu_lv_draw_histogram();
     drew = menu_renderer->redraw(!drew_last) == 0;
+    // ML's bars, on top; the renderer keeps out of them (it only owns
+    // the selected entry in this mode, see struct menu_view_state)
+    if (drew && menu_lv_transparent_mode)
+        menu_lv_draw_bars();
 out:
     menu_renderer_drew_last = drew;
     menu_renderer_next_ms = 0;
@@ -4960,16 +4989,16 @@ menu_redraw_do()
     }
     else
     {
+        if (!lv)
+            menu_lv_transparent_mode = 0;
+        if (menu_lv_transparent_mode && edit_mode)
+            edit_mode = 0;
+
         // Renderers draw directly to the front buffer: they don't
         // clear-then-draw, so they don't need DOUBLE_BUFFERING
         // to avoid flicker.
         if (menu_renderer_draws_frame(renderer_drew_last))
             goto renderer_done;
-
-        if (!lv)
-            menu_lv_transparent_mode = 0;
-        if (menu_lv_transparent_mode && edit_mode)
-            edit_mode = 0;
 
         if (DOUBLE_BUFFERING)
         {
@@ -5002,10 +5031,7 @@ menu_redraw_do()
             }
             */
             
-            if (hist_countdown == 0 && !should_draw_zoom_overlay())
-                draw_histogram_and_waveform(0); // too slow
-            else
-                hist_countdown--;
+            menu_lv_draw_histogram();
         }
         else
         {
@@ -5021,12 +5047,8 @@ menu_redraw_do()
                 menu_show_version();
         }
         
-        if (menu_lv_transparent_mode) 
-        {
-            draw_ml_topbar();
-            draw_ml_bottombar();
-            bfnt_draw_char(ICON_ML_Q_BACK, 680, -5, COLOR_WHITE, NO_BG_ERASE);
-        }
+        if (menu_lv_transparent_mode)
+            menu_lv_draw_bars();
 
         if (beta_should_warn())
             draw_beta_warning();

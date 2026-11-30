@@ -98,6 +98,8 @@ static void layout_init(const lv_font_t *font)
 #define THEME_OFF         0x525252
 #define THEME_WARN        0xd1c000 // COLOR_YELLOW
 #define THEME_INFO        0x009900 // COLOR_GREEN1
+// Not a colour: palette index 0, LiveView shows through (transparent mode)
+#define THEME_CLEAR       0x1000000
 // On, but can't work right now; classic uses a dark green that lives in
 // the runtime-modified palette range, so the nearest stable one
 #define THEME_ON_DIM      0x009900 // COLOR_GREEN1
@@ -127,6 +129,7 @@ static struct
 {
     int built;
     lv_obj_t *screen;
+    lv_obj_t *topbar;
     lv_obj_t *tabs[TABS_MAX];
     lv_obj_t *title;     // submenu name, replaces tabs when in a submenu
     lv_obj_t *body;
@@ -140,6 +143,7 @@ static struct
     lv_obj_t *page_title;
     struct scroller page_body; // inner: the body label
     lv_obj_t *page_footer;
+    lv_obj_t *lv_warning;    // transparent mode: warning below the entry
     lv_obj_t *pick;          // pick list panel
     lv_obj_t *pick_items[PICK_ARRAY];
 } ui;
@@ -186,6 +190,8 @@ static int display_wanted = 0;
 // Theme colour, as LVGL should get it (see lvgl_port_colour_hex())
 static lv_color_t ui_colour(uint32_t rgb)
 {
+    if (rgb == THEME_CLEAR)
+        return lv_color_black(); // gray(0): index 0
     return lv_color_hex(lvgl_port_colour_hex(rgb));
 }
 
@@ -296,6 +302,7 @@ static void build_ui(void)
     // (spread evenly, see update_tabs())
     lv_obj_t *topbar = create_box(ui.screen, THEME_PANEL);
     lv_obj_set_size(topbar, 720, geo.topbar_h);
+    ui.topbar = topbar;
     for (int i = 0; i < TABS_MAX; i++)
     {
         lv_obj_t *tab = create_box(topbar, THEME_PANEL);
@@ -310,7 +317,7 @@ static void build_ui(void)
         lv_obj_center(label);
         ui.tabs[i] = tab;
     }
-    ui.title = create_label(ui.screen, THEME_TEXT);
+    ui.title = create_label(topbar, THEME_TEXT);
     lv_obj_align(ui.title, LV_ALIGN_TOP_LEFT, 24, 12);
     lv_obj_set_hidden(ui.title, true);
 
@@ -407,6 +414,18 @@ static void build_ui(void)
         lv_obj_set_width(wrapped[i], 680);
     }
     lv_obj_set_hidden(ui.page, true);
+
+    // LiveView transparent mode: the selected entry's warning, if any,
+    // in a box right below it (classic: a line at the bottom)
+    ui.lv_warning = create_box(ui.screen, THEME_PANEL);
+    lv_obj_set_size(ui.lv_warning, ROW_W, geo.line + 8);
+    lv_obj_set_x(ui.lv_warning, 8);
+    lv_obj_set_style_radius(ui.lv_warning, 8, LV_PART_MAIN);
+    lv_obj_t *warning = create_label(ui.lv_warning, THEME_WARN);
+    lv_obj_set_width(warning, ROW_W - 24);
+    limit_lines(warning, 1);
+    lv_obj_align(warning, LV_ALIGN_LEFT_MID, 12, 0);
+    lv_obj_set_hidden(ui.lv_warning, true);
 
     // Pick list: a panel of choices over the rows, created last so it
     // draws on top.  Hidden unless editing an entry with choices.
@@ -615,20 +634,22 @@ static void scroll_help(struct menu_view_state *state)
 }
 
 // Show a page of text instead of the rows and help, or (NULL) hide it
-static void update_page(const struct menu_text_page *page)
+static void update_page(struct menu_view_state *state, const struct menu_text_page *page)
 {
     int was_shown = !lv_obj_is_hidden(ui.page);
+    int help_was_shown = !lv_obj_is_hidden(ui.bottombar);
     set_hidden(ui.page, page == NULL);
     set_hidden(ui.body, page != NULL);
-    set_hidden(ui.bottombar, page != NULL);
+    // no help bar in transparent mode, like classic
+    set_hidden(ui.bottombar, page != NULL || state->lv_transparent_mode);
+    if (help_was_shown && lv_obj_is_hidden(ui.bottombar))
+        stop_scroll(&ui.help);
     if (page == NULL)
     {
         if (was_shown)
             stop_scroll(&ui.page_body);
         return;
     }
-    if (!was_shown)
-        stop_scroll(&ui.help);
     set_hidden(ui.pick, 1);
 
     const char *footer = page->footer ? page->footer : "";
@@ -681,6 +702,17 @@ static void update_highlight(int row_i, int jump)
     ui.highlight_y = y;
 }
 
+static uint32_t warning_colour(struct menu_display_info *info)
+{
+    if (info->warning_level == MENU_WARN_INFO)
+        return THEME_INFO;
+    if (info->warning_level == MENU_WARN_ADVICE)
+        return THEME_WARN;
+    if (info->warning_level == MENU_WARN_NOT_WORKING)
+        return THEME_ACCENT;
+    return THEME_TEXT;
+}
+
 // Same text and colours as classic (see menu.c display help): help,
 // then the warning, then help2.  Classic has room for two of these
 // and drops the rest; we show all, scrolling if needed.
@@ -691,17 +723,48 @@ static void update_help(struct menu_view_state *state, struct menu_entry *entry,
     static char help2[MENU_MAX_HELP_LEN];
     menu_get_entry_help(entry, info, help1, help2);
 
-    uint32_t warn = THEME_TEXT;
-    if (info->warning_level == MENU_WARN_INFO)
-        warn = THEME_INFO;
-    else if (info->warning_level == MENU_WARN_ADVICE)
-        warn = THEME_WARN;
-    else if (info->warning_level == MENU_WARN_NOT_WORKING)
-        warn = THEME_ACCENT;
-
     set_help_line(HELP_LINE_HELP, help1, THEME_TEXT_DIM);
-    set_help_line(HELP_LINE_WARNING, info->warning, warn);
+    set_help_line(HELP_LINE_WARNING, info->warning, warning_colour(info));
     set_help_line(HELP_LINE_HELP2, help2, THEME_TEXT_DIM);
+}
+
+// LiveView transparent mode: the selected entry's warning below it
+static void update_lv_warning(struct menu_view_state *state,
+                              struct menu_display_info *info, int row_i)
+{
+    int show = state->lv_transparent_mode && info != NULL && info->warning[0];
+    set_hidden(ui.lv_warning, !show);
+    if (!show)
+        return;
+    lv_obj_t *label = lv_obj_get_child(ui.lv_warning, 0);
+    set_text_colour_if_changed(label, warning_colour(info));
+    set_text_if_changed(label, info->warning);
+    set_y_if_changed(ui.lv_warning, geo.topbar_h + (row_i + 1) * geo.row_h);
+}
+
+// The screen area that is ours: others draw on the rest
+// (see lvgl_port_set_owned_area())
+static void update_owned_area(struct menu_view_state *state)
+{
+    if (!state->lv_transparent_mode)
+    {
+        // ML's audio meters draw over the bottom rows on the Audio tab
+        int32_t bottom = state->audio_meters ? AUDIO_METERS_Y : 480;
+        lvgl_port_set_owned_area(0, 0, 720 - 1, bottom - 1);
+        return;
+    }
+    // only the selected entry and its warning; the rest is LiveView,
+    // with ML's overlays drawn by others
+    if (ui.highlight_y < 0)
+    {
+        lvgl_port_set_owned_area(0, 0, -1, -1);
+        return;
+    }
+    int32_t y1 = geo.topbar_h + ui.highlight_y;
+    int32_t y2 = y1 + geo.row_h - 4 - 1;
+    if (!lv_obj_is_hidden(ui.lv_warning))
+        y2 = y1 - 2 + geo.row_h + geo.line + 8 - 1;
+    lvgl_port_set_owned_area(8, y1, 8 + ROW_W - 1, y2);
 }
 
 // Pick list for the selected entry in edit mode, placed so the
@@ -755,9 +818,21 @@ static void update_pick(struct menu_view_state *state,
     set_hidden(ui.pick, 0);
 }
 
+// LiveView transparent mode (state->lv_transparent_mode): only the
+// selected entry, as a card over LiveView; the rest of the screen is
+// transparent, and others draw there (see update_owned_area())
+static void update_mode(struct menu_view_state *state)
+{
+    int lv = state->lv_transparent_mode;
+    set_bg_if_changed(ui.screen, lv ? THEME_CLEAR : THEME_BG);
+    set_bg_if_changed(ui.body, lv ? THEME_CLEAR : THEME_BG);
+    set_hidden(ui.topbar, lv);
+}
+
 // Returns non-zero if this menu needs the classic renderer
 static int update_rows(struct menu_view_state *state)
 {
+    int lv = state->lv_transparent_mode;
     struct menu *menu = state->submenu ? state->submenu : state->selected_menu;
     if (menu == NULL)
         return 1;
@@ -791,16 +866,18 @@ static int update_rows(struct menu_view_state *state)
             continue;
 
         menu_get_entry_display_info(e, &info);
-        if (info.custom_drawing == CUSTOM_DRAW_THIS_MENU)
+        // (in transparent mode classic doesn't custom draw either)
+        if (info.custom_drawing == CUSTOM_DRAW_THIS_MENU && !lv)
         {
             if (info.page == NULL)
                 return 1; // e.g. file_man; let classic handle it
-            update_page(info.page);
+            update_page(state, info.page);
             return 0;
         }
 
+        // transparent mode: only the selected entry, at its place
         struct menu_row *row = &ui.rows[row_i++];
-        set_hidden(row->obj, 0);
+        set_hidden(row->obj, lv && !e->selected);
         set_bg_if_changed(row->indicator, indicator_colour(&info));
         set_text_if_changed(row->name, info.name);
 
@@ -829,10 +906,13 @@ static int update_rows(struct menu_view_state *state)
         {
             help_shown = 1;
             update_help(state, e, &info);
+            update_lv_warning(state, &info, row_i - 1);
             sel_entry = e;
             sel_row = row_i - 1;
         }
     }
+    if (sel_entry == NULL)
+        update_lv_warning(state, NULL, 0);
     int rows_shown = row_i;
     for (; row_i < geo.rows; row_i++)
         set_hidden(ui.rows[row_i].obj, 1);
@@ -843,7 +923,7 @@ static int update_rows(struct menu_view_state *state)
             set_help_line(line, "", THEME_TEXT_DIM);
     }
 
-    update_page(NULL);
+    update_page(state, NULL);
 
     // LVGL sizes the labels for the new texts, then we place them
     lv_obj_update_layout(ui.screen);
@@ -855,12 +935,13 @@ static int update_rows(struct menu_view_state *state)
     // menu changed or the list scrolled, the rows moved under it.
     static struct menu *last_menu = NULL;
     static int last_first = -1;
-    int jump = (menu != last_menu || first != last_first);
+    int jump = (menu != last_menu || first != last_first || lv);
     last_menu = menu;
     last_first = first;
     update_highlight(sel_entry != NULL ? sel_row : -1, jump);
 
-    scroll_help(state);
+    if (!lv_obj_is_hidden(ui.bottombar))
+        scroll_help(state);
     update_pick(state, sel_entry, sel_row);
     return 0;
 }
@@ -997,8 +1078,6 @@ static int lvgl_ui_redraw(int full_redraw)
         stats.init_us = now_us() - t_init;
     }
     lvgl_port_set_double_buffered(state.double_buffered);
-    // ML's audio meters draw over the bottom rows on the Audio tab
-    lvgl_port_set_foreign_rows(state.audio_meters ? AUDIO_METERS_Y : 480);
     if (lvgl_port_display_start() != 0)
         goto out;
     stats.vram_addr = (uint32_t)(uintptr_t)bmp_vram();
@@ -1008,9 +1087,11 @@ static int lvgl_ui_redraw(int full_redraw)
         ui.highlight_y = -1; // nothing to slide from
     }
 
+    update_mode(&state);
     update_tabs(&state);
     if (update_rows(&state) != 0)
         goto out; // classic draws; core sets full_redraw next time
+    update_owned_area(&state);
     next_frame_ms = lvgl_port_refresh(1); // and check others didn't draw over us
     stats_add(full_redraw ? STATS_FULL : STATS_UPDATE, t0);
     rc = 0;

@@ -44,7 +44,8 @@ static lv_display_t *lvgl_display = NULL;
 static int display_started = 0;
 static int double_buffered = 0; // see lvgl_port_set_double_buffered()
 static void *draw_buf = NULL;   // where LVGL draws: bmp_vram() or the idle buffer
-static int foreign_rows_y = LVGL_PORT_H; // rows >= this are drawn by others, see below
+// ours, see lvgl_port_set_owned_area(); others draw on the rest
+static lv_area_t owned = { 0, 0, LVGL_PORT_W - 1, LVGL_PORT_H - 1 };
 
 // Reference RGB for the portable ML palette indices.  This mirrors
 // indexed2rgbLUT[] in src/bmp.c, which in turn emulates the Canon
@@ -352,7 +353,7 @@ void lvgl_port_invalidate_all(void)
 //  - Not (Digic 6+): LVGL draws in the only buffer, so we keep the grid
 //    of what we drew, compare before the next redraw, and redraw all if
 //    it changed.
-// Rows from foreign_rows_y down (audio meters) are left out.
+// Only the owned area is checked; others draw on the rest.
 #define CHECK_STEP_X 45  // 16 columns
 #define CHECK_STEP_Y 30  // 16 rows
 #define CHECK_COUNT ((LVGL_PORT_H / CHECK_STEP_Y) * (LVGL_PORT_W / CHECK_STEP_X))
@@ -366,45 +367,62 @@ static int frame_samples_valid = 0;
 static int check_grid(const uint8_t *a, const uint8_t *b, int save)
 {
     int n = 0;
-    for (int y = CHECK_STEP_Y / 2; y < foreign_rows_y; y += CHECK_STEP_Y)
+    for (int y = CHECK_STEP_Y / 2; y < LVGL_PORT_H; y += CHECK_STEP_Y)
     {
+        if (y < owned.y1 || y > owned.y2)
+            continue;
         uint32_t row = y * BMPPITCH;
-        for (int x = CHECK_STEP_X / 2; x < LVGL_PORT_W; x += CHECK_STEP_X, n++)
+        for (int x = CHECK_STEP_X / 2; x < LVGL_PORT_W; x += CHECK_STEP_X)
         {
+            if (x < owned.x1 || x > owned.x2)
+                continue;
+            if (n >= CHECK_COUNT)
+                return 0;
             uint8_t v = a[row + x];
             if (save)
                 frame_samples[n] = v;
             else if (v != (b ? b[row + x] : frame_samples[n]))
                 return 1;
+            n++;
         }
     }
     return 0;
 }
 
+// Copies our whole frame (the owned area) to the screen again
 static void copy_whole_frame(uint8_t *real)
 {
     uint32_t t0 = (uint32_t)get_us_clock();
-    for (int y = 0; y < foreign_rows_y; y++)
+    for (int32_t y = owned.y1; y <= owned.y2; y++)
     {
-        uint32_t offset = y * BMPPITCH;
-        memcpy(real + offset, (uint8_t *)draw_buf + offset, LVGL_PORT_W);
+        uint32_t offset = y * BMPPITCH + owned.x1;
+        memcpy(real + offset, (uint8_t *)draw_buf + offset, owned.x2 - owned.x1 + 1);
     }
     port_stats.flush_us += (uint32_t)get_us_clock() - t0;
     port_stats.overdrawn++;
 }
 
-void lvgl_port_set_foreign_rows(int y)
+static void invalidate_owned(void)
 {
-    y = MAX(0, MIN(y, LVGL_PORT_H));
-    if (y != foreign_rows_y)
-        frame_samples_valid = 0; // the grid changes
-    if (y > foreign_rows_y && lvgl_display != NULL)
-    {
-        // others stop drawing there: show our frame again
-        lv_area_t area = { 0, foreign_rows_y, LVGL_PORT_W - 1, y - 1 };
-        lv_obj_invalidate_area(lv_display_get_screen_active(lvgl_display), &area);
-    }
-    foreign_rows_y = y;
+    if (lvgl_display != NULL && owned.x1 <= owned.x2 && owned.y1 <= owned.y2)
+        lv_obj_invalidate_area(lv_display_get_screen_active(lvgl_display), &owned);
+}
+
+void lvgl_port_set_owned_area(int32_t x1, int32_t y1, int32_t x2, int32_t y2)
+{
+    lv_area_t area = {
+        MAX(x1, 0), MAX(y1, 0),
+        MIN(x2, LVGL_PORT_W - 1), MIN(y2, LVGL_PORT_H - 1)
+    };
+    if (memcmp(&area, &owned, sizeof(area)) == 0)
+        return;
+    // others drew where we take over now: show our frame there again
+    int grows = area.x1 < owned.x1 || area.y1 < owned.y1
+             || area.x2 > owned.x2 || area.y2 > owned.y2;
+    owned = area;
+    frame_samples_valid = 0; // the grid changes
+    if (grows)
+        invalidate_owned();
 }
 
 int lvgl_port_refresh(int check_overdraw)
@@ -430,7 +448,7 @@ int lvgl_port_refresh(int check_overdraw)
     if (check_overdraw && !double_buffered && frame_samples_valid
         && check_grid(draw_buf, NULL, 0))
     {
-        lvgl_port_invalidate_all();
+        invalidate_owned();
         port_stats.overdrawn++;
     }
 

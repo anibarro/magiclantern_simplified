@@ -619,7 +619,8 @@ static int frame(const char *dir, const char *name, int full_redraw,
     }
     if (rc == 0)
     {
-        check_palette(name);
+        // transparent: only with LiveView behind the menu
+        check_palette_ex(name, view.lv_transparent_mode);
         save_ppm(dir, name);
     }
     return rc;
@@ -787,6 +788,71 @@ int main(int argc, char **argv)
         failures++;
     }
     fake_ms = -1;
+
+    // LiveView transparent mode (ISO, WB...): only the selected entry,
+    // as a card; the rest is transparent and left to others (zebras,
+    // the histogram, ML's bars)
+    set_view(m_expo, NULL, 0);
+    select_entry(m_expo, 1);
+    view.lv_transparent_mode = 1;
+    frame(dir, "14e_lv_transparent", 0, 0);
+    {
+        // the card: rows with something drawn in the middle column
+        int card_top = -1, card_bottom = -1, drawn = 0;
+        for (int y = 0; y < SCREEN_H; y++)
+        {
+            for (int x = 0; x < SCREEN_W; x++)
+                drawn += vram[y * BMPPITCH + x] != 0;
+            if (vram[y * BMPPITCH + SCREEN_W / 2] != 0)
+            {
+                if (card_top < 0)
+                    card_top = y;
+                card_bottom = y;
+            }
+        }
+        if (card_top < 0 || drawn > SCREEN_W * 2 * 40)
+        {
+            printf("FAIL: lv transparent: %d px drawn, card %d..%d\n",
+                   drawn, card_top, card_bottom);
+            failures++;
+        }
+        else
+        {
+            // others draw: zebras elsewhere must stay, scribbles over
+            // the card must be undone
+            static uint8_t card[sizeof(vram)];
+            memcpy(card, vram, sizeof(vram));
+            int zebra_y = card_bottom + 100;
+            for (int y = zebra_y; y < zebra_y + 10; y++)
+                memset(vram + y * BMPPITCH, 0x05, SCREEN_W);
+            memcpy(card + zebra_y * BMPPITCH, vram + zebra_y * BMPPITCH, 10 * BMPPITCH);
+            for (int y = card_top; y <= card_bottom; y++)
+                memset(vram + y * BMPPITCH + 20, 0x05, SCREEN_W - 40);
+            renderer->redraw(0);
+            if (memcmp(card, vram, sizeof(vram)) != 0)
+            {
+                printf("FAIL: lv transparent: others' drawing wiped, or the card not restored\n");
+                failures++;
+            }
+        }
+    }
+    m_expo->infos[1].warning_level = MENU_WARN_ADVICE;
+    m_expo->infos[1].warning = "Auto ISO in movie mode: set a maximum in Canon menu.";
+    frame(dir, "14f_lv_warning", 0, 0);
+    m_expo->infos[1].warning_level = MENU_WARN_NONE;
+    m_expo->infos[1].warning = NULL;
+    view.lv_transparent_mode = 0;
+    select_entry(m_expo, 0);
+    frame(dir, "14g_lv_closed", 0, 0);
+    for (int y = 0; y < SCREEN_H; y++)
+    {
+        if (memchr(vram + y * BMPPITCH, 0, SCREEN_W) != NULL)
+        {
+            printf("FAIL: lv transparent closed, still transparent at y %d\n", y);
+            failures++;
+            break;
+        }
+    }
 
     // classic drew in between, so core asks for a full redraw
     memset(vram, 0x26, SCREEN_W); // scribble, like classic would

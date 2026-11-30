@@ -52,10 +52,13 @@ void lvgl_port_set_double_buffered(int double_buffered);
 // and if so copy our whole frame again (for menu redraws).
 int lvgl_port_refresh(int check_overdraw);
 
-// Rows from y down are drawn by others (ML's audio meters): not
-// checked for overdraw, not copied by a whole frame copy.  480: none.
-// Moving it down redraws the rows given back.
-void lvgl_port_set_foreign_rows(int y);
+// The part of the screen that is ours (inclusive; x1 > x2: none).
+// Others draw on the rest: ML's audio meters, and in LiveView
+// transparent mode everything but the selected entry (zebras, peaking,
+// histogram, ML's bars).  Only this area is checked for overdraw and
+// restored.  Default: the whole screen.  An area that grows is
+// redrawn.
+void lvgl_port_set_owned_area(int32_t x1, int32_t y1, int32_t x2, int32_t y2);
 // Work done since the last lvgl_port_take_stats(), for the stats log
 struct lvgl_port_stats
 {

@@ -490,6 +490,11 @@ struct menu_view_state
     struct menu *submenu;       // NULL if no submenu is open
     int submenu_level;
     int edit_mode;
+    // LiveView behind the menu (ISO, WB etc): show only the selected
+    // entry, leave the rest of the screen transparent (palette index 0)
+    // and don't treat others' drawing there as damage: ML's overlay
+    // tasks draw on the screen too (zebras, peaking...), and core
+    // draws the histogram and ML's info bars around the renderer.
     int lv_transparent_mode;
     int junkie;              // junkie menu mode
     int help_active;
