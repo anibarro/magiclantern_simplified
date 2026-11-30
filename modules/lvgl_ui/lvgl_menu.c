@@ -1097,6 +1097,7 @@ static void lvgl_ui_close(void)
 static int lvgl_ui_redraw(int full_redraw)
 {
     uint32_t t0 = now_us();
+    PROF_FRAME_START();
     struct menu_view_state state;
     menu_get_view_state(&state);
 
@@ -1112,9 +1113,14 @@ static int lvgl_ui_redraw(int full_redraw)
     if (!ui.built)
     {
         uint32_t t_init = now_us();
-        if (lvgl_port_init() != 0)
+        PROF_START(PROF_PORT_INIT);
+        int port_rc = lvgl_port_init();
+        PROF_END(PROF_PORT_INIT);
+        if (port_rc != 0)
             goto out;
+        PROF_START(PROF_BUILD);
         build_ui();
+        PROF_END(PROF_BUILD);
         stats.init_us = now_us() - t_init;
 #ifdef LVGL_UI_PROFILE
         // before the first full frame: the idle buffer is ours to scribble
@@ -1139,6 +1145,7 @@ static int lvgl_ui_redraw(int full_redraw)
     update_owned_area(&state);
     next_frame_ms = lvgl_port_refresh(1); // and check others didn't draw over us
     stats_add(full_redraw ? STATS_FULL : STATS_UPDATE, t0);
+    PROF_FRAME_END(full_redraw ? STATS_FULL : STATS_UPDATE);
     rc = 0;
 out:
     give_semaphore(lvgl_ui_sem);
@@ -1155,12 +1162,14 @@ static int lvgl_ui_frame_delay(void)
 static int lvgl_ui_animate(void)
 {
     uint32_t t0 = now_us();
+    PROF_FRAME_START();
     take_semaphore(lvgl_ui_sem, 0);
     next_frame_ms = 0;
     if (display_wanted && ui.built)
     {
         next_frame_ms = lvgl_port_refresh(0); // animation: only what changed
         stats_add(STATS_ANIM, t0);
+        PROF_FRAME_END(STATS_ANIM);
     }
     int delay = next_frame_ms;
     give_semaphore(lvgl_ui_sem);

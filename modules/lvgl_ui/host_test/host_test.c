@@ -22,6 +22,7 @@
 #include <bmp.h>
 #include <menu.h>
 #include <module.h>
+#include "../lvgl_prof.h"
 
 #define SCREEN_W 720
 #define SCREEN_H 480
@@ -129,6 +130,26 @@ int get_ms_clock(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
 }
+
+#ifdef LVGL_UI_PROFILE
+// lvgl_prof.c's view of other tasks: there are none here
+#include <tskmon.h>
+int tskmon_update_loads(taskload_t *task_loads)
+{
+    memset(task_loads, 0, TSKMON_MAX_TASKS * sizeof(*task_loads));
+    return 0;
+}
+
+int get_current_task_id(void)
+{
+    return 1;
+}
+
+const char *get_task_name_from_id(int id)
+{
+    return "?";
+}
+#endif
 
 uint64_t get_us_clock(void)
 {
@@ -687,6 +708,20 @@ int main(int argc, char **argv)
 
     set_view(m_overlay, NULL, 0);
     frame(dir, "01_overlay", 1, 0);
+#ifdef LVGL_UI_PROFILE
+    // what a full redraw costs (every menu open), without the first
+    // time setup
+    {
+        char prof_buf[600];
+        lvgl_prof_format(prof_buf, sizeof(prof_buf)); // clears
+        double t0 = now_ms();
+        for (int i = 0; i < 50; i++)
+            renderer->redraw(1);
+        double t1 = now_ms();
+        lvgl_prof_format(prof_buf, sizeof(prof_buf));
+        printf("full redraw x50: %.3f ms\n%s\n", t1 - t0, prof_buf);
+    }
+#endif
     // same state again: nothing should change
     frame(dir, "02_overlay_again", 0, 0);
 
@@ -807,6 +842,31 @@ int main(int argc, char **argv)
         printf("FAIL: page closed, but still asking for frames\n");
         failures++;
     }
+#ifdef LVGL_UI_PROFILE
+    // what one scroll step of the page costs (1 px steps at 25 px/s)
+    {
+        set_view(m_modules, m_sub_about, 0);
+        fake_ms = 400000;
+        renderer->redraw(0);
+        fake_ms += HELP_HOLD_MS + 200;
+        renderer->animate();
+        char prof_buf[600];
+        lvgl_prof_format(prof_buf, sizeof(prof_buf)); // clears
+        inv_px = 0;
+        double t0 = now_ms();
+        for (int i = 0; i < 20; i++)
+        {
+            fake_ms += 40;
+            renderer->animate();
+        }
+        double t1 = now_ms();
+        lvgl_prof_format(prof_buf, sizeof(prof_buf));
+        printf("about page scroll, 20 frames: %.3f ms, %ld px invalidated\n%s\n",
+               t1 - t0, inv_px, prof_buf);
+        set_view(m_modules, NULL, 0);
+        renderer->redraw(0);
+    }
+#endif
     fake_ms = -1;
 
     // LiveView transparent mode (ISO, WB...): only the selected entry,

@@ -1133,6 +1133,47 @@ out (`lv_draw_label_iterate_characters()`), each glyph goes from its
 2 bpp data straight into the frame with the same clipping and palette
 mix, no mask buffer, no generic blend.  Host frames identical.
 
+EOS M after these (Thumb + ARM hot path, 81 s session): key press
+33 ms (menu 6, render 25, flush 2), animation frame 15 ms; labels
+12.4 s of ~16.5 s rendering, almost all of it the About page scroll
+(below); palette hook 0.4 s, glyph decoding 0.
+
+**About page scroll and LVGL's long text hint** (2026-11-30).  LVGL's
+standard scrolling moves the column and redraws the whole window, so
+each 1 px step (25 px/s) redraws ~210k px, ~1000 glyphs: ~11 ms of
+labels per step on EOS M.  `LV_LABEL_LONG_TXT_HINT` (the label keeps
+where its visible lines start) doesn't help: LVGL uses it only for
+labels taller than 1024 px scrolled above the screen, and the host
+profile (`text lines`, `lv_text_get_next_line()`) puts line breaking
+at ~14% of the label time per step; the rest is drawing the glyphs.
+Left off.  Drawing less per step would mean copying the unchanged
+pixels (tried, 8.9 above: wrong with double buffering, reverted) or
+a pre-rendered body (a 680 x body height buffer, too big for the
+heap).  At ~15 ms per step against one step per 40 ms, the
+scroll keeps up on EOS M; smoothness still to be judged on the cam.
+
+**First open and later opens** (2026-11-30).  First open on EOS M:
+~196 ms init (LVGL, display, ~110 objects) plus ~395 ms for the first
+frame (including ~40 ms of the profiling bench).  On the host the
+same takes ~3 ms, and timing it split there misleads: first-time code
+is dominated by cold page faults.  Tried LVGL's standard
+`lv_display_enable_invalidation()` off while building and filling the
+first frame (everything is redrawn anyway): no change on the host
+(4.2 ms both, min of 8 runs), reverted.  A later full redraw (every
+menu open) on the host: 0.5 ms, labels 58%, fills 15%.
+
+Camera timings are wall clock.  The bench saw the same ARM loop take
+4.5 ms and 17.7 ms in two runs, so other tasks (LiveView, Canon's GUI)
+take a large and varying share while we render.  The profiling build
+now measures it: ML's task monitor (`CONFIG_TSKMON`, on by default;
+not on e.g. 1100D, so the profiling build won't load there) adds up
+each task's run time at task switches; between our frame start and
+end, what other tasks ran is time taken from us
+(`lvgl_prof_frame_start/end()`, "others in our frames" with the top
+4 tasks).  Also "port init" and "build ui" split the init.  Next
+camera run: the same session with LiveView and in playback mode,
+to see how much of our frame time is ours.
+
 qemu EOS M stopped opening ML's menu on 2026-11-30 (classic too, and
 with the module of an earlier passing run): ML's module loading waits
 on a Canon memory allocation (srm) that never returns.  Not a code
