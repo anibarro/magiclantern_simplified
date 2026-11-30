@@ -1033,16 +1033,15 @@ shows the body in a window that scrolls up and down like the help text
 (one shared scroller), the footer at the bottom.  Pages without text
 (file_man) still go to classic.
 
-The About page scrolled at a few frames per second on EOS M (user,
-2026-11-30; anim frames 28 ms average, up to 237 ms): each scroll step
-moved the text label, so LVGL rendered the whole window again, ~200k
-pixels of anti-aliased text.  Now a step moves the pixels already
-drawn (`lvgl_port_scroll_area()`, a row copy) and LVGL renders only
-the rows uncovered: the label is moved with invalidation off
-(`lv_display_enable_invalidation()`, public API).  Double buffered, the
-moved window is copied to the visible buffer after rendering.  The help
-text uses the same scroller.  Host frames are identical to full
-rendering.
+The About page scrolls at a few frames per second on EOS M (user,
+2026-11-30; animation frames 21-28 ms average, up to 237 ms): every
+step re-renders the whole visible window, ~200k pixels of text.  That
+is how LVGL scrolls (its software renderer has no pixel-copy scroll).
+A pixel-copy scroll of our own (move the drawn rows, render only the
+uncovered strip) was tried and dropped: it corrupted the text on the
+cam.  The scrollers now use LVGL's own scrolling
+(`lv_obj_scroll_to_y()` on a scrollable window, no scrollbar); smoother
+scrolling needs faster rendering (8.7, speed).
 
 **LiveView transparent mode** (ISO, WB etc. with LiveView behind).
 Classic clears the screen to transparent, draws the histogram, the

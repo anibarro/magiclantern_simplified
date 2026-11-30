@@ -59,12 +59,6 @@ int lvgl_port_refresh(int check_overdraw);
 // restored.  Default: the whole screen.  An area that grows is
 // redrawn.
 void lvgl_port_set_owned_area(int32_t x1, int32_t y1, int32_t x2, int32_t y2);
-// Scrolls what is drawn in area (ours, fully drawn) by dy rows and
-// has LVGL render only the rows uncovered.  The caller moves its
-// objects there by dy with invalidation off.  Much cheaper than
-// rendering the whole area again for each step of a text scroll.
-void lvgl_port_scroll_area(int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t dy);
-
 // Work done since the last lvgl_port_take_stats(), for the stats log
 struct lvgl_port_stats
 {

@@ -114,7 +114,7 @@ struct menu_row
     lv_obj_t *submenu;   // arrow: this entry has a submenu (Q or equivalent)
 };
 
-// A column (inner) in a clipping window (box), scrolled up and down
+// A column (inner) in a scrollable window (box), scrolled up and down
 // when it's taller than the window; see scroll_column()
 struct scroller
 {
@@ -289,6 +289,13 @@ static lv_obj_t *create_box(lv_obj_t *parent, uint32_t rgb)
     return obj;
 }
 
+// A window scroll_column() scrolls: LVGL's scrolling, no scrollbar
+static void make_scrollable(lv_obj_t *box)
+{
+    lv_obj_set_scrollable(box, true);
+    lv_obj_set_scrollbar_mode(box, LV_SCROLLBAR_MODE_OFF);
+}
+
 static void build_ui(void)
 {
     layout_init(LV_FONT_DEFAULT);
@@ -381,6 +388,7 @@ static void build_ui(void)
     ui.help.box = create_box(ui.bottombar, THEME_PANEL);
     lv_obj_set_pos(ui.help.box, 20, 4);
     lv_obj_set_size(ui.help.box, 680, geo.bottombar_h - 8);
+    make_scrollable(ui.help.box);
     ui.help.inner = create_box(ui.help.box, THEME_PANEL);
     lv_obj_set_width(ui.help.inner, 680);
     for (int i = 0; i < COUNT(ui.help_lines); i++)
@@ -404,6 +412,7 @@ static void build_ui(void)
     ui.page_body.box = create_box(ui.page, THEME_BG);
     lv_obj_set_pos(ui.page_body.box, 20, geo.line + 16);
     lv_obj_set_width(ui.page_body.box, 680);
+    make_scrollable(ui.page_body.box);
     ui.page_body.inner = create_label(ui.page_body.box, THEME_TEXT);
     ui.page_footer = create_label(ui.page, THEME_TEXT_DIM);
     lv_obj_set_x(ui.page_footer, 20);
@@ -579,27 +588,11 @@ static void layout_row(struct menu_row *row)
     set_width_if_changed(row->name, MAX(x - ROW_NAME_X, 0));
 }
 
-// A scroll step: the column moves by a few rows, so move what is
-// already drawn in the window and render only the rows uncovered
-// (lvgl_port_scroll_area()), instead of the whole window every step;
-// on EOS M that was ~25 ms per step for a full About page.
-static void scroll_set_y(void *obj, int32_t y)
+// LVGL's own scrolling: the window (box) is a scrollable object,
+// moved by the animation below (no scrollbar, no touch: keys only)
+static void scroll_set_y(void *box, int32_t y)
 {
-    lv_obj_t *inner = obj;
-    lv_obj_t *box = lv_obj_get_parent(inner);
-    lv_display_t *disp = lv_obj_get_display(inner);
-    lv_obj_update_layout(inner); // anything pending, as usual
-    int32_t dy = y - lv_obj_get_y(inner);
-    if (dy == 0)
-        return;
-    lv_area_t window;
-    lv_obj_get_coords(box, &window);
-
-    lv_display_enable_invalidation(disp, false);
-    lv_obj_set_y(inner, y);
-    lv_obj_update_layout(inner); // moved, but nothing to redraw
-    lv_display_enable_invalidation(disp, true);
-    lvgl_port_scroll_area(window.x1, window.y1, window.x2, window.y2, dy);
+    lv_obj_scroll_to_y(box, y, LV_ANIM_OFF);
 }
 
 // Scroll a column if it's taller than its window, view_h (whole lines):
@@ -614,17 +607,17 @@ static void scroll_column(struct scroller *s, int32_t view_h, int32_t content_h)
     s->view_h = view_h;
     s->extra_h = extra_h;
 
-    lv_anim_delete(s->inner, scroll_set_y);
-    lv_obj_set_y(s->inner, 0); // new text starts at the top
+    lv_anim_delete(s->box, scroll_set_y);
+    lv_obj_scroll_to_y(s->box, 0, LV_ANIM_OFF); // new text starts at the top
     if (extra_h <= 0)
         return;
 
     uint32_t scroll_ms = extra_h * 1000 / HELP_SCROLL_PX_S;
     lv_anim_t a;
     lv_anim_init(&a);
-    lv_anim_set_var(&a, s->inner);
+    lv_anim_set_var(&a, s->box);
     lv_anim_set_exec_cb(&a, scroll_set_y);
-    lv_anim_set_values(&a, 0, -extra_h);
+    lv_anim_set_values(&a, 0, extra_h);
     lv_anim_set_delay(&a, HELP_HOLD_MS);
     lv_anim_set_duration(&a, scroll_ms);
     lv_anim_set_reverse_delay(&a, HELP_HOLD_MS);
@@ -638,7 +631,7 @@ static void scroll_column(struct scroller *s, int32_t view_h, int32_t content_h)
 // While hidden: no animation frames for it; it restarts when shown
 static void stop_scroll(struct scroller *s)
 {
-    lv_anim_delete(s->inner, scroll_set_y);
+    lv_anim_delete(s->box, scroll_set_y);
     s->changed = 1;
 }
 
