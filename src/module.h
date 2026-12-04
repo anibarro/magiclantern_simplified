@@ -21,7 +21,8 @@
 #define STR_(x)                       #x
 
 #ifdef CONFIG_LOW_MEM_CAM
-    #define MODULE_COUNT_MAX              16
+    /* 272 bytes per module (module_list + module_menu) */
+    #define MODULE_COUNT_MAX              32
 #else
     #define MODULE_COUNT_MAX              64
 #endif

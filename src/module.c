@@ -2120,7 +2120,6 @@ static struct menu_entry module_menu[] = {
     MODULE_ENTRY(13)
     MODULE_ENTRY(14)
     MODULE_ENTRY(15)
-#ifndef CONFIG_LOW_MEM_CAM
     MODULE_ENTRY(16)
     MODULE_ENTRY(17)
     MODULE_ENTRY(18)
@@ -2137,6 +2136,7 @@ static struct menu_entry module_menu[] = {
     MODULE_ENTRY(29)
     MODULE_ENTRY(30)
     MODULE_ENTRY(31)
+#ifndef CONFIG_LOW_MEM_CAM
     MODULE_ENTRY(32)
     MODULE_ENTRY(33)
     MODULE_ENTRY(34)
