@@ -124,7 +124,11 @@ init_task_func init_task_patched(void)
         while(1);                                       /* refuse to boot */
     }
 
-    #if defined(CONFIG_6D) || defined(CONFIG_100D) || defined(CONFIG_70D)
+    #if defined(ML_RESERVED_END)
+    /* ML is not in AllocateMemory: it lives below ML_RESERVED_END, in RAM
+     * freed by moving Canon's DbgMgr buffer (below); the pool keeps its limits */
+    ml_reserved_mem = ML_RESERVED_END - RESTARTSTART;
+    #elif defined(CONFIG_6D) || defined(CONFIG_100D) || defined(CONFIG_70D)
     /* R0: 0x44C000 (start address, easier to patch, change to 0x4E0000 => reserve 592K for ML) */
     /* R1: 0xD3C000 [6D, 70D] / 0xC3C000 [100D] (end address, unchanged) */
     addr_AllocMem_end[1] = MOV_R0_0x4E0000_INSTR;
@@ -144,7 +148,41 @@ init_task_func init_task_patched(void)
 
     // relocating CreateTaskMain does some nasty things, so, right after patching,
     // we jump back to ROM version; at least, what's before patching seems to be relocated properly
-    *addr_BL_AllocMem_init = B_INSTR(addr_BL_AllocMem_init, ROM_ALLOCMEM_INIT);
+    uint32_t* addr_back_to_rom = addr_BL_AllocMem_init;
+    uint32_t rom_back = ROM_ALLOCMEM_INIT;
+
+#if defined(ROM_DBGMGR_ARGS)
+    // Canon's DbgMgr log buffer gets its base and sizes from three movs
+    // in CreateTaskMain; DbgMgr keeps them in the buffer's header, so a
+    // smaller buffer only means a shorter log.  They come after the
+    // AllocateMemory init, so the relocated code must run up to the
+    // DbgMgr call before going back to ROM.  Patch only if the
+    // instructions are the ones we expect.
+    {
+        uint32_t* addr_dbgmgr = (void*)(CreateTaskMain_reloc_buf + ROM_DBGMGR_ARGS + CreateTaskMain_offset);
+        uint32_t* addr_BL_dbgmgr = (void*)(CreateTaskMain_reloc_buf + ROM_DBGMGR_INIT + CreateTaskMain_offset);
+        static const uint32_t orig[3] = DBGMGR_ARGS_ORIG;
+        static const uint32_t new[3] = DBGMGR_ARGS_NEW;
+        if (addr_dbgmgr[0] == orig[0] && addr_dbgmgr[1] == orig[1] && addr_dbgmgr[2] == orig[2]
+            && ((*addr_BL_dbgmgr) >> 24) == (BL_INSTR(0,0) >> 24))
+        {
+            for (int i = 0; i < 3; i++)
+                addr_dbgmgr[i] = new[i];
+            addr_back_to_rom = addr_BL_dbgmgr;
+            rom_back = ROM_DBGMGR_INIT;
+        }
+        else
+        {
+            qprint("[BOOT] DbgMgr args not as expected, not moved\n");
+            #if defined(ML_RESERVED_END)
+            /* ML is already where the DbgMgr buffer would go */
+            while(1);                                   /* refuse to boot */
+            #endif
+        }
+    }
+#endif
+
+    *addr_back_to_rom = B_INSTR(addr_back_to_rom, rom_back);
     
     // replace call to CreateMainTask (last sub in init_task)
     *addr_B_CreateTaskMain = B_INSTR(addr_B_CreateTaskMain, new_CreateTaskMain);

@@ -28,6 +28,23 @@
 #define ROM_ALLOCMEM_INIT 0xFF0123EC
 #define ROM_B_CREATETASK_MAIN 0xFF01984C
 
+// Canon's DbgMgr log buffer, set up in CreateTaskMain by
+// FF06C6B8(0x1F, base, size, split): mov r3, #0x40000 (split);
+// mov r2, #0x80000 (size); mov r1, #0x350000 (base).
+// boot-d45-am.c moves it to 0x3B0000 and shrinks it to 128 kB, which
+// frees 0x318000-0x3B0000 (608 kB; doc/1100D/MEMORY.md).
+#define ROM_DBGMGR_ARGS 0xFF012464
+#define DBGMGR_ARGS_ORIG { 0xE3A03701, 0xE3A02702, 0xE3A01835 }
+#define DBGMGR_ARGS_NEW  { 0xE3A03801, 0xE3A02802, 0xE3A0183B } // 0x10000, 0x20000, 0x3B0000
+// bl FF06C6B8 (DbgMgr init); the relocated CreateTaskMain runs up to
+// here, then goes back to ROM.  The literals it reads on the way
+// (FF012608-FF012618) are not touched by reloc().
+#define ROM_DBGMGR_INIT 0xFF012474
+// The ML core lives in the freed range, from RESTARTSTART (0x318100,
+// Makefile) up to the moved DbgMgr buffer; AllocateMemory keeps
+// Canon's own limits.
+#define ML_RESERVED_END 0x3B0000
+
 #define ARMLIB_OVERFLOWING_BUFFER 0x16514 // in AJ_armlib_setup_related3
 
 #define DRYOS_ASSERT_HANDLER 0x1A18 // dec TH_assert or assert_0
