@@ -586,6 +586,13 @@ static void _module_load_all(uint32_t list_only)
 
         if (module_valid_filename(file.name))
         {
+            /* only complain when there is one more module than we can list */
+            if (module_cnt >= MODULE_COUNT_MAX)
+            {
+                NotifyBox(2000, "Too many modules" );
+                break;
+            }
+
             char module_name[MODULE_FILENAME_LENGTH];
 
             /* get filename, remove extension and append _init to get the init symbol */
@@ -648,11 +655,6 @@ static void _module_load_all(uint32_t list_only)
             }
 
             module_cnt++;
-            if (module_cnt >= MODULE_COUNT_MAX)
-            {
-                NotifyBox(2000, "Too many modules" );
-                break;
-            }
         }
     } while( FIO_FindNextEx( dirent, &file ) == 0);
     FIO_FindClose(dirent);
