@@ -137,14 +137,107 @@ int task_check_stack()
 #ifdef FEATURE_SHOW_TASKS
 static int tasks_show_flags = 0;
 
+#ifdef CONFIG_LOW_RESOLUTION_DISPLAY
+/* The 720x480 task list is unreadable on a ~320x240 LCD: draw it with
+ * lcd_printf() instead, two columns of 18 tasks per page, and let SET
+ * step through the pages of each view. */
+static int tasks_page = 0;
+static int tasks_pages = 1;     /* pages of the current view, from the last draw */
+#define TASKS_PER_COLUMN (LCD_TEXT_ROWS - 2)
+#define TASKS_PER_PAGE   (2 * TASKS_PER_COLUMN)
+#endif
+
 MENU_SELECT_FUNC(tasks_toggle_flags)
 {
+    #ifdef CONFIG_LOW_RESOLUTION_DISPLAY
+    if (delta > 0 && tasks_page + 1 < tasks_pages)
+    {
+        tasks_page++;
+        return;
+    }
+    tasks_page = 0;
+    #endif
+
     #ifdef CONFIG_TSKMON
     menu_numeric_toggle(&tasks_show_flags, delta, 0, 3);
     #else
     menu_numeric_toggle(&tasks_show_flags, delta, 0, 1);
     #endif
 }
+
+#ifdef CONFIG_LOW_RESOLUTION_DISPLAY
+static void tasks_print_lcd()
+{
+    extern unsigned int task_max;
+    const uint32_t bg = 38;
+
+    lcd_printf(FONT(0, COLOR_WHITE, bg), 0, 0, "%s",
+        tasks_show_flags == 0 ? "ML tasks, stack used" :
+        tasks_show_flags == 1 ? "Canon tasks, stack used" :
+        tasks_show_flags == 2 ? "ML tasks, CPU" :
+                                "Canon tasks, CPU");
+
+    int total_tasks = 0;
+    int shown = 0;              /* tasks of this view, all pages */
+    int first = tasks_page * TASKS_PER_PAGE;
+    for (int task_id = 1; task_id <= (int)task_max; task_id++)
+    {
+        struct task_attr_str task_attr;
+        if (get_task_info_by_id(1, task_id, &task_attr) != 0)
+            continue;
+        total_tasks++;
+
+        const char *name = task_attr.name ? task_attr.name : "?";
+        /* name padded / cut to 11 characters (ML's printf has no %-11.11s) */
+        char short_name[12];
+        memset(short_name, ' ', 11);
+        memcpy(short_name, name, MIN(11, strlen(name)));
+        short_name[11] = 0;
+        int is_canon_task = (name[0] < 'a' || name[0] > 'z' || streq(name, "idle") || streq(name, "systemtask"));
+        if ((tasks_show_flags & 1) != is_canon_task)
+            continue;
+
+        int i = shown++ - first;
+        if (i < 0 || i >= TASKS_PER_PAGE)
+            continue;
+        int col = (i / TASKS_PER_COLUMN) * (LCD_TEXT_COLS / 2);
+        int row = 1 + i % TASKS_PER_COLUMN;
+
+        #ifdef CONFIG_TSKMON
+        if (tasks_show_flags & 2)
+        {
+            int rel = tskmon_task_loads[task_id].relative;
+            uint32_t color = rel < 500 ? COLOR_WHITE : rel < 900 ? COLOR_YELLOW : COLOR_RED;
+            lcd_printf(FONT(0, color, bg), col, row, "%3d %s %2d.%1d",
+                task_id, short_name, rel / 10, rel % 10);
+            continue;
+        }
+
+        uint32_t stack_used = 0;
+        uint32_t stack_free = 0;
+        tskmon_stack_check(task_id);
+        tskmon_stack_get_max(task_id, &stack_used, &stack_free);
+        int mem_percent = stack_used * 100 / task_attr.size;
+        uint32_t color = mem_percent < 50 ? COLOR_WHITE : mem_percent < 90 ? COLOR_YELLOW : COLOR_RED;
+        if (stack_free == 0)
+            color = 50;
+        #else
+        int mem_percent = task_attr.used * 100 / task_attr.size;
+        uint32_t color = task_id >= 99 ? COLOR_RED : COLOR_WHITE;
+        #endif
+        lcd_printf(FONT(0, color, bg), col, row, "%3d %s%3d%%",
+            task_id, short_name, mem_percent);
+    }
+
+    tasks_pages = MAX(1, (shown + TASKS_PER_PAGE - 1) / TASKS_PER_PAGE);
+    if (tasks_page >= tasks_pages)
+        tasks_page = tasks_pages - 1;
+
+    lcd_printf(FONT(0, COLOR_GRAY(60), bg), 28, 0, "%3d/%d", total_tasks, task_max);
+    lcd_printf(FONT(0, COLOR_GRAY(60), bg), 0, LCD_TEXT_ROWS - 1,
+        "Page %d/%d   SET: next page / view", tasks_page + 1, tasks_pages);
+}
+#endif
 
 MENU_UPDATE_FUNC(tasks_print)
 {
@@ -211,6 +304,11 @@ MENU_UPDATE_FUNC(tasks_print)
     {
         bmp_fill(38, 0, 0, 720, 480);
     }
+
+    #ifdef CONFIG_LOW_RESOLUTION_DISPLAY
+    tasks_print_lcd();
+    return;
+    #endif
 
     int task_id;
     unsigned int r;

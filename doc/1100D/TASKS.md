@@ -19,7 +19,7 @@ Status: todo / doing / offline done (waits for a camera test) / done (camera-con
 | T8 | `CONFIG_EXPSIM` (ExpSim from ML) | todo | RE |
 | T9 | `CONFIG_FRAME_SHUTTER_OVERRIDE` (fine shutter) | todo | RE, `FRAME_SHUTTER_TIMER` unverified |
 | T10 | `crop_rec` registers for the 1100D | todo | largest |
-| T11 | lvgl_ui on the 1100D: memory, 320x240 LCD readability | doing | T3-M13 pattern: the LCD filters both halves alike (no position effect); LCD-grid text (`lcd_printf`, 40x20, term12) readable on the LCD (user), committed; paged task list on it (`src/tasks.c`, uncommitted) to check in the next test |
+| T11 | lvgl_ui on the 1100D: memory, 320x240 LCD readability | doing | T3-M13: the LCD filters both halves alike (no position effect); LCD-grid text (`lcd_printf`, 40x20, term12) and the paged task list readable on the LCD (user); other ML screens still use BMP fonts |
 | T12 | Audio input: meters still, `mlv_snd` silent | done | input never powered: `SoundDevActiveIn` / `PowerMicAmp` stubs + meter power-up; T3-M12: meters move, MLV and MOV clips have sound |
 | T13 | "Busy....Please wait." always on in LiveView | parked | T3-M12: Busy while `mlv_lite` holds its SRM buffer (one 21.9 MB buffer); gone with "Use SRM memory" off; user: leave as is |
 | T14 | `sd_clock`: EOS M options on the 1100D | done | no UHS-I; T3-M13: clock read-back ("96 MHz 48fc8") and card name ("LX128") OK; write chunk test: 2 MB chunks 30.5 MB/s, 8 MB chunks 37.1 MB/s (+21%), 0 bad words (doc/1100D/SD_CLOCK.md); 8 MB chunks for recording = possible follow-up |
