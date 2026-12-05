@@ -83,6 +83,52 @@ static uint32_t ttj4_cmd1[2 * 160 + 2];     /* Canon's first register list, with
  *     (5: C0F13060 = 0 only; 6: Canon's whole start sequence) */
 int lossless_d4_variant = 0;
 
+/* 1100D: RABBIT's mode for the direct route (C0F13064).  Bits 8-11 set
+ * the output precision: 0xE = 14-bit; 0x0 = 12-bit, values >> 2
+ * (T3-M19).  Canon's raw decoder picks the field from a table of five,
+ * 0x0, 0x2, 0xA, 0x8, 0xE (FF302780); which of 0x2 / 0xA / 0x8 is 10-bit
+ * is what T3-M38 finds out.  The JPEG header still says 14-bit (Prepare
+ * gets SamplePrecision 0xE, the only one it loads a raw table for). */
+int lossless_d4_mode = 0xE08;
+
+/* 1100D: Huffman tables for lossless_live_begin, or NULL for Canon's.
+ * 96 bytes: two DHT tables (components 1, 3 and 2, 4), each BITS[16] +
+ * HUFFVAL[32].  Canon's Prepare copies them as they are from RAM 0x769F0
+ * into JPCORE (FF1D6A54: 12 words to +0x400, 12 to +0x440) for every
+ * frame, and every frame's DHT is that table (T3-M37 frames).  The RAM
+ * copy comes from ROM FFABE500 at boot; it is patched only for a run. */
+const uint8_t * lossless_live_huffman = NULL;
+#define D4_HUFF_RAM ((uint8_t *) 0x769F0)
+#define D4_HUFF_ROM ((const uint8_t *) 0xFFABE500)
+static uint8_t d4_huff_saved[96];
+static int d4_huff_on = 0;
+
+static int d4_set_huffman(const uint8_t * tables)
+{
+    if (!tables)
+    {
+        return 0;
+    }
+    /* only over Canon's own table, as this firmware has it */
+    if (memcmp(D4_HUFF_RAM, D4_HUFF_ROM, sizeof(d4_huff_saved)) != 0)
+    {
+        return -1;
+    }
+    memcpy(d4_huff_saved, D4_HUFF_RAM, sizeof(d4_huff_saved));
+    memcpy(D4_HUFF_RAM, tables, sizeof(d4_huff_saved));
+    d4_huff_on = 1;
+    return 0;
+}
+
+static void d4_restore_huffman()
+{
+    if (d4_huff_on)
+    {
+        memcpy(D4_HUFF_RAM, d4_huff_saved, sizeof(d4_huff_saved));
+        d4_huff_on = 0;
+    }
+}
+
 /* set to the variant (5, 6) while waiting for the vsync hook; the hook
  * sets it to 1 when it has released RABBIT */
 volatile int lossless_d4_armed = 0;
@@ -471,7 +517,7 @@ int lossless_compress_raw_rectangle(
     if (d4_direct)
     {
         /* RDMAC -> RABBIT -> WDMAC; none of Canon's PREPRO lists */
-        ttj4_direct_cmd1[3] = (lossless_d4_variant == 3) ? 0x008 : 0xE08;
+        ttj4_direct_cmd1[3] = (lossless_d4_variant == 3) ? 0x008 : lossless_d4_mode;
         ttj4_direct_cmd1[5] = PACK32(width - 1, height - 1);
         TTL_Args.engio_cmd_1_prepare   = ttj4_direct_cmd1;
         TTL_Args.engio_cmd_2_prepare   = 0;
@@ -841,6 +887,12 @@ int lossless_live_stream()
  * on (T3-M32: whether the encoder needs it) */
 uint32_t lossless_live_diag[9];
 
+/* the first JPCORE error code of a run, 0 if none: what JpCoreErrorCBR
+ * (FF2FE574) gets and stores at ttj4_state + 0x38, the low byte of
+ * JPCORE + 0x20 (interrupt handler FF1D5D20).  T3-M38: every frame with a
+ * replaced Huffman table ended this way; the code says why. */
+uint32_t lossless_live_err_code;
+
 static void * (*d4_frame_cbr)(void * done, int size, int err) = NULL;
 static struct memSuite * d4_suite = NULL;
 static struct memChunk * d4_chunk = NULL;
@@ -1024,6 +1076,7 @@ int lossless_live_begin(int x, int y, int width, int height, void * dst, int dst
         return -1;
     }
     memset(lossless_live_diag, 0, sizeof(lossless_live_diag));
+    lossless_live_err_code = 0;
     d4_suite = CreateMemorySuite(dst, dst_size, 0);
     if (!d4_suite)
     {
@@ -1031,10 +1084,18 @@ int lossless_live_begin(int x, int y, int width, int height, void * dst, int dst
     }
     d4_chunk = GetFirstChunkFromSuite(d4_suite);
     if (!d4_chunk || d4_chunk->memory_address != dst
-        || d4_set_window(x, y, width, height) < 0)
+        || d4_set_huffman(lossless_live_huffman) < 0)
     {
         /* the layout PackMem reads (see above) is not what we patch,
-         * or a window that does not fit */
+         * or Canon's Huffman table is not where we expect it */
+        DeleteMemorySuite(d4_suite);
+        d4_suite = NULL;
+        return -1;
+    }
+    if (d4_set_window(x, y, width, height) < 0)
+    {
+        /* a window that does not fit */
+        d4_restore_huffman();
         DeleteMemorySuite(d4_suite);
         d4_suite = NULL;
         return -1;
@@ -1052,6 +1113,7 @@ int lossless_live_begin(int x, int y, int width, int height, void * dst, int dst
     if (r < 0)
     {
         d4_restore_window();
+        d4_restore_huffman();
         DeleteMemorySuite(d4_suite);
         d4_suite = NULL;
         return r;
@@ -1088,6 +1150,7 @@ int lossless_live_end()
         d4_frame_cbr(aborted, 0, 2);
     }
     d4_restore_window();
+    d4_restore_huffman();
     DeleteMemorySuite(d4_suite);
     d4_suite = NULL;
     return lossless_live_diag[0];
@@ -1133,6 +1196,10 @@ void lossless_live_vsync()
     {
         int size = MEM(ttj4_state + 0x34);
         int err = MEM(ttj4_state + 0x38) != 0;
+        if (err && !lossless_live_err_code)
+        {
+            lossless_live_err_code = MEM(ttj4_state + 0x38);
+        }
         if (!size && !err)
         {
             /* JPCORE finishes within the frame (T3-M22): busy means stuck */
