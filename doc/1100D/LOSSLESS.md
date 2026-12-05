@@ -331,7 +331,9 @@ the table to replace.
   buffer while cropped.  It draws (moving picture, no frame lost at
   1280x720), but squeezed 2x: `raw_force_aspect_ratio` compared scales
   per LiveView pixel, and the 1100D's are 1:2.  T3-M37: compared per
-  screen pixel.  (A hold of the
+  screen pixel.  Confirmed: right proportions, about 4 colour draws a
+  second (about 200 ms each, priority below the writers), every frame
+  recorded.  (A hold of the
   previous buffer hides the pink at 12.5 fps only: dropped, T3-M27.)
 - Modules share one `lossless.c`: ML's TCC loader resolves duplicate
   globals to the first module loaded (T3-M26).  `silent`, `mlv_lite`
