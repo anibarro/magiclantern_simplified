@@ -328,7 +328,10 @@ the table to replace.
   the display filter's 691 kB output buffer: it cannot be allocated
   while mlv_lite holds all shoot memory, so the draw is skipped.
   T3-M36: a low-priority mlv_lite task draws into the frozen shown
-  buffer while cropped.  (A hold of the
+  buffer while cropped.  It draws (moving picture, no frame lost at
+  1280x720), but squeezed 2x: `raw_force_aspect_ratio` compared scales
+  per LiveView pixel, and the 1100D's are 1:2.  T3-M37: compared per
+  screen pixel.  (A hold of the
   previous buffer hides the pink at 12.5 fps only: dropped, T3-M27.)
 - Modules share one `lossless.c`: ML's TCC loader resolves duplicate
   globals to the first module loaded (T3-M26).  `silent`, `mlv_lite`
