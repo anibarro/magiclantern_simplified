@@ -293,8 +293,14 @@ draw_meter(
         row += pitch / 4;
     }
     
-    // Write the current level
-    bmp_printf( FONT(FONT_SMALL, COLOR_WHITE, COLOR_BLACK), x_origin, y_origin, "%s %02d", label, MIN(db_peak, -1) );
+    // Write the current level; if the label and the level don't fit in
+    // the space left of the meter (wide FONT_SMALL, on low resolution
+    // displays), write the level alone
+    int label_room = AUDIO_METER_OFFSET * 4 / fontspec_width(FONT_SMALL);
+    if ((int) strlen(label) + 4 <= label_room)
+        bmp_printf( FONT(FONT_SMALL, COLOR_WHITE, COLOR_BLACK), x_origin, y_origin, "%s %02d", label, MIN(db_peak, -1) );
+    else
+        bmp_printf( FONT(FONT_SMALL, COLOR_WHITE, COLOR_BLACK), x_origin, y_origin, "%02d", MIN(db_peak, -1) );
 }
 
 
