@@ -260,11 +260,6 @@ MENU_UPDATE_FUNC(tasks_print)
             
             memcpy(short_name, name, MIN(sizeof(short_name)-2, strlen(name)));
 
-            /* a wide FONT_SMALL (low resolution displays) can't fit the
-             * full line (about 45 characters) in a 360-pixel column:
-             * print a shorter one */
-            int compact = font_small.width * 45 > 360;
-
             #ifdef CONFIG_TSKMON
             /* print stack/cpu usage details */
             if(tasks_show_flags & 2)
@@ -273,17 +268,9 @@ MENU_UPDATE_FUNC(tasks_print)
                 int cpu_percent_abs_dec = tskmon_task_loads[task_id].absolute % 10;
                 int cpu_percent_rel = tskmon_task_loads[task_id].relative / 10;
                 int cpu_percent_rel_dec = tskmon_task_loads[task_id].relative % 10;
-
-                if (compact)
-                {
-                    short_name[15] = 0;
-                    bmp_printf(SHADOW_FONT(FONT(FONT_SMALL, cpu_percent_rel < 50 ? COLOR_WHITE : cpu_percent_rel < 90 ? COLOR_YELLOW : COLOR_RED, 38)), x, y,
-                    "%3d %s %2d.%1d%%",
-                    task_id, short_name, cpu_percent_rel, cpu_percent_rel_dec);
-                }
-                else
-                bmp_printf(SHADOW_FONT(FONT(FONT_SMALL, cpu_percent_rel < 50 ? COLOR_WHITE : cpu_percent_rel < 90 ? COLOR_YELLOW : COLOR_RED, 38)), x, y,
-                "%3d %s: a=%2d.%1d%% r=%2d.%1d%%\n",
+                
+                bmp_printf(SHADOW_FONT(FONT(FONT_SMALL, cpu_percent_rel < 50 ? COLOR_WHITE : cpu_percent_rel < 90 ? COLOR_YELLOW : COLOR_RED, 38)), x, y, 
+                "%3d %s: a=%2d.%1d%% r=%2d.%1d%%\n", 
                 task_id, short_name, cpu_percent_abs, cpu_percent_abs_dec, 0, cpu_percent_rel, cpu_percent_rel_dec, 0);
             }
             else
@@ -302,29 +289,13 @@ MENU_UPDATE_FUNC(tasks_print)
                 {
                     color = 50;
                 }
-
-                if (compact)
-                {
-                    short_name[18] = 0;
-                    bmp_printf(SHADOW_FONT(FONT(FONT_SMALL, color, 38)), x, y,
-                    "%3d %s m=%2d%%",
-                    task_id, short_name, mem_percent);
-                }
-                else
-                bmp_printf(SHADOW_FONT(FONT(FONT_SMALL, color, 38)), x, y,
+                
+                bmp_printf(SHADOW_FONT(FONT(FONT_SMALL, color, 38)), x, y, 
                 "%3d %s: p=%2x w=%2x m=%2d%% %d\n", 
                 task_id, short_name, task_attr.pri, task_attr.wait_id, mem_percent, 0, task_attr.state);
             }
             #else
                 int mem_percent = task_attr.used * 100 / task_attr.size;
-                if (compact)
-                {
-                    short_name[18] = 0;
-                    bmp_printf(SHADOW_FONT(FONT(FONT_SMALL, task_id >= 99 ? COLOR_RED : COLOR_WHITE, 38)), x, y,
-                    "%3d %s m=%2d%%",
-                    task_id, short_name, mem_percent);
-                }
-                else
                 bmp_printf(SHADOW_FONT(FONT(FONT_SMALL, task_id >= 99 ? COLOR_RED : COLOR_WHITE, 38)), x, y, 
                 "%3d %s: p=%2x w=%2x m=%2d%% %d\n", 
                 task_id, short_name, task_attr.pri, task_attr.wait_id, mem_percent, 0, task_attr.state);

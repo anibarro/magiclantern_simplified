@@ -279,11 +279,10 @@ static int auto_ettr_get_correction()
     if (show_metered_areas)
     {
         /* show where exactly are those percentiles */
-        int fh = fontspec_height(FONT_SMALL);
-        bmp_printf(FONT(FONT_SMALL, COLOR_WHITE, COLOR_BLUE),   0, 20,          "Shadows    5%%   ");
-        bmp_printf(FONT(FONT_SMALL, COLOR_WHITE, COLOR_ORANGE), 0, 20 + fh,     "Midtones   50%%  ");
+        bmp_printf(FONT(FONT_SMALL, COLOR_WHITE, COLOR_BLUE),   0, 20, "Shadows    5%%   ");
+        bmp_printf(FONT(FONT_SMALL, COLOR_WHITE, COLOR_ORANGE), 0, 32, "Midtones   50%%  ");
         int hp = (1000 - auto_ettr_ignore);
-        bmp_printf(FONT(FONT_SMALL, COLOR_WHITE, COLOR_RED),    0, 20 + 2 * fh, "Highlights%3d.%d%%", hp/10, hp%10);
+        bmp_printf(FONT(FONT_SMALL, COLOR_WHITE, COLOR_RED),    0, 44, "Highlights%3d.%d%%", hp/10, hp%10);
         zebra_highlight_raw_advanced(
             (struct raw_highlight_info [])
             {

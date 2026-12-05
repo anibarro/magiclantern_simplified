@@ -248,14 +248,7 @@ void bmp_putpixel_fast(uint8_t * const bvram, int x, int y, uint8_t color);
 #define FONT_CANON    FONT_DYN(7, COLOR_WHITE, COLOR_BLACK) /* uses a different backend */
 
 /* common fonts */
-#ifdef CONFIG_LOW_RESOLUTION_DISPLAY
-/* the ~320x240 LCD shows the 720x480 overlay at less than half size:
- * term12 (1-pixel strokes) becomes unreadable, term20 (2-pixel
- * strokes) stays readable */
-#define FONT_SMALL      FONT_MONO_20
-#else
 #define FONT_SMALL      FONT_MONO_12
-#endif
 #define FONT_MED        FONT_SANS_23
 #define FONT_MED_LARGE  FONT_SANS_28
 #define FONT_LARGE      FONT_SANS_32

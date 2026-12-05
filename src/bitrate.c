@@ -363,17 +363,14 @@ void time_indicator_show()
 
     if (bitrate_indicator)
     {
-        /* the Q column ends at 680 + 5 characters: keep it on screen
-         * with a wide FONT_SMALL (low resolution displays) */
-        int xq = MIN(680, 720 - font_small.width * 5);
         bmp_printf( FONT_SMALL,
-            xq - font_small.width * 5,
+            680 - font_small.width * 5,
             55,
             "A%3d ",
             movie_bytes_written_32k * 32 * 80 / 1024 / movie_elapsed_time_01s);
 
         bmp_printf(FONT_SMALL,
-            xq - font_small.width * 5,
+            680 - font_small.width * 5,
             55 + font_small.height,
             "B%3d ",
             measured_bitrate
@@ -381,7 +378,7 @@ void time_indicator_show()
 #ifdef FEATURE_NITRATE
         int fnts = FONT(FONT_SMALL, COLOR_WHITE, mvr_config.actual_qscale_maybe == -16 ? COLOR_RED : COLOR_BLACK);
         bmp_printf(fnts,
-            xq,
+            680,
             55 + font_small.height,
             " Q%s%02d",
             mvr_config.actual_qscale_maybe < 0 ? "-" : "+",
