@@ -498,7 +498,7 @@ static int audio_meters_step( int reconfig_audio )
         {
             #if defined(CONFIG_600D) || defined(CONFIG_7D) || defined(CONFIG_5D4)
             audio_configure(1);
-            #elif defined(CONFIG_650D) || defined(CONFIG_700D) || defined(CONFIG_EOSM) || defined(CONFIG_100D) || defined(CONFIG_70D)
+            #elif defined(CONFIG_650D) || defined(CONFIG_700D) || defined(CONFIG_EOSM) || defined(CONFIG_100D) || defined(CONFIG_70D) || defined(CONFIG_1100D)
             void PowerMicAmp();
             PowerMicAmp(0);
             #endif
@@ -532,7 +532,7 @@ static void audio_common_task(void * unused)
     audio_levels[0].avg = audio_levels[1].avg = 0;
 
     /* some models require the audio to be enabled using audio_configure() */
-    #if defined(CONFIG_600D) || defined(CONFIG_650D) || defined(CONFIG_700D) || defined(CONFIG_EOSM) || defined(CONFIG_100D) || defined(CONFIG_70D)
+    #if defined(CONFIG_600D) || defined(CONFIG_650D) || defined(CONFIG_700D) || defined(CONFIG_EOSM) || defined(CONFIG_100D) || defined(CONFIG_70D) || defined(CONFIG_1100D)
     int reconfig_audio = 0; // Needed to turn on Audio IC at boot, maybe need for 100D
     #else
     int reconfig_audio = 1;
