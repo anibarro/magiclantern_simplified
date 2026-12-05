@@ -292,6 +292,12 @@ Prepare (FF2FE5B8, lossless type 0 -> FF1D5598) loads the DHT from.
   be cut at the bottom (C0F13068), not yet the top or the width.  To
   find out: whether RABBIT can skip lines / columns of its input, or
   whether the stream itself can be made smaller (sensor readout window).
-- LiveView: pink at every compressed frame (T3-M25 tests covering it);
-  at every frame, only an ML preview from ML's raw copy can work.
+- LiveView: pink at every compressed frame.  T3-M25: covers from the
+  vsync callback come too late.  ROM: Canon's DisplayState input 19
+  stores the buffer to show at 0x2438 (0x238C + 0xAC), input 20
+  programs the display from it; ML's display filters write 0x2438
+  just before input 20.  T3-M26: hold the last good buffer there when
+  the new one is pink.  At every frame, only an ML preview from ML's
+  raw copy can work (also a display filter: why it was not active in
+  T3-M24 is logged in T3-M26).
 - Smaller files: Huffman table from the image (see T3-M24 section).
