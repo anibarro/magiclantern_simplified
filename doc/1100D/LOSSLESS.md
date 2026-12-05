@@ -67,3 +67,45 @@ TwoInTwoOutLosslessPath_args` in `lossless.c`): +0x38 LuckyEnable,
 Risks: JPCORE is also Canon's H.264 encoder (only in use while Canon
 records H.264, not in RAW mode); a wrong resource list or register can
 hang the engine (battery pull), not the card.
+
+## Port status (T3-M16)
+
+Done offline, see `doc/1100D/tests/T3-M16.md`: resource list found
+(Canon builds it from the args: `FF2FDF20(args)` = CreateResLockEntry
+on args[0..1]; RAW list at RAM 0x7628), no SetFlags step on this path,
+slicing understood (input EDMAC order from the register list; JPCORE
+gets width/4 x height, 4 components), size register 0xC0F13068.
+Canon's caller `FF092B54` also passes a per-shot register list
+(VARIABLE_DATA object) as engio_cmd_2 and the RAW_OBWB table; we pass
+neither, as on DIGIC 5.
+
+T3-M16 hung before compressing: `LockEngineResources` blocks forever
+on a resource that is already locked, and LiveView holds part of
+Canon's RAW list (Canon compresses CR2s only after LiveView stops).
+The port now checks the resource table first and returns -5 instead.
+T3-M17 logs which resources LiveView holds and which lock entries hold
+them; the resource list (or the routing) is chosen from that.
+
+## T3-M17: LiveView uses the CR2 route's front blocks (blocked)
+
+LiveView holds 5000f, 5001a and 80000 in both modes (and 130003-5 in
+photo mode).  These are not idle reservations: 80000 is the C0F0D
+block and the 0x5xxxx pair the C0F08 0x070 / 0x540 sub-blocks, and
+LiveView's register lists program C0F08 0x540 and C0F0D with the
+LiveView frame size (1496x968) and run them every frame.  Canon's raw
+encoder route (read connection 0 -> C0F08 -> C0F0D -> JPCORE) cannot
+run while LiveView streams.  Details in `tests/T3-M17.md`.
+
+Ways forward, none of them a port any more:
+
+1. Find another way into JPCORE for raw pixels (for example a YUV
+   input path in lossless mode, 4 components): new reverse
+   engineering of the JPCORE input modules (0x6xxxx, 0x13xxxx), with
+   one LiveView conflict (60009) already known.
+2. Share C0F0D / C0F08 0x540 with LiveView between frames: save
+   LiveView's settings, compress in the gap, restore.  Needs the
+   frame timing and enough idle time per frame (1280x720 at ~64 MB/s
+   is ~25 ms of a 40 ms frame); fragile.
+3. Park T18.  The lossless code stays uncommitted (it now fails at once
+   with -5 instead of hanging); `mlv_lite` keeps uncompressed formats
+   only.
