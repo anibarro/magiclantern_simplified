@@ -356,3 +356,9 @@ the table to replace.
   with categories 0..14 gives 10-bit at 5.12 bpp (-44% against 14-bit).
   mlv_lite 10-bit with Canon's table: every frame, black 127, white
   1023.  T3-M40 (sheet): mlv_lite with our 10 and 12-bit tables.
+  T3-M40: every frame at 10 and 12-bit, x5 2160x694 at 10-bit
+  continuous (29 MB/s); but lj92.c (MLV App, mlv_dump) uses only the
+  first Huffman table for all components, so both slots must be the
+  same.  T3-M41: clips open in MLV App; every frame decodes with
+  lj92.c.  T3-M42 (sheet): crop placement to the line (to drop the
+  24-line margin) and the preview draw cost (tables cached in raw.c).
