@@ -292,12 +292,16 @@ Prepare (FF2FE5B8, lossless type 0 -> FF1D5598) loads the DHT from.
   be cut at the bottom (C0F13068), not yet the top or the width.  To
   find out: whether RABBIT can skip lines / columns of its input, or
   whether the stream itself can be made smaller (sensor readout window).
-- LiveView: pink at every compressed frame.  T3-M25: covers from the
-  vsync callback come too late.  ROM: Canon's DisplayState input 19
-  stores the buffer to show at 0x2438 (0x238C + 0xAC), input 20
-  programs the display from it; ML's display filters write 0x2438
-  just before input 20.  T3-M26: hold the last good buffer there when
-  the new one is pink.  At every frame, only an ML preview from ML's
-  raw copy can work (also a display filter: why it was not active in
-  T3-M24 is logged in T3-M26).
+- LiveView at every frame: Canon's LiveView image of every compressed
+  frame is pink (T3-M23, T3-M26), so the only preview is ML's, drawn
+  from ML's raw copy (`mlv_lite` "Auto" / "Framing", a display filter:
+  ML writes 0x2438 just before Canon's display update, DisplayState
+  input 20; ROM in `tests/T3-M26.md`).  ML's preview never came on in
+  T3-M24 / T3-M26 recordings: why is open.  Also open: whether ML's raw
+  copy stays valid when every frame is compressed.  (A hold of the
+  previous buffer hides the pink at 12.5 fps only: dropped, T3-M27.)
+- Modules share one `lossless.c`: ML's TCC loader resolves duplicate
+  globals to the first module loaded (T3-M26).  `silent`, `mlv_lite`
+  and `lltest` all link it; a test module's settings change
+  `mlv_lite`'s.
 - Smaller files: Huffman table from the image (see T3-M24 section).
