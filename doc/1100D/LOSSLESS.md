@@ -278,3 +278,20 @@ a RAM copy of its lossless parameter table before every frame; a table
 built from the image itself (sampled while recording) gave -14% at
 14-bit ISO 100 on the 5D3.  For the 1100D: find the RAM copy our
 Prepare (FF2FE5B8, lossless type 0 -> FF1D5598) loads the DHT from.
+
+### Open for lossless RAW video (after T3-M24)
+
+- Frame rate: 12.5 fps (every second frame) is temporary; target every
+  frame.  The encoder finishes within the frame; the per-frame Canon
+  Prepare / Start / Stop is what costs a frame.  Needs a restart
+  between frames from the vsync callback (WR1 address, JPCORE restart,
+  RABBIT reset / release), studied offline first.  25 fps needs about
+  40-43 MB/s (card: 36 MB/s measured at 96 MHz).
+- Crop / resolution menu: ignored with lossless (user, T3-M24).  The
+  encoder takes whole stream lines from the frame start: the height can
+  be cut at the bottom (C0F13068), not yet the top or the width.  To
+  find out: whether RABBIT can skip lines / columns of its input, or
+  whether the stream itself can be made smaller (sensor readout window).
+- LiveView: pink at every compressed frame (T3-M25 tests covering it);
+  at every frame, only an ML preview from ML's raw copy can work.
+- Smaller files: Huffman table from the image (see T3-M24 section).
