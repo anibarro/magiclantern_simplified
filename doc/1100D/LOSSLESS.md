@@ -218,3 +218,24 @@ brighter above black, has a fixed per-pixel dark pattern (std ~24 vs
 6.6) and uncorrected defect pixels: RABBIT taps the stream before
 Canon's corrections (probably LiveView's PROC24 path).  Open: which
 selector picks RABBIT's input.  Details in `tests/T3-M20.md`.
+
+### T3-M21 result: the stream is the raw sensor data, defects marked 0
+
+RABBIT's stream is bit-exact with ML's raw copy taken from PACK32_ISEL
+sources 0, 1, 7 or 11 (every pixel of 1496x967 equal).  That stage is
+the sensor data before two Canon steps: 352 defect pixels set to 0
+(same positions in every frame; T3-M20's "dark pattern, std 24" was
+only these zeros: robust dark noise is 7.4) and, in source 5 (ML's
+default copy), a scale of about 1/1.15 above black.  Source 4 is the
+stream with the defects interpolated, sources 6 and 9 the scaled data
+with the defects still 0.  The stream clips at 16383 where source 5
+reaches about 14500 (so about 0.1 EV less highlight range than ML's
+current raw).  Sources 2, 3, 8, 10, 12-15 give no copy.  Setting
+OBWB/PROC24/PACK32/PACK16_ISEL2 or TAIWAN_ISEL for a frame did not
+change the stream.
+
+So the stream is usable for RAW video as is: the defects are marked
+with 0 and sit at fixed positions (ML or post can interpolate them;
+MLV tools already fix bad pixels), white level 16383, black 2048.
+Next: per-frame operation (sustained frame rate) for `mlv_lite`.
+Details in `tests/T3-M21.md`.
