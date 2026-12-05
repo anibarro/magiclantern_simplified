@@ -316,14 +316,19 @@ the table to replace.
   copy once `C0F06000 = 1` applies it (width a multiple of 8, start
   even; Canon's display freezes while cropped).  T3-M35 (sheet):
   `mlv_lite`'s resolution menu crops this way (up to 1424x926).
+  T3-M35: works, every frame at 1280x720 and 1424x926, no optical
+  black left; defect zeros at wrong places after a crop.
 - LiveView at every frame: Canon's LiveView image of every compressed
   frame is pink (T3-M23, T3-M26), so the only preview is ML's, drawn
   from ML's raw copy (`mlv_lite` "Auto" / "Framing", a display filter:
   ML writes 0x2438 just before Canon's display update, DisplayState
   input 20; ROM in `tests/T3-M26.md`).  ML's preview never came on in
   T3-M24 / T3-M26 recordings: why is open.  Also open: whether ML's raw
-  copy stays valid when every frame is compressed.  T3-M35 logs the
-  preview gates and draws into the frozen shown buffer.  (A hold of the
+  copy stays valid when every frame is compressed.  T3-M35: the cause is
+  the display filter's 691 kB output buffer: it cannot be allocated
+  while mlv_lite holds all shoot memory, so the draw is skipped.
+  T3-M36: a low-priority mlv_lite task draws into the frozen shown
+  buffer while cropped.  (A hold of the
   previous buffer hides the pink at 12.5 fps only: dropped, T3-M27.)
 - Modules share one `lossless.c`: ML's TCC loader resolves duplicate
   globals to the first module loaded (T3-M26).  `silent`, `mlv_lite`
