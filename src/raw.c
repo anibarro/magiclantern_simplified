@@ -998,7 +998,9 @@ int raw_update_params_work()
         #endif
 
         #ifdef CONFIG_1100D
-        skip_top = 16;
+        /* x5: rows 16-45 hold another readout (shifted, noisier), the
+         * same 30 rows in every frame of two clips (T3-M10, T3-M11) */
+        skip_top = zoom ? 46 : 16;
         skip_left = zoom ? 72 : 68;
         #endif
 
@@ -1228,6 +1230,10 @@ int raw_update_params_work()
         raw_capture_info.skipping_y = 0; raw_capture_info.binning_y  = mv720 ? 5 : 3;
 #elif defined(CONFIG_EOSM)
         raw_capture_info.binning_y  = 1; raw_capture_info.skipping_y = (mv720 || !RECORDING_H264) ? 4 : 2;
+#elif defined(CONFIG_1100D)
+        /* 720p is the top movie mode here; it reads 3x3 like 1080p on
+         * other cams (raw buffer 1496x967 in 720p, as in 640x480) */
+        raw_capture_info.binning_y  = 1; raw_capture_info.skipping_y = 2;
 #else
         raw_capture_info.binning_y  = 1; raw_capture_info.skipping_y = mv720 ? 4 : 2;
 #endif

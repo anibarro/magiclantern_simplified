@@ -2698,6 +2698,48 @@ static void edmac_cbr_w(void *ctx)
     edmac_copy_rectangle_adv_cleanup();
 }
 
+/* Wait for the previous EDMAC copy, at most 1 s.  A copy that never
+ * completes (no write interrupt) would leave edmac_memcpy_sem taken: the
+ * next copy, or the stop message, would then block compress_task forever,
+ * with the EDMAC resources still locked.  On timeout, abort both channels,
+ * release the copy ourselves and stop recording.
+ * Returns 0 if the copy finished, -1 if it was aborted. */
+static int edmac_wait_previous_copy()
+{
+    int t0 = get_ms_clock();
+    while (edmac_active && get_ms_clock() - t0 < 1000)
+    {
+        msleep(10);
+    }
+    if (!edmac_active)
+    {
+        return 0;
+    }
+
+    extern uint32_t edmac_read_chan, edmac_write_chan;
+    AbortEDmac(edmac_read_chan);
+    AbortEDmac(edmac_write_chan);
+
+    /* the abort callback (edmac_cbr_w) normally cleans up */
+    t0 = get_ms_clock();
+    while (edmac_active && get_ms_clock() - t0 < 50)
+    {
+        msleep(10);
+    }
+
+    uint32_t old = cli();
+    if (edmac_active)
+    {
+        edmac_active = 0;
+        edmac_copy_rectangle_adv_cleanup();
+    }
+    sei(old);
+
+    printf("EDMAC copy timed out, aborted.\n");
+    buffer_full = 1;
+    return -1;
+}
+
 static void compress_task()
 {
     ASSERT(compress_mq == 0);
@@ -2735,6 +2777,9 @@ static void compress_task()
 
             if (OUTPUT_COMPRESSION == 0)
             {
+                /* no copy may run when the channels are unlocked */
+                edmac_wait_previous_copy();
+
                 /* exclusive edmac access no longer needed */
                 edmac_memcpy_res_unlock();
                 printf("EDMAC copy resources unlocked.\n");
@@ -2819,14 +2864,21 @@ static void compress_task()
         }
         else
         {
+            /* never block in edmac_copy_rectangle_cbr_start() */
+            edmac_wait_previous_copy();
+
             edmac_active = 1;
-            edmac_copy_rectangle_cbr_start(
+            if (!edmac_copy_rectangle_cbr_start(
                 (void*)out_ptr, fullSizeBuffer,
                 raw_info.pitch, (skip_x + 7)/8*BPP, skip_y/2*2,
                 res_x * BPP/8, 0, 0,
                 res_x * BPP/8, res_y,
-                &edmac_cbr_r, &edmac_cbr_w, NULL
-            );
+                &edmac_cbr_r, &edmac_cbr_w, NULL))
+            {
+                /* refused (invalid size): nothing started, no callback */
+                edmac_active = 0;
+                buffer_full = 1;
+            }
         }
         
         /* mark it as completed */

@@ -1,6 +1,7 @@
 #include "sd_pll.h"
 #include "module.h"
 #include "dryos.h"
+#include "menu.h"
 
 // We don't know how to access SD UHS modes on Digic 4 cams,
 // but it is possible to change what we believe is the PLL clock
@@ -105,6 +106,46 @@ static MENU_UPDATE_FUNC(SD_PLL_update)
         MENU_SET_WARNING(MENU_WARN_ADVICE, "Restart cam to apply change");
 }
 
+// What the hardware runs at now: the divider and the select bits, read back
+static MENU_UPDATE_FUNC(SD_PLL_actual_update)
+{
+    uint32_t pll = MEM(CLOCK_SD_PLL_ADDR);
+    uint32_t sel = (MEM(CLOCK_SELECT_ADDR) & CLOCK_SELECT_48MHz) >> 24;
+    int gate = !!(MEM(CLOCK_CONTROL_ADDR) & CLOCK_DEVICE_SD);
+
+    const char *mhz = "?";
+    if (pll == SD_PLL_values[0]) mhz = "48 MHz";
+    if (pll == SD_PLL_values[1]) mhz = "72 MHz";
+    if (pll == SD_PLL_values[2]) mhz = "96 MHz";
+
+    MENU_SET_VALUE("%s", mhz);
+    MENU_SET_RINFO("%x", pll);
+    MENU_SET_WARNING(MENU_WARN_INFO,
+        "0xC04000BC = %x, select %d (3: 48 MHz base), SD clock gate %s.",
+        pll, sel, gate ? "on" : "off (idle)");
+}
+
+// The card's product name, as Canon reads it from the card ID (CID) at
+// start-up.  Canon keeps only these 5 characters (sdSendCID, 1100D 1.0.5:
+// 0xFF4C6200 stores them at 0x155B0); maker, serial and date go only to
+// its debug log.
+static MENU_UPDATE_FUNC(SD_card_name_update)
+{
+    if (!is_camera("1100D", "1.0.5"))
+    {
+        MENU_SET_VALUE("?");
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Card name address only known on the 1100D 1.0.5.");
+        return;
+    }
+    char name[6];
+    memcpy(name, (void *)0x155B0, 5);
+    name[5] = 0;
+    for (int i = 0; i < 5; i++)
+        if (name[i] && (name[i] < 0x20 || name[i] > 0x7E))
+            name[i] = '?';
+    MENU_SET_VALUE("%s", name);
+}
+
 static struct menu_entry SD_PLL_menu[] = {
     {
         .name    = "SD frequency",
@@ -112,7 +153,22 @@ static struct menu_entry SD_PLL_menu[] = {
         .max     = COUNT(SD_PLL_values) - 1,
         .choices = CHOICES("48 MHz (stock)", "72 MHz", "96 MHz"),
         .update  = SD_PLL_update,
-        .help    = "SD bus clock. Applied at module load; restart to take effect"
+        .help    = "SD bus clock. Applied at module load; restart to take effect",
+        .children = (struct menu_entry[]) {
+            {
+                .name   = "Clock in use",
+                .update = SD_PLL_actual_update,
+                .icon_type = IT_ALWAYS_ON,
+                .help   = "Read back from the clock registers.",
+            },
+            {
+                .name   = "Card",
+                .update = SD_card_name_update,
+                .icon_type = IT_ALWAYS_ON,
+                .help   = "Product name from the card ID (CID), as Canon read it at start-up.",
+            },
+            MENU_EOL,
+        },
     },
 };
 
