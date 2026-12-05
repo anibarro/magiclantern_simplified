@@ -278,6 +278,10 @@ a RAM copy of its lossless parameter table before every frame; a table
 built from the image itself (sampled while recording) gave -14% at
 14-bit ISO 100 on the 5D3.  For the 1100D: find the RAM copy our
 Prepare (FF2FE5B8, lossless type 0 -> FF1D5598) loads the DHT from.
+T3-M28 (ROM): for RAW (SamplePrecision 0xE) Prepare calls FF1D5624(1)
+and FF1D564C(xRes, yRes, 0x769F0) -> FF1D6A54, which writes JPCORE's
+tables C0E00400 / C0E00440 (12 words each) from RAM 0x769F0 / 0x76A20:
+the table to replace.
 
 ### Open for lossless RAW video (after T3-M24)
 
@@ -287,6 +291,11 @@ Prepare (FF2FE5B8, lossless type 0 -> FF1D5598) loads the DHT from.
   between frames from the vsync callback (WR1 address, JPCORE restart,
   RABBIT reset / release), studied offline first.  25 fps needs about
   40-43 MB/s (card: 36 MB/s measured at 96 MHz).
+  T3-M28: a restart from the vsync without Prepare: the next frame
+  stalls; and every frame compressed trips Canon's Evf assert after 32
+  frames ("32 frames continuous EngineError"), cleared per frame since
+  T3-M29.  T3-M29 compares a full Stop / Prepare / Start per frame
+  (without unlock / lock) with lighter restarts.
 - Crop / resolution menu: ignored with lossless (user, T3-M24).  The
   encoder takes whole stream lines from the frame start: the height can
   be cut at the bottom (C0F13068), not yet the top or the width.  To
