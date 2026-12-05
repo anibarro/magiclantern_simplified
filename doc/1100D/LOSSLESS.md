@@ -309,6 +309,9 @@ the table to replace.
   be cut at the bottom (C0F13068), not yet the top or the width.  To
   find out: whether RABBIT can skip lines / columns of its input, or
   whether the stream itself can be made smaller (sensor readout window).
+  T3-M33 (sheet): RABBIT cannot (size register only, counts pixels
+  without line sync, T3-M19 data); the test shrinks Canon's raw window
+  C0F06084 / C0F06088 instead (optical black off; centred 1280x720).
 - LiveView at every frame: Canon's LiveView image of every compressed
   frame is pink (T3-M23, T3-M26), so the only preview is ML's, drawn
   from ML's raw copy (`mlv_lite` "Auto" / "Framing", a display filter:
