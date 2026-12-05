@@ -328,6 +328,15 @@ fontspec_width(uint32_t fontspec)
 int bmp_printf( uint32_t fontspec, int x, int y, const char* fmt, ... );    /* returns width in pixels */
 int big_bmp_printf( uint32_t fontspec, int x, int y, const char* fmt, ... ); /* this one accepts larger strings */
 int bmp_string_width(int fontspec, const char* str);                  /* string width in pixels, with a given font */
+#ifdef CONFIG_LOW_RESOLUTION_DISPLAY
+/* text on the ~320x240 LCD's own pixel grid (see rbf_font.c); lx, ly in LCD pixels */
+int rbf_draw_string_lcd(uint32_t fontspec, int lx, int ly, const char *str);
+/* text in cells: term12 drawn 1:1 on the LCD, 8x12 LCD pixels per cell */
+#define LCD_TEXT_FONT FONT_MONO_12
+#define LCD_TEXT_COLS 40
+#define LCD_TEXT_ROWS 20
+int lcd_printf(uint32_t fontspec, int col, int row, const char *fmt, ...);
+#endif
 int bmp_strlen_clipped(int fontspec, const char* str, int maxlen);    /* string len (in chars), if you want to clip at maxlen pix */
 
 extern void

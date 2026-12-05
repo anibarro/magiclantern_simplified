@@ -779,3 +779,77 @@ int font_set_glyph_backend(uint32_t fontspec, const struct font_glyph_backend *b
     update_font_copies(f);
     return 0;
 }
+
+#ifdef CONFIG_LOW_RESOLUTION_DISPLAY
+/* Text on the LCD's own pixel grid.
+ *
+ * The ~320x240 LCD shows the 720x480 BMP scaled down by 9/4 across and
+ * 2 down, so a 1-2 pixel stroke drawn at BMP resolution can vanish or
+ * merge with its neighbour.  Here each glyph pixel becomes one LCD
+ * pixel: the BMP block x = [X*9/4, (X+1)*9/4), y = [2Y, 2Y+2), so it
+ * survives the scaling whatever the phase.  The glyphs come from an RBF
+ * font (fontspec) and are drawn at their native size in LCD pixels.
+ * lx, ly: LCD pixels.  Returns the width drawn, in LCD pixels. */
+static void lcd_block(uint8_t *vram, int X, int Y, uint8_t color)
+{
+    int x0 = X * 9 / 4, x1 = (X + 1) * 9 / 4;
+    int y0 = Y * 2;
+    if (X < 0 || Y < 0 || x1 > 720 || y0 + 2 > 480)
+        return;
+    for (int y = y0; y < y0 + 2; y++)
+        for (int x = x0; x < x1; x++)
+            vram[y * BMPPITCH + x] = color;
+}
+
+int rbf_draw_string_lcd(uint32_t fontspec, int lx, int ly, const char *str)
+{
+    font *f = (font *) fontspec_font(fontspec)->bitmap;
+    uint8_t *vram = bmp_vram();
+    if (!f || !f->cTable || !vram)
+        return 0;
+
+    uint8_t fg = FONT_FG(fontspec);
+    uint8_t bg = FONT_BG(fontspec);
+    int h = f->hdr.height;
+    int X = lx;
+    for (; *str; str++)
+    {
+        int ch = (uint8_t) *str;
+        int w = f->wTable[ch];
+        char *cdata = rbf_font_char(f, ch);
+        for (int yy = 0; yy < h; yy++)
+        {
+            for (int xx = 0; xx < w; xx++)
+            {
+                int on = cdata && (cdata[yy * f->width / 8 + xx / 8] & (1 << (xx % 8)));
+                if (on)
+                    lcd_block(vram, X + xx, ly + yy, fg);
+                else if (bg != NO_BG_ERASE)
+                    lcd_block(vram, X + xx, ly + yy, bg);
+            }
+        }
+        X += w;
+    }
+    ml_refresh_display_needed = 1;
+    return X - lx;
+}
+#endif
+
+#ifdef CONFIG_LOW_RESOLUTION_DISPLAY
+/* Text in cells on the LCD grid: LCD_TEXT_COLS x LCD_TEXT_ROWS cells of
+ * the LCD text font (see bmp.h).  Returns the width drawn, in cells. */
+int lcd_printf(uint32_t fontspec, int col, int row, const char *fmt, ...)
+{
+    char buf[LCD_TEXT_COLS + 1];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+
+    int cw = fontspec_width(LCD_TEXT_FONT);
+    int ch = fontspec_height(LCD_TEXT_FONT);
+    uint32_t spec = FONT(LCD_TEXT_FONT, FONT_FG(fontspec), FONT_BG(fontspec));
+    buf[MAX(0, LCD_TEXT_COLS - col)] = 0; /* clip at the right edge */
+    return rbf_draw_string_lcd(spec, col * cw, row * ch, buf) / cw;
+}
+#endif
