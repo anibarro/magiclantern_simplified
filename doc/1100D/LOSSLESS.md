@@ -194,3 +194,16 @@ format is unknown (the PREPRO route unpacks ML's 14-bit packing before
 RABBIT); the test feeds 16-bit words and logs how far the read DMA got,
 so the bytes per pixel RABBIT takes and the decoded output tell the
 format.
+
+### T3-M19 result: route 0x12 compresses the LiveView stream
+
+In LiveView, route 0x12 completes in about 40 ms and writes a valid
+14-bit lossless JPEG, but of LiveView's own raw stream (row period
+1496 = LiveView raw width, the real scene, black ~2050), not of our
+read-DMA data; with LiveView off it stalls after the header.  Mode
+bits 8-11 select the precision (0xE08: 14-bit; 0x008: 12-bit, values
+>> 2).  This is an inline tap: lossless RAW video can come from the
+LiveView stream itself, no copy, nothing LiveView owns reprogrammed.
+To do: frame alignment (start at the frame start, size = the full
+LiveView raw frame), check against the raw buffer of the same frame,
+then per-frame operation for `mlv_lite`.  Details in `tests/T3-M19.md`.
