@@ -17,6 +17,26 @@ int lossless_compress_raw_rectangle(
     int width, int height
 );
 
+/* DIGIC 4 (1100D): the encoder cannot read a buffer in LiveView; it
+ * compresses the LiveView raw stream itself, every frame, the whole frame
+ * (doc/1100D/LOSSLESS.md, T3-M19..M31).
+ * lossless_live_stream(): 1 when compression works this way.
+ * lossless_live_begin() starts a run; the caller calls
+ * lossless_live_vsync() from its CBR_VSYNC callback, which hands each
+ * finished frame to frame_cbr and gets the next frame's buffer from it;
+ * lossless_live_end() stops.  A part of the frame (x, y, width, height)
+ * is cropped by Canon's raw window, restored at the end;
+ * lossless_live_window_ok() says whether Canon has replaced it since.
+ * Contract in lossless.c. */
+int lossless_live_stream();
+int lossless_live_begin(int x, int y, int width, int height, void * dst, int dst_size,
+    void * drain_src, void * (*frame_cbr)(void * done, int size, int err));
+void lossless_live_vsync();
+int lossless_live_end();
+int lossless_live_window_ok();
+void * lossless_live_shown_buffer();
+
+
 int lossless_decompress_raw(
     struct memSuite * src, void * dst,
     int width, int height,

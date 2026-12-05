@@ -3,6 +3,7 @@
 #include "lens.h"
 #include "raw.h"
 #include "edmac.h"
+#include "exmem.h"
 
 struct TwoInTwoOutLosslessPath_args
 { 
@@ -56,6 +57,108 @@ static struct TwoInTwoOutLosslessPath_args TTL_Args;
 static struct LockEntry * TTL_ResLock = 0;
 static struct semaphore * lossless_sem = 0;
 static int verbose = 0;
+
+/* 1100D (DIGIC 4): the same TwoInTwoOutJpegPath as the 700D (doc/1100D/LOSSLESS.md),
+ * but Prepare takes only the args, resources are locked separately, Finish
+ * only unlocks them and the output size is left in Canon's path state */
+static int ttj_d4 = 0;
+static void (*TTJ4_Prepare)(void * TTL_Args) = NULL;
+static unsigned int (*TTJ4_Finish)(void * ResLock) = NULL;
+uint32_t ttj4_state = 0;                    /* +0x34: output size (JpCoreCompleteCBR) */
+static uint32_t ttj4_cmd1[2 * 160 + 2];     /* Canon's first register list, without EDMAC registers */
+
+/* test knob (doc/1100D/LOSSLESS.md):
+ * 0 = Canon's CR2 route (read connection 0 -> PREPRO -> RABBIT; LiveView
+ *     uses PREPRO, so LiveView off only), total size only (as on DIGIC 5)
+ * 1 = the same, also the C0F12xxx block (Canon's second, preview output)
+ * 2-4 = direct route: read connection 5 -> RABBIT -> write connection 5,
+ *     RABBIT route 0x12 as set by Canon's unused setter FF3418D8; no PREPRO
+ *     register is written.  2: C0F13064 = 0xE08 (14-bit, as the CR2 route),
+ *     3: C0F13064 = 0x008 (as FF3418D8), 4: as 2 with RD1 flags 0 (as
+ *     Canon's raw decoder reads its read connection 5 input)
+ *     T3-M19: in LiveView route 0x12 compresses LiveView's raw stream (the
+ *     read DMA data is not used); it starts wherever the stream is.
+ * 5-6 = as 2, but RABBIT stays in reset after Start; the caller's vsync hook
+ *     releases it at the frame start when lossless_d4_armed >= 5
+ *     (5: C0F13060 = 0 only; 6: Canon's whole start sequence) */
+int lossless_d4_variant = 0;
+
+/* set to the variant (5, 6) while waiting for the vsync hook; the hook
+ * sets it to 1 when it has released RABBIT */
+volatile int lossless_d4_armed = 0;
+
+/* bits per pixel of the RD1 input stream (14 = ML's packed raw) */
+int lossless_d4_in_bpp = 14;
+
+/* after each call: JPCORE size (+0x34), JPCORE error (+0x38), RD1 pointer,
+ * RD1 start, WR1 pointer, WR1 start, RD1 state, WR1 state, ms waited,
+ * ms until the vsync hook released RABBIT (variants 5-6) */
+uint32_t lossless_d4_diag[10];
+
+/* our resource list (Canon's RAW list with our EDMACs) */
+uint32_t ttj4_resources[15];
+
+/* direct route: our EDMACs, read connection 5 (Canon's raw decoder input to
+ * RABBIT, FF3025B4), write connection 5 (the CR2 route's output), JPCORE
+ * and RABBIT (90000, a0000: the raw decoder's list FF5BCCCC has no other
+ * engine block) */
+uint32_t ttj4_res_direct[6];
+static struct LockEntry * ttj4_lock_direct = 0;
+
+/* direct route register lists; RABBIT's raw half (C0F13048-68): Canon's
+ * CR2 list resets it, sets mode, size and route, then the pre-JPCORE list
+ * enables it (C0F13048 = 3: encode, as in Canon's CR2 and JPEG encode lists;
+ * Canon's raw decoder uses 0x30) */
+static uint32_t ttj4_direct_cmd1[] = {
+    0xC0F13060, 0x80000000,
+    0xC0F13064, 0xE08,      /* mode (variant) */
+    0xC0F13068, 0,          /* size (w-1, h-1) */
+    0xC0F13050, 0x12,       /* route */
+    0xC0F13054, 0,
+    0xC0F13058, 0,
+    0xFFFFFFFF, 0xFFFFFFFF
+};
+static uint32_t ttj4_direct_pre[] = {
+    0xC0F13048, 3,
+    0xC0F13060, 0,
+    0xFFFFFFFF, 0xFFFFFFFF
+};
+static uint32_t ttj4_direct_pre_armed[] = {
+    0xC0F13048, 3,          /* RABBIT stays in reset (C0F13060) */
+    0xFFFFFFFF, 0xFFFFFFFF
+};
+static uint32_t ttj4_direct_stop[] = {
+    0xC0F13060, 0x80000000,
+    0xFFFFFFFF, 0xFFFFFFFF
+};
+
+/* LockEngineResources waits forever if any resource is taken (T3-M16:
+ * LiveView seems to hold some of the RAW path's processing blocks).
+ * Read Canon's resource table instead (FF1D7CAC does the same walk):
+ * global at MEM(0xFF1D7A18), +4: list heads per type (8 bytes each);
+ * node: +8 resource id, +0xC 1 = locked.
+ * Returns 1 if locked, 0 if free, -1 if not found. */
+int lossless_d4_res_locked(uint32_t id)
+{
+    uint32_t heads = MEM(MEM(0xFF1D7A18) + 4);
+    uint32_t head = heads + (id >> 16) * 8;
+    uint32_t p = MEM(head + 4);
+    for (int n = 0; p != head && n < 1000; n++)
+    {
+        if (MEM(p + 8) == id)
+        {
+            return MEM(p + 0xC) == 1;
+        }
+        p = MEM(p + 4);
+    }
+    return -1;
+}
+
+/* Canon's Read1CompleteCBR calls slot 0 without checking it; slot 4 (WR1
+ * complete) is not our completion either (T3-M18), so both get this */
+static void TTJ4_NopCBR()
+{
+}
 
 static void LosslessCompleteCBR()
 {
@@ -184,6 +287,19 @@ int lossless_init()
         TTL_Finish      = (void *) 0xFF4384E4;  /* called next; calls UnlockEngineResources and returns output size from JpCoreCompleteCBR */
     }
 
+    if (is_camera("1100D", "1.0.5"))
+    {
+        /* TwoInTwoOutJpegPath, 1100D 1.0.5 (doc/1100D/LOSSLESS.md) */
+        ttj_d4 = 1;
+        TTL_SetArgs     = (void *) 0xFF208120;  /* fills TTJ_Args; PictureSize(Mem1ToRaw), 0 = RAW */
+        TTJ4_Prepare    = (void *) 0xFF2FE5B8;  /* args only: JPCORE CBRs, lossless type, EDMACs, register lists */
+        TTL_RegisterCBR = (void *) 0xFF2FDF80;  /* RegisterTwoInTwoOutJpegPathCompleteCBR */
+        TTL_Start       = (void *) 0xFF2FE2E0;  /* "Start JPCORE"; starts the EDmac transfers */
+        TTL_Stop        = (void *) 0xFF2FE1CC;  /* "STOP WR1 / RD1" */
+        TTJ4_Finish     = (void *) 0xFF2FE074;  /* UnLockEngineResources */
+        ttj4_state      = MEM(0xFF2FE0D0);      /* TwoInTwoOutJpegPath state */
+    }
+
     lossless_sem = create_named_semaphore(NULL, SEM_CREATE_LOCKED);
     
     if (is_camera("700D", "*") || is_camera("650D", "*") || is_camera("EOSM", "*") || is_camera("100D", "*"))
@@ -254,6 +370,60 @@ int lossless_init()
         TTL_ResLock = CreateResLockEntry(resources, COUNT(resources));
     }
     
+    else if (ttj_d4)
+    {
+        /* Canon's RAW list (RAM 0x7628, from TTL_SetArgs) with its own
+         * EDMACs (read 10, write 3 and 4) replaced by ours */
+        uint32_t * resources = ttj4_resources;
+        uint32_t list[] = {
+            0x00000 | edmac_channel_to_index(edmac_write_chan),
+            0x10000 | edmac_channel_to_index(edmac_read_chan),
+            0x30000,    /* read connection 0 (uncompressed input) */
+            0x20005,    /* write connection 5 (compressed output) */
+            0x20016,    /* write connection 22 (WR2, not used) */
+            0x50003,
+            0x5000f,
+            0x5001a,
+            0x80000,
+            0x90000,
+            0xa0000,
+            0x160000,
+            0x130003,
+            0x130004,
+            0x130005,
+        };
+        memcpy(resources, list, sizeof(list));
+
+        TTL_ResLock = CreateResLockEntry(resources, COUNT(ttj4_resources));
+
+        /* Canon's first register list also programs its own EDMAC
+         * channels (0xC0F04xxx: 10 and 4); 4 is our write channel and
+         * 10 may be in use by LiveView, so keep a copy without them */
+        TTL_SetArgs(0, &TTL_Args, 0);
+        uint32_t * src = TTL_Args.engio_cmd_1_prepare;
+        int n = 0;
+        for (int i = 0; src && src[i] != 0xFFFFFFFF && n < COUNT(ttj4_cmd1) - 2; i += 2)
+        {
+            if ((src[i] & 0xFFFFF000) == 0xC0F04000)
+                continue;
+            ttj4_cmd1[n++] = src[i];
+            ttj4_cmd1[n++] = src[i+1];
+        }
+        ttj4_cmd1[n] = 0xFFFFFFFF;
+        ttj4_cmd1[n+1] = 0xFFFFFFFF;
+
+        uint32_t direct[] = {
+            0x00000 | edmac_channel_to_index(edmac_write_chan),
+            0x10000 | edmac_channel_to_index(edmac_read_chan),
+            0x30005,    /* read connection 5 (RABBIT input, RDMAC_VAL_RAB) */
+            0x20005,    /* write connection 5 (RABBIT output) */
+            0x90000,
+            0xa0000,
+        };
+        memcpy(ttj4_res_direct, direct, sizeof(direct));
+        ttj4_lock_direct = CreateResLockEntry(ttj4_res_direct, COUNT(ttj4_res_direct));
+    }
+
     /* optionally initialize the decompression routines */
     decompress_init();
 
@@ -262,6 +432,13 @@ int lossless_init()
 }
 
 static uint32_t start_time = 0;
+
+/* 1100D every-frame runs (see lossless_live_begin): set while
+ * lossless_compress_raw_rectangle only prepares and starts; the read
+ * DMA setup is kept for the RD1 fallback */
+static int d4_cont_begin = 0;
+static struct edmac_info d4_rd1_info;
+static void * d4_rd1_addr = 0;
 
 /* returns output size if successful, negative on error */
 int lossless_compress_raw_rectangle(
@@ -289,6 +466,28 @@ int lossless_compress_raw_rectangle(
     /* Default EDMAC channels may be used in LiveView;
      * use the ones from edmac_memcpy instead */
     TTL_Args.RD1_Channel = edmac_read_chan;
+    int d4_direct = ttj_d4 && lossless_d4_variant >= 2;
+    int in_bpp = ttj_d4 ? lossless_d4_in_bpp : 14;
+    if (d4_direct)
+    {
+        /* RDMAC -> RABBIT -> WDMAC; none of Canon's PREPRO lists */
+        ttj4_direct_cmd1[3] = (lossless_d4_variant == 3) ? 0x008 : 0xE08;
+        ttj4_direct_cmd1[5] = PACK32(width - 1, height - 1);
+        TTL_Args.engio_cmd_1_prepare   = ttj4_direct_cmd1;
+        TTL_Args.engio_cmd_2_prepare   = 0;
+        TTL_Args.engio_cmd_pre_jpcore  = (lossless_d4_variant >= 5) ? ttj4_direct_pre_armed : ttj4_direct_pre;
+        TTL_Args.engio_cmd_post_jpcore = 0;
+        TTL_Args.engio_cmd_stop        = ttj4_direct_stop;
+        TTL_Args.RD1_Connection        = 5;
+        if (lossless_d4_variant == 4)
+        {
+            TTL_Args.RD1_Flags = 0;
+        }
+    }
+    else if (ttj_d4)
+    {
+        TTL_Args.engio_cmd_1_prepare = ttj4_cmd1;
+    }
     TTL_Args.WR1_Channel = edmac_write_chan;
 
     /* set starting point (top-left corner) */
@@ -296,12 +495,19 @@ int lossless_compress_raw_rectangle(
      * and an even number of pixels vertically, to preserve the Bayer pattern
      */
     uint32_t src_adjusted = ((uint32_t)src & 0x1FFFFFFF)
-        + ((src_x/8*8) + (src_y/2*2) * src_width) * 14/8;
+        + ((src_x/8*8) + (src_y/2*2) * src_width) * in_bpp/8;
 
     /* set buffers */
     TTL_Args.WR1_MemSuite = dst_suite;
     TTL_Args.WR2_Address  = 0;
     TTL_Args.RD1_Address  = (void *) src_adjusted;
+    d4_rd1_addr = TTL_Args.RD1_Address;
+    if (d4_cont_begin)
+    {
+        /* every-frame runs: no read DMA (see lossless_live_begin);
+         * Canon's Prepare / Start / Stop skip RD1 when its address is 0 */
+        TTL_Args.RD1_Address = 0;
+    }
 
     /* to check whether the compression was successful */
     /* note: in dummy mode, dst_suite is NULL - don't check this case */
@@ -315,7 +521,49 @@ int lossless_compress_raw_rectangle(
     }
 
     /* configure the processing modules */
-    TTL_Prepare(TTL_ResLock, &TTL_Args);
+    if (ttj_d4)
+    {
+        /* never wait for a resource someone else holds */
+        uint32_t * res = d4_direct ? ttj4_res_direct : ttj4_resources;
+        int nres = d4_direct ? COUNT(ttj4_res_direct) : COUNT(ttj4_resources);
+        for (int i = 0; i < nres; i++)
+        {
+            if (lossless_d4_res_locked(res[i]) != 0)
+            {
+                return -5;
+            }
+        }
+
+        /* Canon locks the resources itself before Prepare (FF2FEBEC) */
+        if (LockEngineResources(d4_direct ? ttj4_lock_direct : TTL_ResLock) & 1)
+        {
+            return -4;
+        }
+        MEM(ttj4_state + 0x34) = 0;
+        MEM(ttj4_state + 0x38) = 0;
+        TTJ4_Prepare(&TTL_Args);
+
+        if (!d4_direct)
+        {
+            /* total image size (C0F13068, as on DIGIC 5: 4352x2874 for a CR2) */
+            EngDrvOut(0xC0F13068, PACK32(width - 1, height - 1));
+        }
+
+        if (lossless_d4_variant == 1)
+        {
+            /* the C0F12xxx block feeds Canon's second (preview) output;
+             * Canon: 3 slices of 1440/1440/1472 x 2848, and /8 */
+            EngDrvOut(0xC0F12010, PACK32(width - 1, height - 1));
+            EngDrvOut(0xC0F12014, PACK32(width - 1, height - 1));
+            EngDrvOut(0xC0F12018, 0);
+            EngDrvOut(0xC0F1201C, PACK32(width/8 - 1, height/8 - 1));
+            EngDrvOut(0xC0F12020, PACK32(width/8 - 1, height/8 - 1));
+        }
+    }
+    else
+    {
+        TTL_Prepare(TTL_ResLock, &TTL_Args);
+    }
 
     if (is_camera("6D", "*") ||
         is_camera("650D", "*"))
@@ -382,12 +630,16 @@ int lossless_compress_raw_rectangle(
      * => the input EDMAC will simply read the image as usual.
      */
     struct edmac_info RD1_info = {
-        .xb     = width * 14/8,
+        .xb     = width * in_bpp/8,
         .yb     = height - 1,
-        .off1b  = src_width * 14/8 - width * 14/8,
+        .off1b  = src_width * in_bpp/8 - width * in_bpp/8,
     };
 
-    SetEDmac(TTL_Args.RD1_Channel, TTL_Args.RD1_Address, &RD1_info, TTL_Args.RD1_Flags);
+    if (TTL_Args.RD1_Address)
+    {
+        SetEDmac(TTL_Args.RD1_Channel, TTL_Args.RD1_Address, &RD1_info, TTL_Args.RD1_Flags);
+    }
+    d4_rd1_info = RD1_info;
 
     if (verbose >= 2)
     {
@@ -400,10 +652,22 @@ int lossless_compress_raw_rectangle(
     }
 
     /* register our CBR, to be called when finished */
-    TTL_RegisterCBR(4, LosslessCompleteCBR, 0);
+    if (ttj_d4)
+    {
+        /* completion is JPCORE's (polled below) */
+        TTL_RegisterCBR(4, TTJ4_NopCBR, 0);
+        TTL_RegisterCBR(0, TTJ4_NopCBR, 0);
+    }
+    else
+    {
+        TTL_RegisterCBR(4, LosslessCompleteCBR, 0);
+    }
     
     /* this changes a few registers that appear to be bit fields */
-    TTL_SetFlags(0x10000);
+    if (TTL_SetFlags)
+    {
+        TTL_SetFlags(0x10000);
+    }
 
     /* time the operation */
     start_time = get_us_clock();
@@ -411,8 +675,63 @@ int lossless_compress_raw_rectangle(
     /* this starts the EDmac channels */
     TTL_Start(&TTL_Args);
 
+    if (ttj_d4 && d4_cont_begin)
+    {
+        /* continuous mode: the vsync hook releases and restarts */
+        lossless_d4_armed = 5;
+        return 0;
+    }
+
     /* wait until finished */
-    int err = take_semaphore(lossless_sem, 1000);
+    int err = 0;
+    if (ttj_d4)
+    {
+        int t_rel = -1;
+        if (lossless_d4_variant >= 5)
+        {
+            lossless_d4_armed = lossless_d4_variant;
+        }
+        /* Canon (FF2FEC38) waits for JpCoreCompleteCBR, which stores the
+         * output size at +0x34, or JpCoreErrorCBR (+0x38); WR1 itself does
+         * not complete when the output is smaller than its buffer (T3-M18) */
+        int t0 = get_ms_clock();
+        while (!MEM(ttj4_state + 0x34) && !MEM(ttj4_state + 0x38))
+        {
+            if (t_rel < 0 && lossless_d4_armed == 1)
+            {
+                t_rel = get_ms_clock() - t0;
+            }
+            if (get_ms_clock() - t0 > 1000)
+            {
+                err = 1;
+                break;
+            }
+            msleep(1);
+        }
+        if (MEM(ttj4_state + 0x38))
+        {
+            err = 1;
+        }
+        if (t_rel < 0 && lossless_d4_armed == 1)
+        {
+            t_rel = get_ms_clock() - t0;
+        }
+        lossless_d4_armed = 0;
+        lossless_d4_diag[9] = t_rel;
+        lossless_d4_diag[0] = MEM(ttj4_state + 0x34);
+        lossless_d4_diag[1] = MEM(ttj4_state + 0x38);
+        lossless_d4_diag[2] = edmac_get_pointer(TTL_Args.RD1_Channel);
+        lossless_d4_diag[3] = src_adjusted;
+        lossless_d4_diag[4] = edmac_get_pointer(TTL_Args.WR1_Channel);
+        lossless_d4_diag[5] = ((uint32_t) WR1_Address) & 0x1FFFFFFF;
+        lossless_d4_diag[6] = edmac_get_state(TTL_Args.RD1_Channel);
+        lossless_d4_diag[7] = edmac_get_state(TTL_Args.WR1_Channel);
+        lossless_d4_diag[8] = get_ms_clock() - t0;
+    }
+    else
+    {
+        err = take_semaphore(lossless_sem, 1000);
+    }
 
     if (verbose >= 2)
     {
@@ -422,8 +741,30 @@ int lossless_compress_raw_rectangle(
 
     /* stop processing; this will report output size */
     uint32_t output_size = 0;
-    TTL_Stop(&TTL_Args);
-    TTL_Finish(TTL_ResLock, &TTL_Args, &output_size);
+    if (ttj_d4)
+    {
+        if (err)
+        {
+            /* not completed: stop both channels before Canon's Stop
+             * clears them, so nothing keeps writing */
+            AbortEDmac(TTL_Args.RD1_Channel);
+            AbortEDmac(TTL_Args.WR1_Channel);
+        }
+        else if (d4_direct)
+        {
+            /* RABBIT may not read the whole input (its sample format is
+             * what the test finds out): stop the read side */
+            AbortEDmac(TTL_Args.RD1_Channel);
+        }
+        TTL_Stop(&TTL_Args);
+        output_size = MEM(ttj4_state + 0x34);
+        TTJ4_Finish(d4_direct ? ttj4_lock_direct : TTL_ResLock);
+    }
+    else
+    {
+        TTL_Stop(&TTL_Args);
+        TTL_Finish(TTL_ResLock, &TTL_Args, &output_size);
+    }
 
     if (verbose >= 1)
     {
@@ -446,6 +787,402 @@ int lossless_compress_raw_rectangle(
     }
 
     return output_size;
+}
+
+int lossless_live_stream()
+{
+    return ttj_d4;
+}
+
+/* Lossless compression of every LiveView frame, 1100D 1.0.5
+ * (doc/1100D/LOSSLESS.md; tests T3-M28..M31).
+ *
+ * The encoder (RABBIT route 0x12 -> JPCORE -> WR1) compresses the
+ * LiveView raw stream itself; RABBIT is held in reset after Canon's
+ * Start and released at a frame start (vsync), so it takes exactly that
+ * frame.  For the next frame it must be restarted, and only a restart
+ * that unlocks and locks the engine resources works (T3-M31: 50 of 50
+ * frames at 25 fps): lock / unlock power-cycles RABBIT and JPCORE
+ * (FF1D7B74 -> Canon's power control FF1D6EEC / FF1D6F98 clock-gates a
+ * block when its client count reaches 0; both are 0 in LiveView) and
+ * resets the EDMAC channels.  Restarting by registers alone gives the
+ * JPEG header and no pixels (T3-M28..M30).  So at each vsync after a
+ * frame is done: Stop (FF2FE1CC), unlock, lock, Prepare (FF2FE5B8),
+ * CBRs, Start (FF2FE2E0, RABBIT stays in reset), release.  About 0.8 ms
+ * in Canon's Evf task, where ML's CBR_VSYNC runs (T3-M31).
+ *
+ * The read DMA (RD1) is not started: route 0x12 does not use its data
+ * (T3-M19), and it would read a whole frame from memory each frame
+ * (about 63 MB/s at 25 fps).  If a run does not complete its first frame
+ * without it, it is turned on (drain_src, if given) and the frame
+ * restarted; lossless_live_diag[8] says so.
+ *
+ * Crop (T3-M34): the encoder cannot crop (it counts pixels, T3-M19), so
+ * a smaller frame comes from Canon's raw window, C0F06084 (first line |
+ * first column) / C0F06088 (last line | last column), columns in 2-pixel
+ * units, applied with C0F06000 = 1 (the C0F06 block's coherent update,
+ * as in Canon's list FF6EC380 and ML's FPS override).  It crops the
+ * stream at the sensor interface, so the encoder and ML's raw copy both
+ * get the window (black level unchanged).  Width a multiple of 8 (1428
+ * stopped the stream), start column and line even (Bayer).  Canon's
+ * LiveView then sees an engine error at every frame and its display
+ * stays frozen: the Evf history is cleared at every vsync while the
+ * window is set, and Canon's window is restored at the end.
+ *
+ * Output: one memory suite, created at begin, whose single chunk is
+ * pointed at each frame's buffer (PackMem FF4129CC reads only the
+ * chunk's size, +0x0C, and address, +0x18: FF071B2C, FF071B5C), so
+ * nothing is allocated per frame. */
+
+/* frames, vsyncs a frame was still busy, vsyncs without an output
+ * buffer, restart errors, longest restart (us), last restart (us),
+ * frames Canon's Evf saw as engine errors, stalled (1: a frame not done
+ * after 3 vsyncs; 2: our resources taken by someone else), RD1 turned
+ * on (T3-M32: whether the encoder needs it) */
+uint32_t lossless_live_diag[9];
+
+static void * (*d4_frame_cbr)(void * done, int size, int err) = NULL;
+static struct memSuite * d4_suite = NULL;
+static struct memChunk * d4_chunk = NULL;
+static void * d4_drain = NULL;
+static int d4_rd1 = 0;
+static volatile int d4_cont = 0;        /* 1 running, 2 stopping */
+static void * volatile d4_dst = NULL;   /* buffer being written, NULL none */
+static int d4_busy = 0;                 /* vsyncs the current frame is busy */
+static volatile int d4_stalled = 0;
+/* Canon's raw window, saved while ours is set (d4_win_on) */
+static uint32_t d4_win_canon[2];
+static uint32_t d4_win_ours[2];
+static volatile int d4_win_on = 0;
+
+/* Canon's evfReadOutDoneInterrupt (FF0F89E8, EvfState input 5 in state 5)
+ * shifts a 1 into ctx + 0x28 for each frame with an engine error (VRAM
+ * path check FF26B23C fails: "[PATH] Path Incomplete") and asserts at 32
+ * in a row (EvfState.c:1190, T3-M28 crash, when RABBIT kept LiveView's
+ * stream).  Since the power-cycled restart Canon sees no such frames
+ * (T3-M31: 0), but one stuck frame must not take the camera down, so the
+ * history is cleared at every frame of a run.  ML's CBR_VSYNC runs right
+ * after that handler, in the same state transition (src/state-object.c).
+ * Context: registered by evfInit (FF0F7A78) with FF10B4A8:
+ * MEM(0x505C) + 0x1408 = FF0F79A4 (its callback), + 0x140C = context. */
+static void d4_evf_clear()
+{
+    uint32_t base = MEM(0x505C);
+    if (!base || MEM(base + 0x1408) != 0xFF0F79A4)
+    {
+        return;
+    }
+    uint32_t ctx = MEM(base + 0x140C);
+    if (!ctx)
+    {
+        return;
+    }
+    if (MEM(ctx + 0x28) & 1)
+    {
+        lossless_live_diag[6]++;
+    }
+    MEM(ctx + 0x28) = 0;
+}
+
+/* Called from the vsync callback (Canon's Evf task).  Never waits: the
+ * lock is taken only when none of our resources is held by anyone else
+ * (LockEngineResources would wait forever otherwise). */
+static int d4_restart(void * dst)
+{
+    uint32_t t0 = (uint32_t) get_us_clock();
+    d4_busy = 0;
+    AbortEDmac(TTL_Args.RD1_Channel);
+    AbortEDmac(TTL_Args.WR1_Channel);
+    TTL_Stop(&TTL_Args);
+    TTJ4_Finish(ttj4_lock_direct);
+    for (int i = 0; i < COUNT(ttj4_res_direct); i++)
+    {
+        if (lossless_d4_res_locked(ttj4_res_direct[i]) != 0)
+        {
+            goto taken;
+        }
+    }
+    if (LockEngineResources(ttj4_lock_direct) & 1)
+    {
+        goto taken;
+    }
+    d4_chunk->memory_address = dst;
+    TTL_Args.WR1_MemSuite = d4_suite;
+    TTL_Args.RD1_Address = d4_rd1 ? d4_rd1_addr : 0;
+    MEM(ttj4_state + 0x34) = 0;
+    MEM(ttj4_state + 0x38) = 0;
+    TTJ4_Prepare(&TTL_Args);
+    if (d4_rd1)
+    {
+        SetEDmac(TTL_Args.RD1_Channel, d4_rd1_addr, &d4_rd1_info, TTL_Args.RD1_Flags);
+    }
+    TTL_RegisterCBR(4, TTJ4_NopCBR, 0);
+    TTL_RegisterCBR(0, TTJ4_NopCBR, 0);
+    /* pre list of variant 5: RABBIT stays in reset until released */
+    TTL_Start(&TTL_Args);
+    d4_dst = dst;
+    EngDrvOut(0xC0F13060, 0);
+
+    uint32_t dt = (uint32_t) get_us_clock() - t0;
+    lossless_live_diag[5] = dt;
+    lossless_live_diag[4] = MAX(lossless_live_diag[4], dt);
+    return 0;
+
+taken:
+    lossless_live_diag[3]++;
+    lossless_live_diag[7] = 2;
+    d4_stalled = 1;
+    d4_dst = NULL;
+    /* hand the buffer back (no frame will come; the returned one is
+     * not used) */
+    d4_frame_cbr(dst, 0, 2);
+    return -1;
+}
+
+/* Sets Canon's raw window to (x, y, width, height) of the LiveView raw
+ * frame it has set now, or leaves it when that is the whole frame.
+ * Returns 0, or -1 when the request does not fit (see above). */
+static int d4_set_window(int x, int y, int width, int height)
+{
+    uint32_t a = shamem_read(0xC0F06084);
+    uint32_t b = shamem_read(0xC0F06088);
+    int full_w = ((b & 0xFFFF) - (a & 0xFFFF)) * 2;
+    int full_h = (b >> 16) - (a >> 16);
+    if (x == 0 && y == 0 && width == full_w && (height == full_h || height == (full_h & ~1)))
+    {
+        return 0;
+    }
+    if ((x | y | height) & 1 || (width & 7) || x < 0 || y < 0
+        || x + width > full_w || y + height > full_h)
+    {
+        return -1;
+    }
+    d4_win_canon[0] = a;
+    d4_win_canon[1] = b;
+    uint32_t line0 = (a >> 16) + y;
+    uint32_t col0 = (a & 0xFFFF) + x / 2;
+    d4_win_ours[0] = (line0 << 16) | col0;
+    d4_win_ours[1] = ((line0 + height) << 16) | (col0 + width / 2);
+    d4_win_on = 1;
+    EngDrvOut(0xC0F06084, d4_win_ours[0]);
+    EngDrvOut(0xC0F06088, d4_win_ours[1]);
+    EngDrvOut(0xC0F06000, 1);
+    /* the frames in progress finish with the old window */
+    msleep(100);
+    return 0;
+}
+
+static void d4_restore_window()
+{
+    if (!d4_win_on)
+    {
+        return;
+    }
+    EngDrvOut(0xC0F06084, d4_win_canon[0]);
+    EngDrvOut(0xC0F06088, d4_win_canon[1]);
+    EngDrvOut(0xC0F06000, 1);
+    /* Evf errors until the full frame comes back: keep clearing */
+    msleep(100);
+    d4_win_on = 0;
+}
+
+/* The LiveView buffer Canon shows (1100D: YUV422_LV_BUFFER_DISPLAY_ADDR,
+ * 0x2438, consts.h), for mlv_lite's preview while Canon's display is
+ * frozen by a crop; NULL elsewhere */
+void * lossless_live_shown_buffer()
+{
+    return ttj_d4 ? (void *) MEM(0x2438) : NULL;
+}
+
+/* 1 while Canon's raw window is ours, or none is set; 0 when Canon
+ * has written its own since (a LiveView mode change): stop then */
+int lossless_live_window_ok()
+{
+    return !d4_win_on
+        || (shamem_read(0xC0F06084) == d4_win_ours[0]
+            && shamem_read(0xC0F06088) == d4_win_ours[1]);
+}
+
+/* Starts a run.  dst: the first frame's buffer, dst_size: the size of
+ * every frame buffer (a multiple of 4096; JPCORE output is never larger
+ * than the 14-bit input, about 2/3 of it).  x, y, width x height: the
+ * part of the LiveView raw frame to compress (the whole frame: 0, 0 and
+ * its size with an even height; anything else sets Canon's raw window:
+ * x, y, height even, width a multiple of 8).  drain_src: NULL, or a buffer of
+ * width x height 14-bit pixels for the RD1 fallback.
+ * frame_cbr is called from lossless_live_vsync() (the caller's
+ * CBR_VSYNC, Canon's Evf task) when a frame is done (its buffer, output
+ * size, err: 1 JPCORE error, 2 aborted or stalled; the buffer may be
+ * reused after the call), or with done NULL when the encoder is idle;
+ * it returns the next frame's buffer, or NULL to skip a frame.  It must
+ * not wait.  Called from a task; returns 0, or negative on error. */
+int lossless_live_begin(int x, int y, int width, int height, void * dst, int dst_size,
+    void * drain_src, void * (*frame_cbr)(void * done, int size, int err))
+{
+    if (!ttj_d4 || d4_cont || d4_win_on || (dst_size & 0xFFF))
+    {
+        return -1;
+    }
+    memset(lossless_live_diag, 0, sizeof(lossless_live_diag));
+    d4_suite = CreateMemorySuite(dst, dst_size, 0);
+    if (!d4_suite)
+    {
+        return -1;
+    }
+    d4_chunk = GetFirstChunkFromSuite(d4_suite);
+    if (!d4_chunk || d4_chunk->memory_address != dst
+        || d4_set_window(x, y, width, height) < 0)
+    {
+        /* the layout PackMem reads (see above) is not what we patch,
+         * or a window that does not fit */
+        DeleteMemorySuite(d4_suite);
+        d4_suite = NULL;
+        return -1;
+    }
+    d4_frame_cbr = frame_cbr;
+    d4_drain = drain_src;
+    d4_rd1 = 0;
+    d4_busy = 0;
+    d4_stalled = 0;
+    lossless_d4_variant = 5;
+    lossless_d4_in_bpp = 14;
+    d4_cont_begin = 1;
+    int r = lossless_compress_raw_rectangle(d4_suite, drain_src, width, 0, 0, width, height);
+    d4_cont_begin = 0;
+    if (r < 0)
+    {
+        d4_restore_window();
+        DeleteMemorySuite(d4_suite);
+        d4_suite = NULL;
+        return r;
+    }
+    d4_dst = dst;
+    d4_cont = 1;
+    return 0;
+}
+
+/* Stops after the frame in progress (or aborts it after 200 ms, then
+ * reports it with err 2).  Call from a task.  Returns the frames done. */
+int lossless_live_end()
+{
+    if (!d4_cont)
+    {
+        return -1;
+    }
+    d4_cont = 2;
+    for (int i = 0; i < 20 && (d4_dst || lossless_d4_armed >= 5); i++)
+    {
+        msleep(10);
+    }
+    AbortEDmac(TTL_Args.RD1_Channel);
+    AbortEDmac(TTL_Args.WR1_Channel);
+    void * aborted = d4_dst;
+    d4_dst = NULL;
+    lossless_d4_armed = 0;
+    TTL_Stop(&TTL_Args);
+    TTJ4_Finish(ttj4_lock_direct);
+    d4_cont = 0;
+    lossless_d4_variant = 0;
+    if (aborted)
+    {
+        d4_frame_cbr(aborted, 0, 2);
+    }
+    d4_restore_window();
+    DeleteMemorySuite(d4_suite);
+    d4_suite = NULL;
+    return lossless_live_diag[0];
+}
+
+/* Call from the CBR_VSYNC callback (Canon's Evf task, 1100D).  Releases
+ * RABBIT for the first frame of a run, then hands each finished frame to
+ * frame_cbr and restarts the encoder for the frame starting now. */
+void lossless_live_vsync()
+{
+    if (!ttj_d4 || (!d4_cont && !lossless_d4_armed && !d4_win_on))
+    {
+        return;
+    }
+    d4_evf_clear();
+    if (!d4_cont && !lossless_d4_armed)
+    {
+        /* only the window is set (before the first frame, after the end) */
+        return;
+    }
+    if (lossless_d4_armed >= 5)
+    {
+        EngDrvOut(0xC0F13060, 0);
+        lossless_d4_armed = 1;
+        return;
+    }
+    if (!d4_cont)
+    {
+        return;
+    }
+
+    /* more than one module's vsync callback may call this (lossless.c
+     * is shared, T3-M26): once per frame (40 ms) */
+    static uint32_t last_us = 0;
+    uint32_t now = (uint32_t) get_us_clock();
+    if (now - last_us < 10000)
+    {
+        return;
+    }
+    last_us = now;
+
+    if (d4_dst)
+    {
+        int size = MEM(ttj4_state + 0x34);
+        int err = MEM(ttj4_state + 0x38) != 0;
+        if (!size && !err)
+        {
+            /* JPCORE finishes within the frame (T3-M22): busy means stuck */
+            lossless_live_diag[1]++;
+            if (++d4_busy < 3)
+            {
+                return;
+            }
+            if (!d4_rd1 && d4_drain && d4_cont == 1)
+            {
+                /* try again with the read DMA running */
+                d4_rd1 = 1;
+                lossless_live_diag[8] = 1;
+                d4_restart(d4_dst);
+                return;
+            }
+            d4_stalled = 1;
+            lossless_live_diag[7] = 1;
+            AbortEDmac(TTL_Args.WR1_Channel);
+            void * stuck = d4_dst;
+            d4_dst = NULL;
+            d4_frame_cbr(stuck, 0, 2);
+            return;
+        }
+        void * done = d4_dst;
+        d4_dst = NULL;
+        lossless_live_diag[0]++;
+        void * next = d4_frame_cbr(done, size, err);
+        if (d4_cont == 1 && next)
+        {
+            d4_restart(next);
+        }
+        else if (d4_cont == 1)
+        {
+            lossless_live_diag[2]++;
+        }
+        return;
+    }
+    if (d4_cont == 1 && !d4_stalled)
+    {
+        void * next = d4_frame_cbr(NULL, 0, 0);
+        if (next)
+        {
+            d4_restart(next);
+        }
+        else
+        {
+            lossless_live_diag[2]++;
+        }
+    }
 }
 
 int lossless_compress_raw(struct raw_info * raw_info, struct memSuite * output_memsuite)
