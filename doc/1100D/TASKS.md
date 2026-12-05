@@ -15,8 +15,13 @@ Status: todo / doing / offline done (waits for a camera test) / done (camera-con
 | T4 | Remaining size-only features: `STICKY_HALFSHUTTER`, `JUNKIE_MENU`, `FLEXINFO`, shutter count, CMOS temperature, image buffer / EDMAC info | done | T3-M09: info bars, shutter count, temperature, image buffers OK; sticky half-shutter not tried |
 | T5 | `ARROW_SHORTCUTS` with the DISP key | todo | key codes via T3 |
 | T6 | `REC_NOTIFY_BEEP` (has `CONFIG_BEEP`) | todo | |
-| T7 | `mlv_lite` raw video in the zip | done | T3-M10: 720p 1424x480 25 fps and x5 1920x748 clips, no gaps, sound via `mlv_snd`; card ~20 MB/s limits length; x5 frame has a strip at the top (todo) |
+| T7 | `mlv_lite` raw video in the zip | done | T3-M10: 720p 1424x480 25 fps and x5 1920x748 clips, no gaps; `mlv_snd` audio blocks are silent (T12); card ~20 MB/s at 48 MHz, 36 MB/s at 96 MHz; x5 frame has a strip at the top (todo) |
 | T8 | `CONFIG_EXPSIM` (ExpSim from ML) | todo | RE |
 | T9 | `CONFIG_FRAME_SHUTTER_OVERRIDE` (fine shutter) | todo | RE, `FRAME_SHUTTER_TIMER` unverified |
 | T10 | `crop_rec` registers for the 1100D | todo | largest |
-| T11 | lvgl_ui on the 1100D: memory, 320x240 LCD readability | todo | first test with the current build; small fonts (task list) unreadable on the LCD (T3-M09) |
+| T11 | lvgl_ui on the 1100D: memory, 320x240 LCD readability | todo | small font = term20 on low-res displays: readable on the LCD (T3-M12; the 720x480 screenshot looks blurred, the LCD does not), committed |
+| T12 | Audio input: meters still, `mlv_snd` silent | done | input never powered: `SoundDevActiveIn` / `PowerMicAmp` stubs + meter power-up; T3-M12: meters move, MLV and MOV clips have sound |
+| T13 | "Busy....Please wait." always on in LiveView | decision | T3-M12: Busy while `mlv_lite` holds its SRM buffer (one 21.9 MB buffer, the second request refused); gone with "Use SRM memory" off |
+| T14 | `sd_clock`: EOS M options on the 1100D | investigated | no UHS-I in the 1100D SD driver; possible: CID info, clock read-back, more steps (doc/1100D/SD_CLOCK.md) |
+| T15 | `edmac_cleanup` branch, `mlv_lite` locking | investigated | deadlock path in the non-blocking copy; branch fixes the forever-wait, no speed gain on the 1100D (doc/1100D/EDMAC_MLV_LITE.md) |
+| T16 | RAW video preview squeezed, wrong 16:9 height | testing | 720p reads 3x3 on the 1100D (raw 1496x967) but `raw.c` assumed 3x5: res_y 5/3 too small (1424x480, 640x216), framing preview squeezed; fix in T3-M13 |
