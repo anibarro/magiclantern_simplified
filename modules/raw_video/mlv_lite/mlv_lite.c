@@ -174,6 +174,36 @@ static CONFIG_INT("raw.output_format", output_format, 3);
 #define OUTPUT_AUTO_BIT_LOSSLESS 5
 #define OUTPUT_COMPRESSION (output_format>2)
 
+/* DIGIC 4 (1100D): the encoder compresses every LiveView raw frame
+ * straight from the sensor stream, the whole frame, instead of a frame
+ * in memory (lossless.h, doc/1100D/LOSSLESS.md).  compress_task starts
+ * the run (lossless_live_begin); from then on lossless_live_vsync(), in
+ * our vsync callback, hands each finished frame to live_frame_cbr, which
+ * takes the next frame's slot.  Nothing is copied to fullsize_buffers. */
+#define LIVE_LOSSLESS (OUTPUT_COMPRESSION && lossless_live_stream())
+
+/* LIVE_LOSSLESS: 0 idle, 1 start sent to compress_task, 2 running */
+static volatile int live_state = 0;
+/* LIVE_LOSSLESS: the slot being compressed, -1 none */
+static volatile int live_slot = -1;
+/* compress_task message: start a LIVE_LOSSLESS run into live_slot */
+#define LIVE_BEGIN_MSG ((uint32_t) INT_MAX - 1)
+
+/* LIVE_LOSSLESS crop: lossless.c sets Canon's raw window to the
+ * recorded area (skip_x, skip_y, res_x x res_y of the full LiveView raw
+ * frame), so ML's raw copy holds only that area while recording;
+ * raw_info is switched to it for the preview, and back at the end */
+static struct raw_info live_raw_full;
+static volatile int live_raw_cropped = 0;
+
+/* LIVE_LOSSLESS crop preview: live_preview_task runs while
+ * live_raw_cropped; counters for ML/LOGS/MLVLIVE.LOG (T3-M36) */
+static volatile int live_prev_running = 0;
+static int live_prev_draws = 0, live_prev_skips = 0;
+static uint32_t live_prev_us_sum = 0, live_prev_us_max = 0;
+/* why the last LIVE_LOSSLESS recording ended, for MLVLIVE.LOG */
+static int live_stop_window = 0, live_frames = 0;
+
 /* container BPP (variable for uncompressed, always 14 for lossless JPEG) */
 static const int bpp_container[] = { 14, 12, 10, 14, 14, 14, 14, 14, 14 };
 
@@ -631,6 +661,17 @@ void update_cropping_offsets()
     int left_margin = (raw_info.active_area.x1 + 7) & ~7;
     int top_margin  = (raw_info.active_area.y1 + 1) & ~1;
 
+    if (LIVE_LOSSLESS)
+    {
+        /* centred in the picture area (see update_resolution_params),
+         * even offsets (Bayer); fixed while recording (Canon's raw
+         * window is set once per clip): no panning */
+        skip_x = (left_margin + (max_res_x - res_x) / 2) & ~1;
+        skip_y = (top_margin + 12 + (max_res_y - res_y) / 2) & ~1;
+        refresh_cropmarks();
+        return;
+    }
+
     int sx = left_margin + (max_res_x - res_x) / 2;
     int sy = top_margin  + (max_res_y - res_y) / 2;
 
@@ -701,6 +742,17 @@ void update_resolution_params()
     int num = aspect_ratio_presets_num[aspect_ratio_index];
     int den = aspect_ratio_presets_den[aspect_ratio_index];
     res_y = calc_res_y(res_x, max_res_y, num, den, squeeze_factor);
+
+    if (LIVE_LOSSLESS)
+    {
+        /* cropped by Canon's raw window (lossless.c): the width a
+         * multiple of 8; the height 24 lines inside the picture area,
+         * as the window's vertical placement is not measured to the
+         * line yet (T3-M34: maybe 12 lines off) */
+        max_res_y = (max_res_y - 24) & ~1;
+        res_x &= ~7;
+        res_y = calc_res_y(res_x, max_res_y, num, den, squeeze_factor);
+    }
 
     if (!OUTPUT_COMPRESSION)
     {
@@ -1019,7 +1071,10 @@ void refresh_raw_settings(int force)
             setup_bit_depth_digital_gain(0);
 
             /* update compression ratio once every 2 seconds */
-            if (OUTPUT_COMPRESSION && compress_mq && should_run_polling_action(2000, &aux2))
+            /* not with LIVE_LOSSLESS: each compressed frame costs its
+             * LiveView image (T3-M23) */
+            if (OUTPUT_COMPRESSION && !LIVE_LOSSLESS && compress_mq
+                && should_run_polling_action(2000, &aux2))
             {
                 measure_compression_ratio();
             }
@@ -2740,6 +2795,9 @@ static int edmac_wait_previous_copy()
     return -1;
 }
 
+static void live_begin();
+static void live_end_raw_info();
+
 static void compress_task()
 {
     ASSERT(compress_mq == 0);
@@ -2771,9 +2829,25 @@ static void compress_task()
             continue;
         }
 
+        if (msg == LIVE_BEGIN_MSG)
+        {
+            live_begin();
+            continue;
+        }
+
         if (msg == (uint32_t) INT_MIN)
         {
             /* stop_recording */
+
+            if (live_state)
+            {
+                /* the frame in progress, if any, is dropped */
+                int frames = lossless_live_end();
+                live_state = 0;
+                live_frames = frames;
+                live_end_raw_info();
+                printf("Lossless: %d frames.\n", frames);
+            }
 
             if (OUTPUT_COMPRESSION == 0)
             {
@@ -2886,14 +2960,17 @@ static void compress_task()
     }
 }
 
+/* Takes the slot for the frame starting now, with its VIDF header, or
+ * returns -1 (frame skipped, or no free slot: buffer_full set).  The
+ * caller queues it for writing (unless pre-recording) and fills it. */
 static REQUIRES(LiveViewTask) FAST
-void process_frame(int next_fullsize_buffer_pos)
+int start_frame()
 {
     /* skip the first frame(s) */
     if (frame_count <= 0)
     {
         frame_count++;
-        return;
+        return -1;
     }
 
     /* some modules may do some specific stuff right when we started recording */
@@ -2906,7 +2983,7 @@ void process_frame(int next_fullsize_buffer_pos)
     if (skip_frames > 0)
     {
         skip_frames--;
-        return;
+        return -1;
     }
     
     if (edmac_active)
@@ -2914,7 +2991,7 @@ void process_frame(int next_fullsize_buffer_pos)
         /* EDMAC too slow */
         NotifyBox(2000, "EDMAC timeout.");
         buffer_full = 1;
-        return;
+        return -1;
     }
     
     pre_record_vsync_step();
@@ -2935,32 +3012,16 @@ void process_frame(int next_fullsize_buffer_pos)
         bmp_printf(FONT_MED, 50, 50, "Skipped %d frames", skipped_frames);
     }
 
-    if (capture_slot >= 0)
-    {
-        /* okay */
-        slots[capture_slot].frame_number = frame_count;
-        slots[capture_slot].status = SLOT_CAPTURING;
-        frame_add_checks(capture_slot);
-
-        if (raw_recording_state == RAW_PRE_RECORDING)
-        {
-            /* pre-recording before trigger? don't queue frames for writing */
-            /* (do nothing here) */
-        }
-        else
-        {
-            /* send it for saving, even if it isn't done yet */
-            /* (the recording thread will wait until it's done) */
-            writing_queue[writing_queue_tail] = capture_slot;
-            INC_MOD(writing_queue_tail, COUNT(writing_queue));
-        }
-    }
-    else
+    if (capture_slot < 0)
     {
         /* card too slow */
         buffer_full = 1;
-        return;
+        return -1;
     }
+
+    slots[capture_slot].frame_number = frame_count;
+    slots[capture_slot].status = SLOT_CAPTURING;
+    frame_add_checks(capture_slot);
 
     /* set VIDF metadata for this frame */
     vidf_hdr.frameNumber = slots[capture_slot].frame_number - 1;
@@ -2971,23 +3032,241 @@ void process_frame(int next_fullsize_buffer_pos)
     vidf_hdr.panPosY = skip_y;
     *(mlv_vidf_hdr_t*)(slots[capture_slot].ptr) = vidf_hdr;
 
-    //~ printf("saving frame %d: slot %d ptr %x\n", frame_count, capture_slot, ptr);
+    /* advance to next frame */
+    frame_count++;
+
+    return capture_slot;
+}
+
+static REQUIRES(LiveViewTask) FAST
+void process_frame(int next_fullsize_buffer_pos)
+{
+    int slot = start_frame();
+    if (slot < 0)
+    {
+        return;
+    }
+
+    if (raw_recording_state != RAW_PRE_RECORDING)
+    {
+        /* send it for saving, even if it isn't done yet */
+        /* (the recording thread will wait until it's done) */
+        /* pre-recording before trigger? don't queue frames for writing */
+        writing_queue[writing_queue_tail] = slot;
+        INC_MOD(writing_queue_tail, COUNT(writing_queue));
+    }
+
+    //~ printf("saving frame %d: slot %d ptr %x\n", frame_count, slot, ptr);
 
     /* copy current frame to our buffer and crop it to its final size */
     /* for some reason, compression cannot be started from vsync */
     /* let's delegate it to another task */
     ASSERT(compress_mq);
-    msg_queue_post(compress_mq, capture_slot | (next_fullsize_buffer_pos << 16));
+    msg_queue_post(compress_mq, slot | (next_fullsize_buffer_pos << 16));
+}
 
-    /* advance to next frame */
-    frame_count++;
+/* LIVE_LOSSLESS: a frame of live_slot is done (size: compressed bytes,
+ * err != 0: none); queue it for writing, or drop it */
+static NO_THREAD_SAFETY_ANALYSIS    /* vsync (Evf task) or compress_task */
+void live_finish_slot(int slot, int size, int err)
+{
+    ASSERT(slots[slot].status == SLOT_CAPTURING);
+    if (err || size <= 0 || size > max_frame_size - VIDF_HDR_SIZE - 4)
+    {
+        if (RAW_IS_RECORDING)
+        {
+            /* stalled encoder, JPCORE error or an output too large */
+            printf("Lossless error %d (size %d) at frame %d\n", err, size, slots[slot].frame_number);
+            buffer_full = 1;
+        }
+        free_slot(slot);
+        return;
+    }
 
-    return;
+    /* resize frame slots on the fly, to compressed size */
+    shrink_slot(slot, size);
+    frame_fake_edmac_check(slot);
+    slots[slot].status = SLOT_FULL;
+    measured_compression_ratio = (size/128) * 100 / (frame_size_uncompressed/128);
+
+    if (raw_recording_state != RAW_PRE_RECORDING)
+    {
+        writing_queue[writing_queue_tail] = slot;
+        INC_MOD(writing_queue_tail, COUNT(writing_queue));
+    }
+}
+
+/* LIVE_LOSSLESS frame callback (lossless.h): called by
+ * lossless_live_vsync() from our vsync callback at each frame start,
+ * with the frame just done (or NULL when idle); returns the buffer for
+ * the frame starting now.  The next slot is taken only now, after the
+ * done one was shrunk, so slots stay packed. */
+static NO_THREAD_SAFETY_ANALYSIS
+void * live_frame_cbr(void * done, int size, int err)
+{
+    if (done && live_slot >= 0)
+    {
+        ASSERT(done == slots[live_slot].ptr + VIDF_HDR_SIZE);
+        live_finish_slot(live_slot, size, err);
+    }
+    live_slot = -1;
+
+    if (!RAW_IS_RECORDING || buffer_full || live_state != 2)
+    {
+        return NULL;
+    }
+    live_slot = start_frame();
+    return live_slot >= 0 ? slots[live_slot].ptr + VIDF_HDR_SIZE : NULL;
+}
+
+/* LIVE_LOSSLESS crop preview.  While Canon's raw window is ours,
+ * Canon's display shows the same buffer all the time (T3-M34) and
+ * never switches to a display filter's; the display filter cannot run
+ * anyway, as its output buffer cannot be allocated while recording
+ * (T3-M35).  So this task draws ML's preview, from the cropped raw
+ * copy, straight into the buffer shown, paced like the display filter
+ * preview.  Priority below the writer tasks (0x19, 0x1a): it takes only
+ * CPU time they leave.  Ends when live_raw_cropped is cleared. */
+static void live_preview_task()
+{
+    void * prev = NULL;
+    int same = 0;
+    while (live_raw_cropped)
+    {
+        void * shown = lossless_live_shown_buffer();
+        same = (shown == prev) ? same + 1 : 0;
+        prev = shown;
+
+        /* draw only into a buffer Canon is no longer updating */
+        if (!shown || same < 3 || !raw_rec_should_preview())
+        {
+            live_prev_skips++;
+            msleep(50);
+            continue;
+        }
+
+        int queued_frames = MOD(writing_queue_tail - writing_queue_head, COUNT(writing_queue));
+        int need_for_speed = queued_frames > valid_slot_count / 4;
+
+        uint32_t t0 = (uint32_t) get_us_clock();
+        take_semaphore(settings_sem, 0);
+        /* the raw copy holds only the recorded area */
+        raw_set_preview_rect(0, 0, res_x, res_y, 1);
+        raw_force_aspect_ratio(0, 0);
+        raw_preview_fast_ex((void*)-1, CACHEABLE(shown), -1, -1,
+            (need_for_speed && !get_halfshutter_pressed())
+                ? RAW_PREVIEW_GRAY_ULTRA_FAST
+                : RAW_PREVIEW_COLOR_HALFRES
+        );
+        give_semaphore(settings_sem);
+        uint32_t dt = (uint32_t) get_us_clock() - t0;
+        live_prev_draws++;
+        live_prev_us_sum += dt;
+        live_prev_us_max = MAX(live_prev_us_max, dt);
+
+        msleep(
+            (need_for_speed)
+                ? ((queued_frames > valid_slot_count / 2) ? 1000 : 500)
+                : 50
+        );
+    }
+    live_prev_running = 0;
+}
+
+/* LIVE_LOSSLESS, compress_task: start the run into live_slot */
+static void live_begin()
+{
+    ASSERT(live_state == 1 && live_slot >= 0);
+    void * out_ptr = slots[live_slot].ptr + VIDF_HDR_SIZE;
+    /* PackMem appears to require stricter memory alignment */
+    ASSERT(((uint32_t)out_ptr & 0x3F) == 0);
+    ASSERT((max_frame_size & 0xFFF) == 0);
+
+    /* output suite: one page less than the slot, so a frame can never
+     * run into the next slot (VIDF header) */
+    /* RD1 fallback drain (lossless.c, unused unless the first frame
+     * fails without it): ML's raw copy, which is always there */
+    live_state = 2;
+    int r = lossless_live_begin(skip_x, skip_y, res_x, res_y, out_ptr, max_frame_size - 0x1000,
+        fullsize_buffers[1], live_frame_cbr);
+    if (r < 0)
+    {
+        printf("Lossless start error %d\n", r);
+        live_state = 0;
+        free_slot(live_slot);
+        live_slot = -1;
+        buffer_full = 1;
+        return;
+    }
+
+    /* ML's raw copy now holds only the window (raw.c sizes it from
+     * Canon's registers every frame): describe it for the preview.
+     * The clip's RAWI was written from the full frame before. */
+    live_raw_full = raw_info;
+    raw_info.width = res_x;
+    raw_info.height = res_y;
+    raw_info.pitch = res_x * 14 / 8;
+    raw_info.frame_size = raw_info.pitch * res_y;
+    raw_info.active_area.x1 = 0;
+    raw_info.active_area.y1 = 0;
+    raw_info.active_area.x2 = res_x;
+    raw_info.active_area.y2 = res_y;
+    live_raw_cropped = 1;
+
+    live_prev_running = 1;
+    if (task_create("live_prev_task", 0x1c, 0x2000, live_preview_task, (void*)0) & 1)
+    {
+        /* odd return value: task not created */
+        live_prev_running = 0;
+    }
+}
+
+/* LIVE_LOSSLESS, compress_task, after lossless_live_end */
+static void live_end_raw_info()
+{
+    if (!live_raw_cropped)
+    {
+        return;
+    }
+    live_raw_cropped = 0;
+    /* the preview task reads raw_info: let it finish its draw first */
+    for (int i = 0; i < 200 && live_prev_running; i++)
+    {
+        msleep(10);
+    }
+    raw_info.width = live_raw_full.width;
+    raw_info.height = live_raw_full.height;
+    raw_info.pitch = live_raw_full.pitch;
+    raw_info.frame_size = live_raw_full.frame_size;
+    raw_info.active_area = live_raw_full.active_area;
+    raw_set_dirty();
+
+    /* T3-M36 diagnostic: preview draws and their cost, one entry per clip */
+    FILE * f = FIO_CreateFileOrAppend("ML/LOGS/MLVLIVE.LOG");
+    if (f)
+    {
+        my_fprintf(f, "%s: crop %d,%d %dx%d; preview mode %d, task %s; draws %d, skipped %d, draw time mean %d us, max %d us\n",
+            raw_movie_filename ? raw_movie_filename : "?",
+            skip_x, skip_y, res_x, res_y, preview_mode,
+            live_prev_running ? "still running" : "ended",
+            live_prev_draws, live_prev_skips,
+            live_prev_draws ? (int)(live_prev_us_sum / live_prev_draws) : 0,
+            (int) live_prev_us_max);
+        /* buffer full: memory full or a lossless error (printf'd);
+         * window lost: Canon wrote its own raw window back */
+        my_fprintf(f, "stop: %d frames, buffer full %d, window lost %d\n",
+            live_frames, buffer_full, live_stop_window);
+        FIO_CloseFile(f);
+    }
 }
 
 static REQUIRES(LiveViewTask)
 unsigned int FAST raw_rec_vsync_cbr(unsigned int unused)
 {
+    /* LIVE_LOSSLESS: frame done, next one started (no-op otherwise);
+     * before any return, or a running encoder would stall */
+    lossless_live_vsync();
+
     if (!raw_video_enabled) return 0;
     if (!compress_mq) return 0;
     if (!is_movie_mode()) return 0;
@@ -2998,9 +3277,36 @@ unsigned int FAST raw_rec_vsync_cbr(unsigned int unused)
     panning_update();
 
     if (!RAW_IS_RECORDING) return 0;
-    if (!raw_lv_settings_still_valid()) { raw_recording_state = RAW_FINISHING; return 0; }
+    /* LIVE_LOSSLESS: once lossless.c has set Canon's raw window, the raw
+     * size differs from raw_info on purpose; a LiveView mode change
+     * shows as Canon writing its own window back */
+    if (LIVE_LOSSLESS && live_state == 2
+        ? !lossless_live_window_ok()
+        : !raw_lv_settings_still_valid())
+    {
+        live_stop_window = (live_state == 2);
+        raw_recording_state = RAW_FINISHING;
+        return 0;
+    }
     if (buffer_full) return 0;
-    
+
+    if (LIVE_LOSSLESS)
+    {
+        /* the encoder takes the frames from the sensor stream; ML's raw
+         * copy keeps going to raw_info.buffer (preview, raw_info).
+         * Once running, lossless_live_vsync() above takes the slots. */
+        if (live_state == 0)
+        {
+            live_slot = start_frame();
+            if (live_slot >= 0)
+            {
+                live_state = 1;
+                msg_queue_post(compress_mq, LIVE_BEGIN_MSG);
+            }
+        }
+        return 0;
+    }
+
     /* double-buffering */
     raw_lv_redirect_edmac(fullsize_buffers[fullsize_buffer_pos % 2]);
 
@@ -3150,6 +3456,12 @@ void init_mlv_chunk_headers(struct raw_info *raw_info)
     rawi_hdr.xRes = res_x;
     rawi_hdr.yRes = res_y;
     rawi_hdr.raw_info = *raw_info;
+    if (LIVE_LOSSLESS)
+    {
+        /* the sensor stream is taken before Canon's scaling
+         * (x1.15 above black) and clips at 16383 (T3-M21) */
+        rawi_hdr.raw_info.white_level = 16383;
+    }
 
     memset(&rawc_hdr, 0, sizeof(mlv_rawc_hdr_t));
     mlv_set_type((mlv_hdr_t *)&rawc_hdr, "RAWC");
@@ -3395,6 +3707,11 @@ void init_vsync_vars()
     fullsize_buffer_pos = 0;
     edmac_active = 0;
     skipped_frames = 0;
+    live_state = 0;
+    live_slot = -1;
+    live_prev_draws = live_prev_skips = 0;
+    live_prev_us_sum = live_prev_us_max = 0;
+    live_stop_window = live_frames = 0;
 }
 
 static REQUIRES(RawRecTask) EXCLUDES(settings_sem)
@@ -4451,6 +4768,11 @@ static int raw_rec_should_preview(void)
     {
         /* half-shutter overrides default choice */
         if (preview_broken) return 1;
+
+        /* LIVE_LOSSLESS: Canon's image of each compressed frame comes
+         * out as a uniform pink frame (T3-M23); ours, drawn from ML's
+         * raw copy, is not affected */
+        if (LIVE_LOSSLESS && RAW_IS_RECORDING) return !long_halfshutter_press;
         return prefer_framing_preview ^ long_halfshutter_press;
     }
     else if (PREVIEW_CANON)
@@ -4479,6 +4801,11 @@ unsigned int raw_rec_update_preview(unsigned int ctx)
     /* just say whether we can preview or not */
     if (ctx == 0)
     {
+        /* LIVE_LOSSLESS crop: live_preview_task draws instead; the
+         * display filter's 691 kB output buffer could not be allocated
+         * anyway (mlv_lite holds all shoot memory while recording) */
+        if (live_raw_cropped) return 0;
+
         int enabled = raw_rec_should_preview();
         if (!enabled && preview_dirty)
         {
@@ -4511,9 +4838,12 @@ unsigned int raw_rec_update_preview(unsigned int ctx)
     /* when recording, preview both full-size buffers,
      * to make sure it's not recording every other frame */
     static int fi = 0; fi = !fi;
+    /* LIVE_LOSSLESS: frames are not copied to fullsize_buffers;
+     * ML's raw copy in raw_info.buffer (-1) keeps going */
+    void * lv_dst = PREVIEW_HACKED && RAW_IS_RECORDING ? (void*)-1 : buffers->dst_buf;
     raw_preview_fast_ex(
-        RAW_IS_RECORDING ? fullsize_buffers[fi] : (void*)-1,
-        PREVIEW_HACKED && RAW_IS_RECORDING ? (void*)-1 : buffers->dst_buf,
+        RAW_IS_RECORDING && !LIVE_LOSSLESS ? fullsize_buffers[fi] : (void*)-1,
+        lv_dst,
         -1,
         -1,
         (need_for_speed && !get_halfshutter_pressed())
@@ -4600,13 +4930,18 @@ static unsigned int raw_rec_init()
         raw_video_menu->children[11].shidden = 1; // Hide "Small hacks"
         small_hacks = 0;
     }
-    if (version != 5)
-    { // so far, only Digic 5 has working lossless compression, hide on other cams
+    if (version != 5 && !is_camera("1100D", "1.0.5"))
+    { // so far, only Digic 5 (and the 1100D, doc/1100D/LOSSLESS.md) has lossless compression, hide on other cams
         if (raw_video_menu->children[2].max > 2)
         {
             raw_video_menu->children[2].max = 2; // hide lossless options, which are 3, 4, 5
             output_format = 0; // plain 14-bit, no lossless support on D4, D678 (yet)
         }
+    }
+    if (is_camera("1100D", "1.0.5"))
+    { // 1100D: the encoder takes the sensor stream, digital gain does not apply: 14-bit lossless only
+        raw_video_menu->children[2].max = 3;
+        output_format = MIN(output_format, 3);
     }
 
     menu_add("Movie", raw_video_menu, COUNT(raw_video_menu));
