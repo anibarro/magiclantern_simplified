@@ -109,3 +109,88 @@ Ways forward, none of them a port any more:
 3. Park T18.  The lossless code stays uncommitted (it now fails at once
    with -5 instead of hanging); `mlv_lite` keeps uncompressed formats
    only.
+
+## Other ways into JPCORE (offline, after T3-M17)
+
+Register map from Canon's own setter library (FF40E9C4 onward, each
+logs "[ENG] <name>"): C0F08 selectors CCDSEL 100, DS_SEL 104, OBWB_ISEL
+108, **PROC24_ISEL 10C**, DPCME_ISEL 110, PACK32_ISEL 114, PACK16_ISEL
+2D0, WDMAC32_ISEL 2D4, WDMAC16_ISEL 2D8, OBINTG_ISEL 2DC, AFFINE_ISEL
+2E0, OBWB/PROC24/PACK32/PACK16_ISEL2 390-39C, TAIWAN_ISEL 3A0 (the
+PACK/WDMAC ones match ML's raw_twk).
+
+The CR2 route, block by block (Canon list FF6E55C0 = RAM 0x7628):
+
+| step | registers | resource | LiveView |
+|---|---|---|---|
+| read EDMAC, read connection 0 | C0F04xxx | 3xxxx 30000 | free |
+| unpacker | C0F08070-78 | 50003 | free |
+| 0x540 block | C0F08540-5A0 | 5000f or 5001a | used, LiveView frame size |
+| PROC24 mux | C0F0810C = 7 (LiveView: 0xe) | 5001a or 5000f | used |
+| OPE ("DarkOperationPath", [OPE] strings at FF3D4A20) | C0F0D | 80000 | used |
+| crossbar | C0F0300C/10/14 = 0x800B0000/2/4 | - | not in LiveView lists |
+| slicer (sizes in pixels and in 8x8 blocks; 2 x 1440 + 1472) | C0F12 | ? | free |
+| JPCORE | C0F13 / registers at 0xC0E00000 | 90000 a0000 160000 13000x | free in movie mode |
+
+80000 = OPE is confirmed by Canon's dark-subtraction lock list
+(`10002 10003 30000 30001 50002 50003 50006 80000 20001 3`: two reads,
+one write).  Canon's sRAW/mRAW lists use the same route.
+
+JPCORE's lossless setup (FF1D564C, from TTJ Prepare with
+SetEncodeLosslessType 1/2/3) has three modes: raw (FF1D6A54: 4
+components, precision field 0x0E), YUV422 (FF1D6B2C: 3 components,
+0x0F) and YUV420 (FF1D6C98).  The second JPCORE input, C0F11 (3C0
+encode side, 400 decode side), feeds it in Canon's JPEG lists that sit
+among the LiveView lists (FF628DB4: 848x568 YUV422 read by EDMAC 0x4A00
+-> C0F11 -> JPCORE) and in H.264 recording; those run next to
+LiveView.  Candidate route: our EDMAC -> C0F11 -> JPCORE in a lossless
+mode, the raw samples presented as 15/16-bit components.  What is
+missing is how C0F11 and the crossbar are wired at run time (not in
+the ROM lists): T3-M18 dumps Canon's register shadow in LiveView and
+while recording H.264, and runs our port with LiveView off as a
+baseline for the JPCORE side.  Decoder: `1100D_extras\tools\shdec.py`.
+
+## T3-M18 and a direct route into the encoder (T3-M19)
+
+T3-M18 (LiveView off): JPCORE compresses through our port; the stream
+is valid (SOF3 14-bit, w/4 x h, 4 components), but the samples are
+Canon's processed data, not ours, and -2 came from waiting for WR1
+instead of JPCORE (Canon waits for JpCoreCompleteCBR `FF2FE524`, size
+at state +0x34, or JpCoreErrorCBR `FF2FE574`, +0x38).  The register
+dumps show the H.264 route (read 10 -> read connection 3 -> C0F11 ->
+RABBIT / JPCORE -> write connection 5 -> write 4).  Details in
+`tests/T3-M18.md`.
+
+RABBIT (C0F13) sits between the data paths and JPCORE.  Its inputs, from
+Canon's hardware handshake signal table (ROM ~FF6DC000-FF6DF400):
+`PREPRO_VAL_RABBIT_ENC` (the CR2 route), `RES_VAL_RABBIT` (resizer:
+JPEG, H.264) and `RDMAC_VAL_RAB` (the read DMA itself); output
+`RABBIT_VAL_WDMAC`.
+
+Registers, from Canon's RABBIT driver (FF34164C-FF341A60) and lists:
+
+| register | meaning |
+|---|---|
+| C0F13000-20 | resizer side (JPEG / H.264): reset, format, sizes |
+| C0F13048 / 4C | start: 3 / 0 to encode (FF341940, CR2 and JPEG encode), 0x30 / 1 to decode (FF341978, FF341A14) |
+| C0F13050 | route: 0x10 raw decode (to PREPRO), 0x14 raw encode (from PREPRO), 0x1A JPEG, 0x12 (FF3418D8 / FF34187C, no caller), 0 / 1 resizer side |
+| C0F13060 | raw side reset (0x80000000) / run (0) |
+| C0F13064 | mode: bit 4 decode, bit 3 lossless (raw), bits 0-1 JPEG, bits 8-11 precision: CR2 encode 0xE08, raw decode 0xE18, JPEG 0x03 / 0x13 |
+| C0F13068 | size (w-1, h-1) in pixels |
+
+Canon's raw decoder (`DecodeLosslessRawPath`, register list FF5BCCE8,
+lock list FF5BCCCC = `10002 3 30005 20000 5001b a0000 90000`) reads the
+compressed stream with the read DMA on **read connection 5**
+(`FF3025B4`) straight into RABBIT, route 0x10.  The unused setter
+FF3418D8 programs route 0x12 with an encode mode (0x008); route 0x12 is
+the one combination left: read DMA in, write DMA out.  A
+memory-to-memory lossless encoder would take our raw data with no
+PREPRO block at all, and everything it needs (our EDMACs, read and write
+connection 5, 90000, a0000) is free in LiveView.
+
+T3-M19 tests it (variants 2-4 in `lossless.c`): route 0x12 with mode
+0xE08 / 0x008, and read flags 0 as the decoder.  The input sample
+format is unknown (the PREPRO route unpacks ML's 14-bit packing before
+RABBIT); the test feeds 16-bit words and logs how far the read DMA got,
+so the bytes per pixel RABBIT takes and the decoded output tell the
+format.
