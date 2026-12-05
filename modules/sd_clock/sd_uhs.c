@@ -44,6 +44,7 @@ static int turned_on = 0;
 static CONFIG_INT("sd.sd_overclock", sd_overclock, 0);
 static CONFIG_INT("sd.sd_access_mode", access_mode, 1);
 CONFIG_INT("sd.SD_PLL_clock_choice", SD_PLL_clock_choice, 0);
+CONFIG_INT("sd.write_chunk_8mb", SD_write_chunk_8mb, 0);
 CONFIG_INT("SD.enable_autotune_on_boot", is_autotune_enabled, 0);
 
 /* CID info hook, should work on all DIGIC 5 models */
@@ -891,5 +892,6 @@ MODULE_CONFIGS_START()
 MODULE_CONFIG(sd_overclock)
 MODULE_CONFIG(access_mode)
 MODULE_CONFIG(SD_PLL_clock_choice)
+MODULE_CONFIG(SD_write_chunk_8mb)
 MODULE_CONFIG(is_autotune_enabled)
 MODULE_CONFIGS_END()

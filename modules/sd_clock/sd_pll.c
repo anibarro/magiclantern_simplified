@@ -2,6 +2,7 @@
 #include "module.h"
 #include "dryos.h"
 #include "menu.h"
+#include "patch.h"
 
 // We don't know how to access SD UHS modes on Digic 4 cams,
 // but it is possible to change what we believe is the PLL clock
@@ -146,6 +147,57 @@ static MENU_UPDATE_FUNC(SD_card_name_update)
     MENU_SET_VALUE("%s", name);
 }
 
+// Write chunk size (1100D 1.0.5).
+//
+// Canon's sdWriteBlk (0xFF4C8830) splits each write into chunks of at
+// most 0x1000 blocks (2 MB) and each chunk costs ~16 ms on top of its
+// transfer.  With the cap raised to 0x4000 blocks (8 MB) T3-M13 wrote
+// 37.1 MB/s instead of 30.5 at 96 MHz, read back without errors
+// (doc/1100D/SD_CLOCK.md).  The data buffer goes straight to the DMA,
+// and the driver waits up to 5 s per chunk, so nothing else depends on
+// the chunk size.
+//
+// The cap is two instructions, cmp and movge.  A task paused between
+// them while they are patched could see the old cmp and the new movge
+// and write 8 MB from a shorter buffer, so the patch is applied only at
+// module load, when nothing is writing to the card: changing it needs a
+// restart, as the clock does.
+static struct patch chunk_patches[] = {
+    {
+        .addr = (uint8_t *)0xFF4C891C, .old_value = 0xE3550A01, .new_value = 0xE3550901,
+        .size = 4, .description = "sdWriteBlk chunk: cmp r5, #0x4000", .is_instruction = 1,
+    },
+    {
+        .addr = (uint8_t *)0xFF4C8924, .old_value = 0xA3A06A01, .new_value = 0xA3A06901,
+        .size = 4, .description = "sdWriteBlk chunk: movge r6, #0x4000", .is_instruction = 1,
+    },
+};
+
+static int chunk_8mb_active = 0;
+static int chunk_patch_error = 0;
+
+static void apply_write_chunk(void)
+{
+    if (!SD_write_chunk_8mb || !is_camera("1100D", "1.0.5"))
+        return;
+    chunk_patch_error = apply_patches(chunk_patches, COUNT(chunk_patches));
+    chunk_8mb_active = (chunk_patch_error == E_PATCH_OK);
+}
+
+static MENU_UPDATE_FUNC(SD_write_chunk_update)
+{
+    if (!is_camera("1100D", "1.0.5"))
+    {
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Chunk size code only known on the 1100D 1.0.5.");
+        return;
+    }
+    if (chunk_patch_error)
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Patch failed (error %d), Canon's 2 MB in use.", chunk_patch_error);
+    else if (SD_write_chunk_8mb != chunk_8mb_active)
+        MENU_SET_WARNING(MENU_WARN_ADVICE, "Restart cam to apply change");
+    MENU_SET_RINFO("%s in use", chunk_8mb_active ? "8 MB" : "2 MB");
+}
+
 static struct menu_entry SD_PLL_menu[] = {
     {
         .name    = "SD frequency",
@@ -166,6 +218,15 @@ static struct menu_entry SD_PLL_menu[] = {
                 .update = SD_card_name_update,
                 .icon_type = IT_ALWAYS_ON,
                 .help   = "Product name from the card ID (CID), as Canon read it at start-up.",
+            },
+            {
+                .name    = "Write chunk",
+                .priv    = &SD_write_chunk_8mb,
+                .max     = 1,
+                .choices = CHOICES("2 MB (Canon)", "8 MB"),
+                .update  = SD_write_chunk_update,
+                .help    = "Largest single card write. 8 MB: ~20% faster writes (RAW video).",
+                .help2   = "Applied at start-up; restart to take effect.",
             },
             MENU_EOL,
         },
@@ -221,5 +282,6 @@ unsigned int init_SD_PLL(void)
     menu_add("Prefs", SD_PLL_menu, COUNT(SD_PLL_menu));
 
     apply_selected_clock();
+    apply_write_chunk();
     return 0;
 }

@@ -126,3 +126,12 @@ Write chunk test, 64 MB in four 16 MB `FIO_WriteFile` calls: Canon's
 read back with 0 bad words.  The saving is ~16.5 ms per chunk avoided,
 a bit more than the ~10-12 ms estimate.  The test code (patch, write,
 read-back) is kept outside the tree in `1100D_extras\T3-M13\sd_pll.full.c`.
+
+### Write chunk option (T3-M14)
+
+Prefs > SD frequency > Q > "Write chunk": 2 MB (Canon) or 8 MB, applied
+at start-up only (the cap is two instructions; patching them while a
+write runs could pair the old compare with the new size).  1280x720
+14-bit RAW at 25 fps: 215 frames before the buffer filled with 2 MB
+chunks, 533 with 8 MB (~36.4 MB/s sustained).  Canon's MOV and CR2/JPG
+written with 8 MB chunks are intact.
