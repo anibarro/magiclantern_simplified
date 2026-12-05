@@ -347,3 +347,8 @@ the table to replace.
   which value is 10-bit is unknown), the table is RAM 0x769F0 (copied
   into JPCORE for every frame).  T3-M38 (sheet) finds the field and
   checks a patched table; then 10-bit goes into `mlv_lite`.
+  T3-M38: field 0x2 is 10-bit (0x6 11, 0x0 / 0xA 12, 0x4 13; values
+  truncated); with Canon's table 6.9 bpp against 9.1 at 14-bit.  Our
+  tables made JPCORE refuse every frame (JpCoreErrorCBR).  T3-M39
+  (sheet): which table property it refuses; `mlv_lite` records 12- and
+  10-bit lossless with Canon's table meanwhile.
