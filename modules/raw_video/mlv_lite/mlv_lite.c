@@ -203,6 +203,11 @@ static int live_prev_draws = 0, live_prev_skips = 0;
 static uint32_t live_prev_us_sum = 0, live_prev_us_max = 0;
 /* why the last LIVE_LOSSLESS recording ended, for MLVLIVE.LOG */
 static int live_stop_window = 0, live_frames = 0;
+/* LIVE_LOSSLESS stop causes behind buffer_full: start error, first
+ * frame error (err, size, frame number), no free slot, EDMAC busy */
+static int live_begin_err = 0, live_frame_err = 0, live_frame_err_size = 0;
+static int live_frame_err_n = -1, live_no_slot = 0, live_edmac_busy = 0;
+extern uint32_t lossless_live_diag[9];
 
 /* container BPP (variable for uncompressed, always 14 for lossless JPEG) */
 static const int bpp_container[] = { 14, 12, 10, 14, 14, 14, 14, 14, 14 };
@@ -211,7 +216,84 @@ static const int bpp_container[] = { 14, 12, 10, 14, 14, 14, 14, 14, 14 };
 //static const int bpp_digi_gain[] = { 14, 14, 14, 14, 12, 11, 10,  9,  8 };
 
 #define BPP     bpp_container[output_format]
-#define BPP_D   (raw_digital_gain_ok() ? bpp_digital_gain() : 14)
+#define BPP_D   (lossless_live_stream() ? live_bpp() : \
+                 raw_digital_gain_ok() ? bpp_digital_gain() : 14)
+
+/* LIVE_LOSSLESS (1100D): the encoder itself drops the low bits, set by
+ * RABBIT's mode field (lossless.c, T3-M38: medians against 14-bit).
+ * Values are truncated (black 2048 reads 127.5 at 10-bit).  Canon's
+ * digital gain is not used: the encoder taps the stream before it. */
+static int live_bpp()
+{
+    switch (output_format)
+    {
+        case OUTPUT_12BIT_LOSSLESS:
+            return 12;
+        case OUTPUT_AUTO_BIT_LOSSLESS:
+            return 10;
+        default:
+            return 14;
+    }
+}
+
+/* LIVE_LOSSLESS Huffman tables for 12 and 10-bit (lossless.h): two
+ * tables of BITS[16] + HUFFVAL[32], for components 1, 3 and 2, 4.
+ * Canon's table is made for 14-bit data and gives short values long
+ * codes.  These are optimal for seven recorded frames (T3-M32..T3-M38,
+ * ljsize.py, JPEG Annex K), within 0.5% of each frame's own optimum.
+ * JPCORE refuses a table with category 15 (JPCORE error 0x41C001C,
+ * T3-M39), which 14-bit data never needs anyway: categories 0..14, no
+ * code longer than 10 bits, as in Canon's table.
+ * T3-M39, full frame: 10-bit 5.12 bits per pixel (Canon's table 6.92,
+ * 14-bit 9.17).  12-bit, offline: 6.5 against 7.4 with Canon's.
+ * Both tables must be the same: lj92.c (mlv_dump, MLV App) reads only
+ * the first and decodes every component with it, which is right for
+ * Canon's identical pair.  T3-M40 clips, with a second table differing
+ * only in where 0 and 4 sit, could not be opened; one shared table costs
+ * 0.5% (lj92.c decodes it exactly, checked offline). */
+static const uint8_t live_huff12[96] = {
+    0x00, 0x02, 0x03, 0x01, 0x01, 0x01, 0x01, 0x00, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x04, 0x05, 0x02, 0x03, 0x06, 0x01, 0x07, 0x00, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x02, 0x03, 0x01, 0x01, 0x01, 0x01, 0x00, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x04, 0x05, 0x02, 0x03, 0x06, 0x01, 0x07, 0x00, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+static const uint8_t live_huff10[96] = {
+    0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x02, 0x03, 0x04, 0x00, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0d, 0x0b, 0x0c, 0x0e, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x02, 0x03, 0x04, 0x00, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0d, 0x0b, 0x0c, 0x0e, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+static const uint8_t * live_huffman()
+{
+    switch (live_bpp())
+    {
+        case 12:
+            return live_huff12;
+        case 10:
+            return live_huff10;
+        default:
+            /* 14-bit: Canon's (ours would save about 1%) */
+            return NULL;
+    }
+}
+
+static int live_mode()
+{
+    switch (live_bpp())
+    {
+        case 12:
+            return 0x008;
+        case 10:
+            return 0x208;
+        default:
+            return 0xE08;
+    }
+}
 
 static int bpp_digital_gain()
 {
@@ -975,6 +1057,12 @@ void setup_bit_depth_digital_gain(int force_off)
     static int prev_bpp_d = 0;
     int bpp_d = BPP_D;
 
+    if (lossless_live_stream())
+    {
+        /* the encoder drops the bits itself (live_bpp) */
+        bpp_d = 14;
+    }
+
     if (RAW_IS_IDLE && (lv_dispsize == 10 || get_halfshutter_pressed()))
     {
         /* undo bit depth setup while focusing */
@@ -1272,7 +1360,7 @@ static MENU_UPDATE_FUNC(output_format_update)
     {
         MENU_SET_VALUE("%d-bit lossless", BPP_D);
 
-        if (!raw_digital_gain_ok())
+        if (!lossless_live_stream() && !raw_digital_gain_ok())
         {
             MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Lossless 8...12-bit not working in video modes with increased resolution.");
         }
@@ -2797,6 +2885,7 @@ static int edmac_wait_previous_copy()
 
 static void live_begin();
 static void live_end_raw_info();
+static void live_write_log();
 
 static void compress_task()
 {
@@ -2843,10 +2932,17 @@ static void compress_task()
             {
                 /* the frame in progress, if any, is dropped */
                 int frames = lossless_live_end();
+                /* lossless.c is shared (silent, lltest): back to 14-bit */
+                lossless_d4_mode = 0xE08;
+                lossless_live_huffman = NULL;
                 live_state = 0;
                 live_frames = frames;
                 live_end_raw_info();
                 printf("Lossless: %d frames.\n", frames);
+            }
+            if (LIVE_LOSSLESS)
+            {
+                live_write_log();
             }
 
             if (OUTPUT_COMPRESSION == 0)
@@ -2990,6 +3086,7 @@ int start_frame()
     {
         /* EDMAC too slow */
         NotifyBox(2000, "EDMAC timeout.");
+        live_edmac_busy++;
         buffer_full = 1;
         return -1;
     }
@@ -3015,6 +3112,7 @@ int start_frame()
     if (capture_slot < 0)
     {
         /* card too slow */
+        live_no_slot++;
         buffer_full = 1;
         return -1;
     }
@@ -3077,6 +3175,12 @@ void live_finish_slot(int slot, int size, int err)
         {
             /* stalled encoder, JPCORE error or an output too large */
             printf("Lossless error %d (size %d) at frame %d\n", err, size, slots[slot].frame_number);
+            if (live_frame_err_n < 0)
+            {
+                live_frame_err = err;
+                live_frame_err_size = size;
+                live_frame_err_n = slots[slot].frame_number;
+            }
             buffer_full = 1;
         }
         free_slot(slot);
@@ -3124,9 +3228,13 @@ void * live_frame_cbr(void * done, int size, int err)
  * never switches to a display filter's; the display filter cannot run
  * anyway, as its output buffer cannot be allocated while recording
  * (T3-M35).  So this task draws ML's preview, from the cropped raw
- * copy, straight into the buffer shown, paced like the display filter
- * preview.  Priority below the writer tasks (0x19, 0x1a): it takes only
- * CPU time they leave.  Ends when live_raw_cropped is cleared. */
+ * copy, straight into the buffer shown.  Priority below the writer tasks
+ * (0x19, 0x1a): it takes only CPU time they leave.  Ends when
+ * live_raw_cropped is cleared.
+ * Started only for Preview "ML" or "Hacked": the colour preview took
+ * about 200 ms per draw (T3-M37) and recordings seemed to stop earlier
+ * with it (user, X5-1), so it is the cheapest one: grey, 4 per second.
+ * With "Auto" or "Canon", Canon's last frame stays frozen, at no cost. */
 static void live_preview_task()
 {
     void * prev = NULL;
@@ -3154,10 +3262,7 @@ static void live_preview_task()
         raw_set_preview_rect(0, 0, res_x, res_y, 1);
         raw_force_aspect_ratio(0, 0);
         raw_preview_fast_ex((void*)-1, CACHEABLE(shown), -1, -1,
-            (need_for_speed && !get_halfshutter_pressed())
-                ? RAW_PREVIEW_GRAY_ULTRA_FAST
-                : RAW_PREVIEW_COLOR_HALFRES
-        );
+            RAW_PREVIEW_GRAY_ULTRA_FAST);
         give_semaphore(settings_sem);
         uint32_t dt = (uint32_t) get_us_clock() - t0;
         live_prev_draws++;
@@ -3167,7 +3272,7 @@ static void live_preview_task()
         msleep(
             (need_for_speed)
                 ? ((queued_frames > valid_slot_count / 2) ? 1000 : 500)
-                : 50
+                : 250
         );
     }
     live_prev_running = 0;
@@ -3187,11 +3292,16 @@ static void live_begin()
     /* RD1 fallback drain (lossless.c, unused unless the first frame
      * fails without it): ML's raw copy, which is always there */
     live_state = 2;
+    lossless_d4_mode = live_mode();
+    lossless_live_huffman = live_huffman();
     int r = lossless_live_begin(skip_x, skip_y, res_x, res_y, out_ptr, max_frame_size - 0x1000,
         fullsize_buffers[1], live_frame_cbr);
     if (r < 0)
     {
         printf("Lossless start error %d\n", r);
+        live_begin_err = r;
+        lossless_d4_mode = 0xE08;
+        lossless_live_huffman = NULL;
         live_state = 0;
         free_slot(live_slot);
         live_slot = -1;
@@ -3213,11 +3323,14 @@ static void live_begin()
     raw_info.active_area.y2 = res_y;
     live_raw_cropped = 1;
 
-    live_prev_running = 1;
-    if (task_create("live_prev_task", 0x1c, 0x2000, live_preview_task, (void*)0) & 1)
+    if (PREVIEW_ML || PREVIEW_HACKED)
     {
-        /* odd return value: task not created */
-        live_prev_running = 0;
+        live_prev_running = 1;
+        if (task_create("live_prev_task", 0x1c, 0x2000, live_preview_task, (void*)0) & 1)
+        {
+            /* odd return value: task not created */
+            live_prev_running = 0;
+        }
     }
 }
 
@@ -3240,13 +3353,18 @@ static void live_end_raw_info()
     raw_info.frame_size = live_raw_full.frame_size;
     raw_info.active_area = live_raw_full.active_area;
     raw_set_dirty();
+}
 
-    /* T3-M36 diagnostic: preview draws and their cost, one entry per clip */
+/* LIVE_LOSSLESS, compress_task, at every stop (also when the run never
+ * started): preview cost and stop causes, one entry per clip */
+static void live_write_log()
+{
     FILE * f = FIO_CreateFileOrAppend("ML/LOGS/MLVLIVE.LOG");
     if (f)
     {
-        my_fprintf(f, "%s: crop %d,%d %dx%d; preview mode %d, task %s; draws %d, skipped %d, draw time mean %d us, max %d us\n",
+        my_fprintf(f, "%s: %d-bit (mode %x), crop %d,%d %dx%d; preview mode %d, task %s; draws %d, skipped %d, draw time mean %d us, max %d us\n",
             raw_movie_filename ? raw_movie_filename : "?",
+            live_bpp(), live_mode(),
             skip_x, skip_y, res_x, res_y, preview_mode,
             live_prev_running ? "still running" : "ended",
             live_prev_draws, live_prev_skips,
@@ -3256,6 +3374,13 @@ static void live_end_raw_info()
          * window lost: Canon wrote its own raw window back */
         my_fprintf(f, "stop: %d frames, buffer full %d, window lost %d\n",
             live_frames, buffer_full, live_stop_window);
+        my_fprintf(f, "causes: start error %d, first frame error %d (size %d, frame %d, JPCORE code %x), no free slot %d, EDMAC busy %d\n",
+            live_begin_err, live_frame_err, live_frame_err_size, live_frame_err_n, lossless_live_err_code,
+            live_no_slot, live_edmac_busy);
+        my_fprintf(f, "encoder: frames %d, busy %d, no buffer %d, restart errors %d, restart max %d us, Evf errors %d, stalled %d, RD1 %d\n",
+            lossless_live_diag[0], lossless_live_diag[1], lossless_live_diag[2],
+            lossless_live_diag[3], lossless_live_diag[4], lossless_live_diag[6],
+            lossless_live_diag[7], lossless_live_diag[8]);
         FIO_CloseFile(f);
     }
 }
@@ -3491,6 +3616,16 @@ void init_mlv_chunk_headers(struct raw_info *raw_info)
     rawi_hdr.raw_info.black_level = (black14 + bpp_scaling/2) / bpp_scaling;
     rawi_hdr.raw_info.white_level = (white14 + bpp_scaling/2) / bpp_scaling;
 
+    if (LIVE_LOSSLESS)
+    {
+        /* the JPEG says 14-bit, but holds the values >> (14 - live_bpp),
+         * truncated: a noisy black b reads b / 2^shift - 0.47 (T3-M38:
+         * 2048 reads 127.55 at 10-bit), rounded here; 16383 reads 1023 */
+        int shift = 14 - live_bpp();
+        rawi_hdr.raw_info.black_level = (2 * black14 + 1) >> (shift + 1);
+        rawi_hdr.raw_info.white_level = white14 >> shift;
+    }
+
     mlv_fill_idnt(&idnt_hdr, mlv_start_timestamp);
     mlv_fill_expo(&expo_hdr, mlv_start_timestamp);
     mlv_fill_lens(&lens_hdr, mlv_start_timestamp);
@@ -3712,6 +3847,9 @@ void init_vsync_vars()
     live_prev_draws = live_prev_skips = 0;
     live_prev_us_sum = live_prev_us_max = 0;
     live_stop_window = live_frames = 0;
+    live_begin_err = live_frame_err = live_frame_err_size = 0;
+    live_frame_err_n = -1;
+    live_no_slot = live_edmac_busy = 0;
 }
 
 static REQUIRES(RawRecTask) EXCLUDES(settings_sem)
@@ -4939,9 +5077,9 @@ static unsigned int raw_rec_init()
         }
     }
     if (is_camera("1100D", "1.0.5"))
-    { // 1100D: the encoder takes the sensor stream, digital gain does not apply: 14-bit lossless only
-        raw_video_menu->children[2].max = 3;
-        output_format = MIN(output_format, 3);
+    { // 1100D: the encoder takes the sensor stream and drops low bits itself (live_bpp):
+      // 14, 12 and 10-bit lossless
+        raw_video_menu->children[2].max = 5;
     }
 
     menu_add("Movie", raw_video_menu, COUNT(raw_video_menu));
