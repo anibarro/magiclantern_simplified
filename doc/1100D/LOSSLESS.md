@@ -239,3 +239,26 @@ with 0 and sit at fixed positions (ML or post can interpolate them;
 MLV tools already fix bad pixels), white level 16383, black 2048.
 Next: per-frame operation (sustained frame rate) for `mlv_lite`.
 Details in `tests/T3-M21.md`.
+
+### T3-M22/M23 results: every second frame; LiveView loses the compressed frame
+
+Back to back, one Canon Prepare / Start / Stop per frame, the encoder
+takes every second LiveView frame (25 fps LiveView: 12.5 fps), 100 of
+100 frames complete and valid.  JPCORE has always completed by the
+next vsync, so the encoder itself keeps up with the sensor; the
+per-call overhead (lock, Prepare, Start, Stop, unlock, and the vsync
+needed to release) is what costs the other frame.
+
+Every compressed frame's LiveView image comes out as a uniform pink
+frame (T3-M23, 99 of 100, the frame shown right after the compressed
+one).  Not changed by resetting RABBIT at completion, by the read DMA
+source, or by PACK32_ISEL.  Canon's RABBIT driver (FF34164C-FF341A60,
+including its own unused route 0x12 setups FF34187C / FF3418D8) only
+writes C0F13xxx, so nothing we write touches LiveView's path: while
+RABBIT encodes from PREPRO's direct port, PREPRO's output is not
+available to LiveView's image path for that frame (hardware behaviour;
+ML's raw copy of the same frame is unaffected, T3-M21).  During
+recording this means Canon's LiveView preview is lost for compressed
+frames; `mlv_lite` already has ML-drawn previews from the raw data
+("Framing"), which do not use Canon's image path.
+Details in `tests/T3-M22.md`, `tests/T3-M23.md`.
