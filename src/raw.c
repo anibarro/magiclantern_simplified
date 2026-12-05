@@ -2725,17 +2725,28 @@ void raw_force_aspect_ratio(int rx, int ry)
     if (rx == 0) rx = raw_capture_info.binning_x + raw_capture_info.skipping_x;
     if (ry == 0) ry = raw_capture_info.binning_y + raw_capture_info.skipping_y;
 
-    if (lv2raw.sy*ry < lv2raw.sx*rx) /* image too tall */
+    /* Compare the scales per screen (BMP) pixel, not per LV pixel: LV
+     * pixels are not square everywhere.  The 1100D's LV buffer is
+     * 720x240 on a 720x480 screen (bm2lv.sy = bm2lv.sx / 2), so
+     * comparing per LV pixel squeezed its preview 2x horizontally.
+     * Where bm2lv.sx == bm2lv.sy (LCD and HDMI on other cams) nothing
+     * changes.  On an RCA monitor (bm2lv.sx 768, LV buffer 540 wide)
+     * this assumes square BMP pixels instead of square LV pixels;
+     * neither is exact there, not tested. */
+    int sx_bm = lv2raw.sx * bm2lv.sx / 1024;
+    int sy_bm = lv2raw.sy * bm2lv.sy / 1024;
+
+    if (sy_bm*ry < sx_bm*rx) /* image too tall */
     {
-        lv2raw.sy = lv2raw.sx*rx/ry;
+        lv2raw.sy = sx_bm*rx/ry * 1024 / bm2lv.sy;
         int height = RAW2LV_DY(preview_rect_h);
         int offset = (BM2LV_DY(os.y_ex) - height) / 2;
         int skip_top = preview_rect_y;
         lv2raw.ty = skip_top - LV2RAW_DY(os.y0) - LV2RAW_DY(offset);
     }
-    else if (lv2raw.sx*rx < lv2raw.sy*ry) /* image too wide */
+    else if (sx_bm*rx < sy_bm*ry) /* image too wide */
     {
-        lv2raw.sx = lv2raw.sy*ry/rx;
+        lv2raw.sx = sy_bm*ry/rx * 1024 / bm2lv.sx;
         int width = RAW2LV_DX(preview_rect_w);
         int offset = (vram_lv.width - width) / 2;
         int skip_left = preview_rect_x;
