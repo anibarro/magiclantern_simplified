@@ -207,3 +207,14 @@ LiveView stream itself, no copy, nothing LiveView owns reprogrammed.
 To do: frame alignment (start at the frame start, size = the full
 LiveView raw frame), check against the raw buffer of the same frame,
 then per-frame operation for `mlv_lite`.  Details in `tests/T3-M19.md`.
+
+### T3-M20 result: frame-aligned, but an earlier pipeline stage
+
+Releasing RABBIT (C0F13060 = 0) from a CBR_VSYNC hook compresses
+exactly one LiveView frame from its first pixel (1496x967 in 40 ms, 66%
+of 14-bit packed, LiveView unaffected).  Compared with ML's raw copy of
+the same frame (PACK32_ISEL 5): aligned, but the stream is x1.15
+brighter above black, has a fixed per-pixel dark pattern (std ~24 vs
+6.6) and uncorrected defect pixels: RABBIT taps the stream before
+Canon's corrections (probably LiveView's PROC24 path).  Open: which
+selector picks RABBIT's input.  Details in `tests/T3-M20.md`.
