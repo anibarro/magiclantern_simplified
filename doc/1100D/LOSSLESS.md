@@ -262,3 +262,19 @@ recording this means Canon's LiveView preview is lost for compressed
 frames; `mlv_lite` already has ML-drawn previews from the raw data
 ("Framing"), which do not use Canon's image path.
 Details in `tests/T3-M22.md`, `tests/T3-M23.md`.
+
+### T3-M24: lossless RAW video in mlv_lite works (12.5 fps), LiveView flashes pink
+
+`mlv_lite` "14-bit lossless" on the 1100D records the whole 1496x966
+LiveView raw frame, every second frame (12.5 fps), 64-70% of 14-bit,
+valid LJ92 in MLV (3 clips, no missing frames).  Canon's LiveView shows
+each compressed frame as pink, also with ML's preview selected.
+Details in `tests/T3-M24.md`.
+
+Later (smaller files): ozcancelik's LJ92 Huffman table work on the 5D3
+(forum "LJ92 lossless: optimized Huffman tables", Nov 2026, copy in
+`1100D_extras\docs`): Canon's encoder copies a fixed Huffman table from
+a RAM copy of its lossless parameter table before every frame; a table
+built from the image itself (sampled while recording) gave -14% at
+14-bit ISO 100 on the 5D3.  For the 1100D: find the RAM copy our
+Prepare (FF2FE5B8, lossless type 0 -> FF1D5598) loads the DHT from.
