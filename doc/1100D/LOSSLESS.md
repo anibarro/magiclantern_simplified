@@ -300,9 +300,10 @@ the table to replace.
   includes unlock / lock: lock / unlock power-cycles RABBIT and JPCORE
   (Canon's power control clock-gates them; T3-M30 result), which
   nothing else resets.  About 0.8 ms per frame in the vsync callback.
-  T3-M32 (sheet): the same without the read DMA (63 MB/s of memory
+  T3-M32: works the same without the read DMA (63 MB/s of memory
   reads saved; turned back on only if a first frame fails), one memory
-  suite per run, and `mlv_lite` recording every frame this way.
+  suite per run; `mlv_lite` records every frame this way (738 of 738
+  frames at 25 fps, 30 s clip).
 - Crop / resolution menu: ignored with lossless (user, T3-M24).  The
   encoder takes whole stream lines from the frame start: the height can
   be cut at the bottom (C0F13068), not yet the top or the width.  To
