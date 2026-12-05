@@ -19,9 +19,9 @@ Status: todo / doing / offline done (waits for a camera test) / done (camera-con
 | T8 | `CONFIG_EXPSIM` (ExpSim from ML) | todo | RE |
 | T9 | `CONFIG_FRAME_SHUTTER_OVERRIDE` (fine shutter) | todo | RE, `FRAME_SHUTTER_TIMER` unverified |
 | T10 | `crop_rec` registers for the 1100D | todo | largest |
-| T11 | lvgl_ui on the 1100D: memory, 320x240 LCD readability | todo | small font = term20 on low-res displays: readable on the LCD (T3-M12; the 720x480 screenshot looks blurred, the LCD does not), committed |
+| T11 | lvgl_ui on the 1100D: memory, 320x240 LCD readability | todo | term20 as FONT_SMALL: still unreadable on the LCD (T3-M12), reverted; screenshot is clean, so the loss is in the 720x480 -> 320x240 scaling |
 | T12 | Audio input: meters still, `mlv_snd` silent | done | input never powered: `SoundDevActiveIn` / `PowerMicAmp` stubs + meter power-up; T3-M12: meters move, MLV and MOV clips have sound |
-| T13 | "Busy....Please wait." always on in LiveView | decision | T3-M12: Busy while `mlv_lite` holds its SRM buffer (one 21.9 MB buffer, the second request refused); gone with "Use SRM memory" off |
+| T13 | "Busy....Please wait." always on in LiveView | parked | T3-M12: Busy while `mlv_lite` holds its SRM buffer (one 21.9 MB buffer); gone with "Use SRM memory" off; user: leave as is |
 | T14 | `sd_clock`: EOS M options on the 1100D | investigated | no UHS-I in the 1100D SD driver; possible: CID info, clock read-back, more steps (doc/1100D/SD_CLOCK.md) |
 | T15 | `edmac_cleanup` branch, `mlv_lite` locking | investigated | deadlock path in the non-blocking copy; branch fixes the forever-wait, no speed gain on the 1100D (doc/1100D/EDMAC_MLV_LITE.md) |
 | T16 | RAW video preview squeezed, wrong 16:9 height | testing | 720p reads 3x3 on the 1100D (raw 1496x967) but `raw.c` assumed 3x5: res_y 5/3 too small (1424x480, 640x216), framing preview squeezed; fix in T3-M13 |
