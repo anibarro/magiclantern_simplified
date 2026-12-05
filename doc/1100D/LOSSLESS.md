@@ -296,6 +296,10 @@ the table to replace.
   frames ("32 frames continuous EngineError"), cleared per frame since
   T3-M29.  T3-M29 compares a full Stop / Prepare / Start per frame
   (without unlock / lock) with lighter restarts.
+  T3-M31: **every frame works** (50 of 50 at 25 fps) when the restart
+  includes unlock / lock: lock / unlock power-cycles RABBIT and JPCORE
+  (Canon's power control clock-gates them; T3-M30 result), which
+  nothing else resets.  About 0.8 ms per frame in the vsync callback.
 - Crop / resolution menu: ignored with lossless (user, T3-M24).  The
   encoder takes whole stream lines from the frame start: the height can
   be cut at the bottom (C0F13068), not yet the top or the width.  To
