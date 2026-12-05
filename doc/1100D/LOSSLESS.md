@@ -352,3 +352,7 @@ the table to replace.
   tables made JPCORE refuse every frame (JpCoreErrorCBR).  T3-M39
   (sheet): which table property it refuses; `mlv_lite` records 12- and
   10-bit lossless with Canon's table meanwhile.
+  T3-M39: JPCORE refuses only category 15 (error 0x41C001C); a table
+  with categories 0..14 gives 10-bit at 5.12 bpp (-44% against 14-bit).
+  mlv_lite 10-bit with Canon's table: every frame, black 127, white
+  1023.  T3-M40 (sheet): mlv_lite with our 10 and 12-bit tables.
