@@ -341,7 +341,7 @@ the table to replace.
   `mlv_lite`'s.
 - Smaller files: Huffman table from the image (see T3-M24 section).
 - 10-bit (user: "very important"): a model of the encoder's scan size
-  (`1100D_extras	ools\ljsize.py`, exact on real scans) gives 8.7 bpp
+  (`1100D_extras\tools\ljsize.py`, exact on real scans) gives 8.7 bpp
   now, 6.8 at 10-bit with Canon's table, 4.6 at 10-bit with a table made
   for it (-47%).  Precision is RABBIT's mode field (C0F13064 bits 8-11;
   which value is 10-bit is unknown), the table is RAM 0x769F0 (copied
