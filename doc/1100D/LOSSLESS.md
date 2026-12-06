@@ -390,3 +390,6 @@ the table to replace.
   **a wider x5 works**: 3128 x 765 at 25 fps with timer A 1400, B 914
   and wider column windows, picture in every column; x5 at 25 fps is
   clean (`X5_RESOLUTION.md`).
+  T3-M48 (sheet): a wide x5 recording mode in crop_rec (3056 x 716 at
+  25 fps), centred on the box; a 1100D raw buffer limit (Canon's buffer
+  was assumed to hold 8 MB).

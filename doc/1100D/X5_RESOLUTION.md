@@ -214,12 +214,31 @@ is 4272 wide, so a box at the right side runs out of sensor first.
 Data: 3056 x 716 = 2.2 Mpx per frame, at the card's limit for 25 fps
 continuous on clean scenes (above).
 
-## Next
+## Next: a wide x5 recording mode (T3-M48, sheet)
 
-A wide x5 recording mode (prototype): in x5 at 25 fps, set timer A / B
-every frame, hook Canon's ADTG list for 88CA / 88D2 and 8173 / 8179,
-widen the raw window, and let `raw.c` / `mlv_lite` take the width from
-the window (they already read it from the shadow).  Open points for
-its first test: the widest picture (black bar on the right?), the zoom
-box near the sensor's right edge, Canon's display in x5 with wider
-lines, and the lossless encoder at 3056 columns.
+The prototype is in `crop_rec` (Movie, Crop mode, 1100D only): "x5 at
+movie FPS" and "x5 wide", with the frame rate from Canon's movie mode,
+like the 5D3's centred x5 preset.  mlv_lite's resolution menu picks
+the recorded part.  Widths after `raw.c`'s skip: 3176 at 24 fps, 3056
+at 25, 2536 at 30, all 716 rows.
+
+Found offline on the way:
+
+- **Centring.**  Canon's lists are the same at every box position
+  except CMOS[3] (column blocks) and CMOS[4] (row block; about 104
+  rows a block, block 10 = row 1040, as measured in T3-M47's frames).
+  The wide read starts at CMOS[3]'s first block and extends right; at
+  the centre box T3-M47's 3128 columns reach about sensor column 4460
+  of 4488.  Moving both CMOS[3] fields left centres it.  The block
+  width is not known (130 to 300 columns from the logs); T3-M48
+  measures it.
+- **Raw buffer.**  `consts.h` let ML copy frames up to 8 MB into
+  Canon's LiveView raw buffer, a guess.  RAM dumps show Canon's two
+  buffers 2.6 MB apart, with LiveView image data after them.  The
+  limit is now the largest frame copied there so far (x5, 3.0 MB, not
+  verified either); wider frames get a 4.7 MB buffer of their own.
+
+Open for T3-M48: the block width, the columns a line period reads
+(3384 at A 1400?), shorter blanking, the 24 / 30 fps timings, the box
+at the right edge, Canon's display, the encoder at about 3K, and
+crop_rec's mode in a recording.
