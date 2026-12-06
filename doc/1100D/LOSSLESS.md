@@ -362,3 +362,7 @@ the table to replace.
   same.  T3-M41: clips open in MLV App; every frame decodes with
   lj92.c.  T3-M42 (sheet): crop placement to the line (to drop the
   24-line margin) and the preview draw cost (tables cached in raw.c).
+  T3-M42: placement exact (to the line and column, down to the last
+  line); grey preview draw 22 ms instead of 73; in x5 ML's preview never
+  draws (Canon keeps flipping).  T3-M43 (sheet): no margin; in x5 ML's
+  preview image is shown instead of Canon's (DisplayState hook).
