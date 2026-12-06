@@ -172,12 +172,25 @@ window, 6 = 1x (line skipping), 3 = reset.  T3-M45 says mode 5 reads a
 fixed number of rows from CMOS[4]'s position, whatever the timing
 generator asks for.
 
-## Next
+## Result: x5 stays at 766 rows (T3-M46)
 
-The 83xx lists (TG + 0x11C at start-up, TG + 0x46C on entering
-LiveView: 8337 / 8338, 833F / 8340, ...) are sent once, the same for 1x
-and x5, so they cannot set x5's shorter readout; no value in them
-decodes to x5's row count.  Left: the sensor mode (8000 / 8300) and the
-CMOS bits the still readout clears.  T3-M46 (`tests/T3-M46.md`) changes
-one at a time in the 25 fps tall x5 and looks where the clipped rows
-start.
+The sensor's x5 mode (ADTG 8000 = 5) reads exactly 766 rows from the
+zoom box's row position; more line periods only add rows without
+pixels (white, or black with CMOS[4] bit 11 cleared).  The still
+readout mode gives no data in LiveView; CMOS[5] changes nothing.  So
+the timing generator alone (crop_rec's method) does not make x5 taller.
+The last candidates Canon's ROM has: ADTG 802C / 8047 / 8079, which
+x5's and 1x's setups set differently (x5 0 / 0x550 / 0x101, 1x 0x110 /
+0x440 / 0; TG lists + 0x550 and + 0x578).  If none of them moves the
+last row, the 766 rows are fixed inside the sensor.
+
+What is left for more resolution in x5:
+- **Width**: CMOS[3]'s last column block is always first + 5 in
+  Canon's lists; a longer line period (timer A) with a later last block
+  and a wider DFE column window (88C8-88D2) could give wider lines, at
+  the cost of frame rate (A x B x fps = 32 MHz: at 25 fps and 900 line
+  periods, A can be about 1420, 1.5 x today's).  Untested; 2880 x 766
+  is about 2.2 Mpx, at the card's limit (see above), and a very wide
+  shape (3.8:1).
+- **Shape inside 2160 x 716**, as today.
+- **1x** (1424 x 950, whole view) for a taller frame.

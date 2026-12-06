@@ -381,3 +381,6 @@ the table to replace.
   own mode / CMOS settings limit x5's rows.
   T3-M46 (sheet, diagnostic): the sensor mode and two CMOS bits, one at
   a time, toward the still readout.
+  T3-M46: x5's sensor mode reads exactly 766 rows whatever the timing
+  asks for; neither the mode nor CMOS[4] / [5] changes that.  Left to
+  try: ADTG 802C / 8047 / 8079 (`X5_RESOLUTION.md`).
