@@ -165,8 +165,13 @@ memory-to-memory route (RABBIT reading ML's raw copy from the read DMA)
 would leave PREPRO alone and keep Canon's picture, at the cost of a
 whole-frame memory read per frame (about 63 MB/s at 25 fps in 1x).  To
 be batched with the next diagnostic run, not a test of its own.
-Batched into T3-M44 (`tests/T3-M44.md`, step R): one encoder run per
-route on a synthetic input, output saved per route, pink vsyncs counted.
+T3-M44 (`tests/T3-M44.md`): no route reads the read DMA.  Valid
+streams only from 0x12 (raw, 1496 per line), 0x13 and 0x14 (the whole
+1x view, 1416 per line; 0x14 processed, Canon's CR2 tap after OPE),
+0x19 (1280x720 processed luma, Canon's HD LiveView image) and 0x1D (no
+picture); the rest time out.  So the route value picks a tap along
+Canon's pipeline, and a memory-to-memory encode that would leave
+LiveView alone does not exist among 0x11-0x1F.
 
 ## Hypothesis
 

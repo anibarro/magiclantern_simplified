@@ -132,13 +132,20 @@ could become 1920x1080 (16:9) or 2160x900 (2.4:1) at about the same
 data rate on clean scenes.  Frames larger than that would record only
 for a few seconds (the 48 MB buffer fills at the excess rate).
 
+## Camera data (T3-M44)
+
+Canon's lists, logged in 1x and x5 (`tests/T3-M44.md`), confirm every
+value above: x5 = raw window 2232 x 765 (rows 2-767), last line 765,
+power save ON 768 / OFF 1065, timers A 956 / B 1116 (x5 runs at 30 fps
+also in 25 fps movie mode).  The zoom box position is CMOS[3] (first
+and last column block, 5 apart) and CMOS[4] (first row block, 0-20);
+no CMOS register holds the height, so the timing generator's values
+are the ones to change.
+
 ## Next
 
-The values crop_rec would change are known: DFE 88C6 / 88CE, ADTG
-8172 / 8178 (ON) and 82B6, raw window C0F06088, HEAD3 / HEAD4; timer B
-only for 25 fps (956 x 1339).  At 30 fps x5's 1116 line periods hold
-958 lines (1x reads 968 in 1112), so +192 lines need no frame rate
-change.  T3-M44 (`tests/T3-M44.md`) logs Canon's ADTG / CMOS lists in
-1x, x5 and at the zoom box's corners, and tries +192 lines with and
-without a change to CMOS[3]: the saved frames show whether the extra
-rows are picture.
+T3-M45 (`tests/T3-M45.md`): x5 + 192 lines at Canon's 30 fps (957
+lines), and + 384 at 25 fps (timer B 1339, power save OFF 1288; 1149
+lines), one raw frame each and a 1x frame of the same scene.  If the
+extra rows are picture, the next step is `raw.c` / `mlv_lite` sizes
+for a taller x5 mode at 25 fps.

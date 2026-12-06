@@ -371,4 +371,8 @@ the table to replace.
   `raw.c` skips 2 rows there (2160x716), to be confirmed by a clip.
   T3-M44 (sheet, diagnostic): Canon's sensor lists logged, x5 + 192
   lines (`X5_RESOLUTION.md`), and the unused RABBIT routes for a
-  preview (`LIVEVIEW_PREVIEW.md`).
+  preview (`LIVEVIEW_PREVIEW.md`).  T3-M44: sensor lists logged, every
+  x5 readout value confirmed; the taller frames did not run (the check
+  expected 766 rows, Canon's x5 window has 765); no RABBIT route reads
+  memory (no preview that way).  T3-M45 (sheet): x5 + 192 lines at 30
+  fps and + 384 at 25 fps.
