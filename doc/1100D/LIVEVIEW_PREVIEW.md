@@ -61,6 +61,64 @@ PROC24_ISEL 7 (from the read DMA) and feeds RABBIT through OPE (C0F0D).
 So PREPRO has two PROC24 chains and Canon chooses one per mode; no ROM
 list runs both at once.
 
+## LiveView's path, mapped (ROM, 2026-12-06)
+
+Canon's path code (`[PATH] LVx1_SetPreproPath`, `SetVramPath`,
+`SetYuvPath`, `SetQuarkPath`, `SetFencingPath`, and the same for x5 /
+x10, FF49C000-FF4A2xxx) programs each stage from a table of entries
+{lock list, count, register list, start list, stop list, ...}.  The
+running mode's table pointer is at 0x135D4 + 8 (RAM; FF621DC8 for x1
+in the dump).  `SetVramPath` (FF49C6A0): CreateResLockEntry,
+LockEngineResources, `engio_write(list)`, `ConnectWriteEDmac(3, 4)`,
+RegisterEDmacCompleteCBR(3, FF49B9FC): **no read DMA**.
+
+Tables: x1 FF621DC8, x5 FF6259BC (also FF629114, FF62C8DC, FF62FC80,
+FF633198, FF6366E8, FF6395B8, FF6722E4, FF6B6D0C for the other modes).
+Entries of x1:
+
+| entry | locks | blocks | role |
+|---|---|---|---|
+| 0 | 17: 50xxx (PREPRO), 30008 3000f 20000 10001 10000 9 | C0F08 | PREPRO, raw to memory (ML's copy) |
+| 1 | 60005 6000c 6000f 20003 5 | C0F11 0x340-0x410, write EDMAC C0F04500 (576 B x 256) | small output (statistics?) |
+| 2 | 1d0000 7 20019 | C0F2A, C0F26 (C0F11 0x128) | small output |
+| 3, 4 | **80000 (OPE)** d0000 e0000 60003 6000b 60007 60009 60010 60013 20004 3 | **C0F0D (OPE)**, C0F25, C0F11 (0x1C0, 0x2C0, 0x300, 0x440, 0x580, ...), crossbar C0F03048 / 050, **write EDMAC 3, 1440 B/line (720 px UYVY)** | **the display picture** |
+
+Entry 3's lock list is exactly what LiveView held in T3-M18's dump
+(holder a84aac).  So the picture is made in hardware: PREPRO -> OPE
+(C0F0D) -> C0F25 -> C0F11 -> write EDMAC 3, no memory read.  OPE (80000)
+is also the block before the encoder in Canon's CR2 route.  C0F11 has a
+bank of small-valued registers at 0x080-0x150 (LiveView: 0x8C 4, 0x94 3,
+0xC0 7, 0xC4 1, 0x100 9, 0x108 5, 0x10C 3, 0x110 1, 0x114 B, 0x118 4,
+0x128 A, 0x130 D, 0x140 A, 0x144 7): most likely its own input selectors.
+
+**x5 differs:** PREPRO's picture chain is PROC24 chain 2
+(`PROC24_ISEL2` 2 instead of `PROC24_ISEL` 0xE); a PREPRO block at
+C0F08510 is turned on and off by the *display* entries (510 = 1 at
+start, 0x80000000 at stop; 518 = 2FD08B7 = 766 x 2232, 51C = DC02E0,
+520 = 39006F8); C0F11 uses a window sub-block at 0x240 and its selector
+0xC4 is 0xA (x1: 1).  So the display takes its input from another
+PREPRO point in x5.  That fits the different symptoms: uniform pink in
+x1 (T3-M23, no data), striped pink in x5 (T3-M42, data, disturbed).
+
+**OPE in every mode.**  All mode tables (FF629114, FF62C8DC, FF6722E4,
+FF6B6D0C dumped) have the same five entries; entries 3 and 4 are two
+display outputs (write EDMAC 3 with different sizes, e.g. 1440 B and
+1280 B lines), and **both** program and enable OPE: C0F0D000 = 1 in
+their start lists, 0x80000000 in their stop lists.  OPE's register list
+has no input selector (0x08 = 77772222, 0x14 / 0x18 / 0x40 / 0x44 the
+frame and window sizes, which differ per mode); its input is fixed or
+set elsewhere (C0F11 / the C0F03 crossbar).  Only FF62C8DC (the list
+with PACK32_ISEL 5) adds lock 150000, unknown.  So one OPE serves the
+display; if Canon's encode route also needs OPE in front of RABBIT,
+the display and the encoder cannot both have it.  Our route 0x12 does
+not program OPE (T3-M20: RABBIT gets PROC24's uncorrected data), so
+what route 0x12 takes from the display is still not shown: the next
+offline step is RABBIT's input side in route 0x12's register list.
+
+The signal monitor (`VALA/STOPA_REGIDn`) is named only in a
+debugger-style constant dictionary; no code uses it, and its register
+is not found.
+
 ## Hypothesis
 
 The encoder's tap (RABBIT_ENC) and LiveView's first pass (FSTPAS) both
@@ -71,7 +129,19 @@ chain, fed from the same sensor input, while the encoder keeps the
 first one.  Not shown yet: which register selects FSTPAS's chain, and
 whether two chains can run from one input at once.
 
-## Next (offline first)
+## Next
+
+Offline, still open: what OPE (C0F0D) and C0F08510 take as input (a
+selector of their own, or fixed); the meaning of C0F11's selectors.
+
+A diagnostic camera run, when the offline part is done (lltest, RAW
+video off, x1 and x5): during continuous compression, sweep ML's raw
+copy selector PACK32_ISEL over its sources (ML already changes it; raw
+copy only), to see which PREPRO stages stay live while the encoder
+runs, and log whether the LiveView buffer is pink.  If the stage OPE
+reads stays live, the cause is the handshake at the tap, not the data.
+
+Older plan:
 
 1. The LVx1 / LVx5 path functions: what they program for FSTPAS /
    SNDPAS and the C0F08510 block, and how x5 differs from 1x.
