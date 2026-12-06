@@ -386,3 +386,7 @@ the table to replace.
   try: ADTG 802C / 8047 / 8079 (`X5_RESOLUTION.md`).
   T3-M47 (sheet, diagnostic): those three; Canon's x5 at 25 fps; a
   wider x5 at 25 fps (longer line period, 3128 columns).
+  T3-M47: x5 cannot be taller (802C / 8047 / 8079 run the readout);
+  **a wider x5 works**: 3128 x 765 at 25 fps with timer A 1400, B 914
+  and wider column windows, picture in every column; x5 at 25 fps is
+  clean (`X5_RESOLUTION.md`).

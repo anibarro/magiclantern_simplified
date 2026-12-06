@@ -195,10 +195,31 @@ What is left for more resolution in x5:
 - **Shape inside 2160 x 716**, as today.
 - **1x** (1424 x 950, whole view) for a taller frame.
 
-## Next: T3-M47
+## Result: a wider x5 at 25 fps (T3-M47)
 
-802C / 8047 / 8079 one at a time in the tall 25 fps x5; then the width
-idea above at 25 fps (timer A 1400, B 914, 896 more columns in the
-timing generator and the raw window, with and without CMOS[3]'s last
-block + 2), and Canon's x5 at 25 fps for the lower data rate
-(`tests/T3-M47.md`).
+- **Height stays 766 rows.**  The last candidates, ADTG 802C / 8047 /
+  8079, run x5's readout (1x's values give no image); none sets the row
+  count.  Every value Canon sets differently for x5 has been tried.
+- **Width grows with the line period.**  At 25 fps, timer A 1400 and B
+  914 (766 rows + 148 blank), with DFE 88CA / 88D2 and the raw window
+  896 columns further, x5 is **3128 x 765** (picture about 3056 x 716)
+  with real picture in every column.  Nothing else changes: CMOS[3]
+  stays Canon's (changing it spoils the black level), power save OFF
+  follows Canon's formula.
+- **x5 at 25 fps** with Canon's width (timer B 1339) is clean.
+
+How wide: x5 reads 2232 columns in 956 clocks; at that rate A 1400
+holds about 3270, the most at 25 fps with 148 blank lines.  The sensor
+is 4272 wide, so a box at the right side runs out of sensor first.
+Data: 3056 x 716 = 2.2 Mpx per frame, at the card's limit for 25 fps
+continuous on clean scenes (above).
+
+## Next
+
+A wide x5 recording mode (prototype): in x5 at 25 fps, set timer A / B
+every frame, hook Canon's ADTG list for 88CA / 88D2 and 8173 / 8179,
+widen the raw window, and let `raw.c` / `mlv_lite` take the width from
+the window (they already read it from the shadow).  Open points for
+its first test: the widest picture (black bar on the right?), the zoom
+box near the sensor's right edge, Canon's display in x5 with wider
+lines, and the lossless encoder at 3056 columns.
