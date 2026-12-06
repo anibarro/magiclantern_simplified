@@ -199,7 +199,7 @@ static volatile int live_raw_cropped = 0;
 /* LIVE_LOSSLESS crop preview: live_preview_task runs while
  * live_raw_cropped; counters for ML/LOGS/MLVLIVE.LOG (T3-M36) */
 static volatile int live_prev_running = 0;
-static int live_prev_draws = 0, live_prev_skips = 0;
+static int live_prev_draws = 0, live_prev_skips = 0, live_prev_own = 0;
 static uint32_t live_prev_us_sum = 0, live_prev_us_max = 0;
 /* why the last LIVE_LOSSLESS recording ended, for MLVLIVE.LOG */
 static int live_stop_window = 0, live_frames = 0;
@@ -749,7 +749,7 @@ void update_cropping_offsets()
          * even offsets (Bayer); fixed while recording (Canon's raw
          * window is set once per clip): no panning */
         skip_x = (left_margin + (max_res_x - res_x) / 2) & ~1;
-        skip_y = (top_margin + 12 + (max_res_y - res_y) / 2) & ~1;
+        skip_y = (top_margin + (max_res_y - res_y) / 2) & ~1;
         refresh_cropmarks();
         return;
     }
@@ -828,10 +828,9 @@ void update_resolution_params()
     if (LIVE_LOSSLESS)
     {
         /* cropped by Canon's raw window (lossless.c): the width a
-         * multiple of 8; the height 24 lines inside the picture area,
-         * as the window's vertical placement is not measured to the
-         * line yet (T3-M34: maybe 12 lines off) */
-        max_res_y = (max_res_y - 24) & ~1;
+         * multiple of 8.  The window lands on the requested line and
+         * column, down to the last line (1100D, T3-M42), so the whole
+         * picture area can be used */
         res_x &= ~7;
         res_y = calc_res_y(res_x, max_res_y, num, den, squeeze_factor);
     }
@@ -1690,6 +1689,16 @@ int setup_buffers()
      * todo: double-check (for now, allocate a bit more, just in case)
      */
     int fullres_buf_size = raw_info.width * (raw_info.height + 2) * BPP/8;
+
+    if (LIVE_LOSSLESS)
+    {
+        /* frames never go through fullsize_buffers[0] (see LIVE_LOSSLESS):
+         * it only holds the preview image shown while recording
+         * (live_preview_task), so it needs only a LiveView buffer's
+         * size (1100D: 720x240, 338 kB instead of 2.5 MB) */
+        struct vram_info * lv_vram = get_yuv422_vram();
+        fullres_buf_size = lv_vram->pitch * lv_vram->height;
+    }
 
     int pre_recording_settings = pre_record | (rec_trigger << 8);
 
@@ -3238,15 +3247,57 @@ void * live_frame_cbr(void * done, int size, int err)
 static void live_preview_task()
 {
     void * prev = NULL;
-    int same = 0;
+    int same = 0, changed = 0, own_shown = 0;
+
+    /* our own image, shown instead of Canon's while Canon keeps updating
+     * its display (x5: pink frames, T3-M42); only if setup_buffers gave
+     * fullsize_buffers[0] its own memory, of a LiveView buffer's size */
+    struct vram_info * lv_vram = get_yuv422_vram();
+    void * own = (fullsize_buffers[0] != fullsize_buffers[1]
+                  && configured_fullres_buf_size >= lv_vram->pitch * lv_vram->height)
+        ? CACHEABLE(fullsize_buffers[0]) : NULL;
+    /* the display gets the uncached address, as Canon gives its own */
+    void * own_shown_addr = own ? UNCACHEABLE(own) : NULL;
+
     while (live_raw_cropped)
     {
         void * shown = lossless_live_shown_buffer();
         same = (shown == prev) ? same + 1 : 0;
+        changed = (shown != prev) ? changed + 1 : 0;
         prev = shown;
 
-        /* draw only into a buffer Canon is no longer updating */
-        if (!shown || same < 3 || !raw_rec_should_preview())
+        void * dst = NULL;
+        if (!raw_rec_should_preview())
+        {
+            /* Canon's image wanted (long half-shutter press in "Auto") */
+            if (own_shown)
+            {
+                lossless_live_show(NULL);
+                own_shown = 0;
+            }
+        }
+        else if (shown && same >= 3 && shown != own_shown_addr)
+        {
+            /* Canon's display frozen (1x crop): draw into it.  Ours is
+             * not shown then (no display update to redirect) */
+            if (own_shown)
+            {
+                lossless_live_show(NULL);
+                own_shown = 0;
+            }
+            dst = CACHEABLE(shown);
+        }
+        else if (own_shown)
+        {
+            dst = own;
+        }
+        else if (own && changed >= 3)
+        {
+            /* Canon still flipping its buffers (x5): draw ours, show it */
+            dst = own;
+        }
+
+        if (!dst)
         {
             live_prev_skips++;
             msleep(50);
@@ -3261,9 +3312,18 @@ static void live_preview_task()
         /* the raw copy holds only the recorded area */
         raw_set_preview_rect(0, 0, res_x, res_y, 1);
         raw_force_aspect_ratio(0, 0);
-        raw_preview_fast_ex((void*)-1, CACHEABLE(shown), -1, -1,
+        raw_preview_fast_ex((void*)-1, dst, -1, -1,
             RAW_PREVIEW_GRAY_ULTRA_FAST);
         give_semaphore(settings_sem);
+        if (dst == own)
+        {
+            live_prev_own++;
+            /* shown only once it holds a whole image */
+            if (!own_shown && lossless_live_show(own_shown_addr) == 0)
+            {
+                own_shown = 1;
+            }
+        }
         uint32_t dt = (uint32_t) get_us_clock() - t0;
         live_prev_draws++;
         live_prev_us_sum += dt;
@@ -3274,6 +3334,10 @@ static void live_preview_task()
                 ? ((queued_frames > valid_slot_count / 2) ? 1000 : 500)
                 : 250
         );
+    }
+    if (own_shown)
+    {
+        lossless_live_show(NULL);
     }
     live_prev_running = 0;
 }
@@ -3362,12 +3426,13 @@ static void live_write_log()
     FILE * f = FIO_CreateFileOrAppend("ML/LOGS/MLVLIVE.LOG");
     if (f)
     {
-        my_fprintf(f, "%s: %d-bit (mode %x), crop %d,%d %dx%d; preview mode %d, task %s; draws %d, skipped %d, draw time mean %d us, max %d us\n",
+        my_fprintf(f, "%s: %d-bit (mode %x), crop %d,%d %dx%d; preview mode %d, task %s; draws %d (own image %d, shown %d times), skipped %d, draw time mean %d us, max %d us\n",
             raw_movie_filename ? raw_movie_filename : "?",
             live_bpp(), live_mode(),
             skip_x, skip_y, res_x, res_y, preview_mode,
             live_prev_running ? "still running" : "ended",
-            live_prev_draws, live_prev_skips,
+            live_prev_draws, live_prev_own, (int) lossless_live_show_count,
+            live_prev_skips,
             live_prev_draws ? (int)(live_prev_us_sum / live_prev_draws) : 0,
             (int) live_prev_us_max);
         /* buffer full: memory full or a lossless error (printf'd);
@@ -3844,7 +3909,8 @@ void init_vsync_vars()
     skipped_frames = 0;
     live_state = 0;
     live_slot = -1;
-    live_prev_draws = live_prev_skips = 0;
+    live_prev_draws = live_prev_skips = live_prev_own = 0;
+    lossless_live_show_count = 0;
     live_prev_us_sum = live_prev_us_max = 0;
     live_stop_window = live_frames = 0;
     live_begin_err = live_frame_err = live_frame_err_size = 0;
