@@ -1525,62 +1525,18 @@ end:
     ll_log("%s\n", ll_result);
 }
 
-/* T3-M39: why a replaced Huffman table fails.  T3-M38: RABBIT's mode
- * field 0x2 gives 10-bit (values >> 4, truncated), but every frame with
- * a table of our own ended in JpCoreErrorCBR (no output), while Canon's
- * table decodes at every precision.  The failing tables had 16 symbols
- * (categories 0..15) and other code lengths; Canon's has 15 (0..14).
- * Phases at 10-bit, each changing one thing against Canon's table, and
- * the JPCORE error code logged (lossless_live_err_code):
- *   K  Canon's table, written by the patch (the patch path itself)
- *   V  Canon's code lengths, our symbol order
- *   B  our code lengths, Canon's symbol order
- *   F  ours, 15 symbols 0..14 (the table we want: 5.0 against 6.9 bit
- *      per pixel on T3-M38's 10-bit frame, ljsize.py)
- *   X  F with symbol 14 replaced by 15 (is symbol 15 refused?)
- *   T  T3-M38's 16-symbol table (its error code)
- * Tables: two of BITS[16] + HUFFVAL[32] (components 1, 3 and 2, 4). */
-#define LL39_TAB(b, v) b, v, b, v
-#define LL39_CANON_BITS 0x00, 0x01, 0x04, 0x02, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-#define LL39_OUR_BITS   0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-#define LL39_CANON_VALS 0x06, 0x04, 0x08, 0x05, 0x07, 0x03, 0x09, 0x00, 0x0a, 0x02, 0x01, 0x0c, 0x0b, 0x0d, 0x0e, 0x00, \
-                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-#define LL39_VALS(z, e) 0x01, 0x02, 0x03, z, e, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0d, 0x0b, 0x0c
-#define LL39_PAD        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-
-/* our symbol order differs between the tables only in where 0 sits */
-static const uint8_t ll39_k[96] = {
-    LL39_CANON_BITS, LL39_CANON_VALS, LL39_CANON_BITS, LL39_CANON_VALS,
-};
-static const uint8_t ll39_v[96] = {
-    LL39_CANON_BITS, LL39_VALS(0x04, 0x00), 0x0e, LL39_PAD,
-    LL39_CANON_BITS, LL39_VALS(0x00, 0x04), 0x0e, LL39_PAD,
-};
-static const uint8_t ll39_b[96] = {
-    LL39_OUR_BITS, LL39_CANON_VALS, LL39_OUR_BITS, LL39_CANON_VALS,
-};
-static const uint8_t ll39_f[96] = {
-    LL39_OUR_BITS, LL39_VALS(0x04, 0x00), 0x0e, LL39_PAD,
-    LL39_OUR_BITS, LL39_VALS(0x00, 0x04), 0x0e, LL39_PAD,
-};
-static const uint8_t ll39_x[96] = {
-    LL39_OUR_BITS, LL39_VALS(0x04, 0x00), 0x0f, LL39_PAD,
-    LL39_OUR_BITS, LL39_VALS(0x00, 0x04), 0x0f, LL39_PAD,
-};
-/* T3-M38's 10-bit table, 16 symbols */
-static const uint8_t ll39_t[96] = {
-    0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x00, 0x02, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x01, 0x02, 0x03, 0x04, 0x00, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0d, 0x0b, 0x0c, 0x0e, 0x0f,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x00, 0x02, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x01, 0x02, 0x03, 0x00, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0d, 0x0b, 0x0c, 0x0e, 0x0f,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-};
-
+/* T3-M42: where Canon's raw window puts the stream, to the line.
+ * mlv_lite keeps its crop 24 lines inside the picture area because
+ * T3-M34's placement check was spoilt by the camera moving.  Here the
+ * frames are taken about a second apart on a still scene: E, the whole
+ * window; P, a window starting at 64, 8 (8 lines and 4 columns of the
+ * optical black, 68 x 16, inside it) down to the last line; Q, the
+ * largest crop without the margin (72, 16, 1424 x 950).  Offline: P
+ * against E gives the offset exactly; Q says the last lines record. */
 static void ll39_task()
 {
     snprintf(ll_result, sizeof(ll_result), "running...");
-    ll_log("lltest (T3-M39)\n");
+    ll_log("lltest (T3-M42)\n");
     int ok = lossless_init();
     if (!ok || !lv)
     {
@@ -1601,16 +1557,12 @@ static void ll39_task()
         const char *name;   /* a string: Canon's char format is broken */
         int mode;
         const uint8_t *huff;
+        int x, y, w, h;
     } ph[] = {
-        { "E",   0xE08, NULL },         /* 14-bit, as recorded now */
-        { "2",   0x208, NULL },         /* 10-bit, Canon's table (T3-M38) */
-        { "K",   0x208, ll39_k },
-        { "V",   0x208, ll39_v },
-        { "B",   0x208, ll39_b },
-        { "F",   0x208, ll39_f },
-        { "X",   0x208, ll39_x },
-        { "T",   0x208, ll39_t },
-        { "Z",   0xE08, NULL },         /* back to normal */
+        { "E",   0xE08, NULL, 0,  0,  1496, 966 },   /* whole window */
+        { "P",   0xE08, NULL, 64, 8,  1432, 958 },   /* optical black edge */
+        { "Q",   0xE08, NULL, 72, 16, 1424, 950 },   /* no margin */
+        { "Z",   0xE08, NULL, 0,  0,  1496, 966 },   /* whole window again */
     };
 
     int n_ok = 0;
@@ -1628,14 +1580,14 @@ static void ll39_task()
         ll33_buf[i] = UNCACHEABLE(((uint32_t)raw_buf[i] + 0xFFF) & ~0xFFF);
     }
 
-    NotifyBox(10000, "Precision test: %d phases", COUNT(ph));
+    NotifyBox(10000, "Window test: %d phases", COUNT(ph));
     raw_lv_request();
     for (int p = 0; p < COUNT(ph); p++)
     {
         lossless_d4_mode = ph[p].mode;
         lossless_live_huffman = ph[p].huff;
         ll33_n = 0; ll33_ok = 0; ll33_last = 0;
-        int r = lossless_live_begin(0, 0, 1496, 966, ll33_buf[0], ll33_size, NULL, ll33_frame_cbr);
+        int r = lossless_live_begin(ph[p].x, ph[p].y, ph[p].w, ph[p].h, ll33_buf[0], ll33_size, NULL, ll33_frame_cbr);
         if (r < 0)
         {
             ll_log("phase %s: mode %x, begin %d\n", ph[p].name, ph[p].mode, r);
@@ -1674,7 +1626,7 @@ end:
         if (raw_buf[i]) fio_free(raw_buf[i]);
     }
     snprintf(ll_result, sizeof(ll_result), "done, %d of %d valid", n_ok, COUNT(ph) * LL33_N);
-    NotifyBox(5000, "Precision test: %s", ll_result);
+    NotifyBox(5000, "Window test: %s", ll_result);
     ll_log("%s\n", ll_result);
 }
 
@@ -1755,8 +1707,8 @@ static struct menu_entry lltest_menu[] = {
         .select = (void (*)(void*,int))run_in_separate_task,
         .priv   = ll39_task,
         .update = lltest_update,
-        .help   = "LiveView, RAW video off: 9 phases of Huffman tables.",
-        .help2  = "Files in ML/LOGS (LL*); doc/1100D/tests/T3-M39.md.",
+        .help   = "LiveView, RAW video off: 4 phases of raw window placement.",
+        .help2  = "Files in ML/LOGS (LL*); doc/1100D/tests/T3-M42.md.",
     },
     {
         .name   = "Register dump",
