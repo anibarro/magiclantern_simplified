@@ -242,3 +242,21 @@ Open for T3-M48: the block width, the columns a line period reads
 (3384 at A 1400?), shorter blanking, the 24 / 30 fps timings, the box
 at the right edge, Canon's display, the encoder at about 3K, and
 crop_rec's mode in a recording.
+
+## Result: the wide mode is set up, not yet recorded (T3-M48)
+
+crop_rec's "x5 wide" set the sensor as intended (3128 x 765 at
+25 fps, the read moved two blocks left), but no clip was recorded in
+it (the recording ran at 1x, cause not found yet), Canon's display
+shows pink stripes in it, and lltest's frames were not saved (a raw
+buffer check, fixed).  The frame rates were up to 780 ppm off.
+
+## Next: exact frame rates and the retakes (T3-M49, sheet)
+
+The frame rates are now exact on average: crop_rec writes timer B at
+every frame, B or B + 1, from an integer accumulator, so the frame
+periods add up to exactly 1 / 23.976, 1 / 25 or 1 / 29.97 s (no single
+timer pair does at these widths).  MLV headers get the nominal rate.
+crop_rec's log records every change (zoom, menu, recording, window,
+timers) with its time, and Canon's own 1x timers per movie mode.
+lltest repeats T3-M48's frames.

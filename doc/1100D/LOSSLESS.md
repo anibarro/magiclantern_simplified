@@ -393,3 +393,9 @@ the table to replace.
   T3-M48 (sheet): a wide x5 recording mode in crop_rec (3056 x 716 at
   25 fps), centred on the box; a 1100D raw buffer limit (Canon's buffer
   was assumed to hold 8 MB).
+  T3-M48: the wide mode is set up as intended, but no clip was
+  recorded in it (1x instead, cause unknown), Canon's display is pink
+  in it, lltest's frames were lost (buffer check) and the rates were
+  up to 780 ppm off.
+  T3-M49 (sheet): exact rates (timer B stepped per frame), an event
+  log, the T3-M48 retakes and an audio sync clip.
