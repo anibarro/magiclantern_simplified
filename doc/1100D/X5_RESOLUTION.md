@@ -1,0 +1,125 @@
+# 1100D: a taller x5 (1:1) frame, crop_rec style (T18, research)
+
+Question (2026-12-06): can the 1100D get more resolution in x5, as
+crop_rec does on the EOS M (bilalfakhouri/magiclantern_hg_02,
+crop_rec_4k_mlv_snd)?
+
+## How crop_rec does it
+
+crop_rec (`modules/crop_rec/crop_rec.c`) changes the sensor's readout,
+not the image path:
+
+- **CMOS registers** (hook on Canon's CMOS writer): which lines and
+  columns the sensor reads, and line skipping / binning.
+- **ADTG registers** (hook on Canon's ADTG writer): the readout timing,
+  e.g. 8172 / 8178 / 8179 (lines) and the shutter blanking.
+- **Engio registers** (hook on Canon's register writer): the FPS timers
+  C0F06008 / C0F06014 (line period, lines per frame), the HEAD timers
+  C0F0713C / C0F07150 and the raw window C0F06800 / C0F06804 (DIGIC 5).
+- Then ML's raw buffer size follows, and Canon's preview is fixed up
+  separately (the bilalfakhouri commits).
+
+The frame can only grow where the sensor has unused time: more lines
+need line periods that the frame does not already use.
+
+## The 1100D's time budget in x5 (ROM and RAM dump)
+
+Canon's sensor timing table (`SENSOR_TIMING_TABLE`, MEM(0xCE98), in
+`src/fps-engio.c`; values from `RAM4.BIN`):
+
+| mode | lines per frame (timer B) | lines read |
+|---|---|---|
+| 1x (fps mode 1, as ML reads it) | 1112 | 968 |
+| x5 | 1116 | 766 |
+
+So x5 reads 766 of its 1116 line periods: 31% of the frame is idle.
+At 25 fps (ML's FPS override raises timer B to about 1339 for the same
+line period) more than 40% is idle.  Keeping the 1x mode's 144 blank
+lines, the sensor's time allows about **970 lines at 30 fps and about
+1190 at 25 fps**, at x5's full width.
+
+Width does not grow: x5's line period is at ML's minimum for zoom
+(`FPS_TIMER_A_MIN` 940), so 2232 columns (2160 picture) is what one line
+period holds.  A wider frame needs a longer line period and so fewer
+lines.
+
+The pipeline already handles taller frames: the movie-mode sensor lists
+read up to 1182 lines (below).
+
+## The 1100D's registers (ROM)
+
+- **ADTG writer** `FF2DBB28(cs, list)`: list of `reg << 16 | value`
+  words, ended by 0xFFFFFFFF and an "Excel tab" word (Canon's debug log
+  "[REG] @@@ Start ADTG[CS:%lx]").  Same shape as on the EOS M, so the
+  same kind of hook works.
+- **CMOS writer** `FF2DBD1C(list)`: halfwords `reg << 12 | value`, ended
+  by 0xFFFF ("[REG] ### Start CMOS").  CMOS registers 0-6; the gain
+  table (FFA91CF2, stride 0x1C) only changes CMOS[0].  The register that
+  sets x5's first line (the zoom box position) is not identified yet.
+- **TG register lists** in ROM FFA90450-FFA91F90, copied to RAM at boot
+  (RAM = ROM - 0xFF34C900; `pTg` at 0x57E0, LiveView state at 0xE160).
+  The LiveView lists (tab 0x0502) differ between 1x and x5 only in the
+  window of chip-select 0x88's registers:
+
+| register | 1x (FFA91644) | x5 (FFA916B0) | movie (FFA9171C / 17A0 / 183C) |
+|---|---|---|---|
+| 88C4 / 88CC (first line) | 0x18 / 0x16 | 0x18 / 0x16 | 0x1F / 0x1D |
+| 88C6 / 88CE (last line) | 0x3C9 (969) | **0x2FD (765)** | 0x49E (1182) / 0x452 / 0x234 |
+| 88C8 / 88D0 (first column) | 0x95 | 0x95 | 0xC7 |
+| 88CA / 88D2 (last column) | 0x35B | 0x4C9 | 0x425 / 0x5AE / 0x243 |
+
+  x5's last line, 765, is exactly x5's raw height (766 lines), and 1x's
+  969 is the last line of Canon's 1x raw window (C0F06088 = 0x3C905E8).
+  The column pairs, x 2, give 1420 and 2152, close to the picture widths
+  (1424, 2160).  So 0x88C4-0x88D2 are the timing generator's line and
+  column window, the 1100D's counterpart of the registers crop_rec
+  changes.
+- ADTG 8172 / 8173 / 8178 / 8179 exist too, but only in the
+  still-capture code (FF3C6018, `dwSrFstAdtg`).
+- Raw window C0F06084 / C0F06088 + C0F06000 = 1: known and in use
+  (T3-M34).
+- FPS timer B (C0F06014): ML's FPS override already sets it.
+
+## What a taller x5 would take
+
+1. Hook the ADTG writer, and in the x5 list set 88C6 / 88CE to the new
+   last line (e.g. 0x2FD + 400).
+2. Timer B to the frame rate (25 fps: about 1339).
+3. Raw window C0F06088 to the new last line.
+4. Raw buffer: `raw.c`'s x5 height and the raw copy EDMAC size;
+   `mlv_lite` crop sizes.
+5. Canon's x5 path (PREPRO 2232x766, C0F08518 and the other sizes) stays
+   at 766 lines.  Canon's display may then show engine errors and
+   freeze, as with T3-M34's crop.  In x5 `mlv_lite` already shows its
+   own picture, so that is acceptable.
+
+Unknown, and only the camera can tell: whether the sensor really reads
+the extra lines when only the timing generator's window is longer, or
+whether a CMOS register limits it too (on the EOS M both are changed).
+The first test would be a diagnostic only: extend 88C6 / 88CE, timer B
+and the raw window in x5 for a few frames, and log the raw copy's
+height and the rows' content (picture or black).
+
+## The limit is the card, not the sensor
+
+10-bit lossless in x5 takes 0.64 B/pixel on a clean scene (T3-M40:
+2160x694, 0.96 MB/frame) and about 0.95 B/pixel at ISO 1600 (T3-M43:
+2160x718, 35 MB/s at 25 fps).  The card writes 32.5-36 MB/s, so 25 fps
+continuous allows about:
+
+| scene | MB/frame | pixels per frame | e.g. |
+|---|---|---|---|
+| clean, low ISO | 1.4 | about 2.2 M | 1920x1080, 2160x1000 |
+| noisy, ISO 1600 | 1.4 | about 1.4 M | 2160x650, 1600x880 |
+
+So a taller x5 is mostly a choice of **shape**: today's 2160x718 (3:1)
+could become 1920x1080 (16:9) or 2160x900 (2.4:1) at about the same
+data rate on clean scenes.  Frames larger than that would record only
+for a few seconds (the 48 MB buffer fills at the excess rate).
+
+## Next
+
+Offline: the CMOS register for x5's first line (the zoom box position
+must write it); the timer A value Canon uses in x5 (to replace the
+estimated 1339 by the exact timer B).  Then one diagnostic camera run,
+batched with the RABBIT route sweep (`LIVEVIEW_PREVIEW.md`).

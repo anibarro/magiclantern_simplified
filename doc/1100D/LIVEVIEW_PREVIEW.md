@@ -119,6 +119,53 @@ The signal monitor (`VALA/STOPA_REGIDn`) is named only in a
 debugger-style constant dictionary; no code uses it, and its register
 is not found.
 
+## RABBIT's input in route 0x12 (ROM, 2026-12-06)
+
+**Who feeds whom.**  The handshake table's stop signals (`X_STP_TO_Y`:
+X tells its source Y to wait) give the wiring:
+
+| consumer | its sources |
+|---|---|
+| RABBIT | PREPRO (`RABBIT_STP_TO_PREPRO`), read DMA (`_RDMAC`), resizer (`_RES`), POST (`_POST`) |
+| PREPRO | RABBIT's decoder output (`PREPRO_STP_TO_RABBIT_DEC`), read DMA (dark frame) |
+| LiveView first pass (FSTPAS) | PREPRO (`FSTPAS_STP_TO_PREPRO`) |
+| WB | FSTPAS (`WB_STP_TO_FSTPAS`) |
+| second pass (SNDPAS) | WBTHM, MICROU, resizer |
+| write DMA | RABBIT (`WDMAC_STP_TO_RABBIT`) |
+
+So RABBIT and LiveView's first pass both take PREPRO's output, and both
+can hold PREPRO back.
+
+**Route values.**  Canon's RABBIT driver writes only route 0x12
+(FF34187C with decode mode 0x18, FF3418D8 with encode mode 0x08, no
+callers) and 0x10 (raw decode, FF3419FC); its lists use 0x14 (CR2
+encode, list FF6E55C0) and 0x1A (JPEG, from the resizer).  Route 0x14's
+list programs PREPRO's unpacker (C0F08070), the 0x540 block, PROC24_ISEL 7,
+OPE (C0F0D) and the slicer C0F12: RABBIT then takes the processed
+stream after OPE.  Route 0x12 needs no register outside RABBIT and gets
+the sensor data before Canon's defect marking (T3-M21: equal to
+PACK32_ISEL sources 0, 1, 7, 11).  So route 0x12 is RABBIT's direct
+PREPRO port, the one `PREPRO_VAL_RABBIT_ENC` and `RABBIT_STP_TO_PREPRO`
+name; nothing of ours selects it.
+
+**What this says about the pink frame.**  It is not a stall: a held
+PREPRO would cut ML's raw copy too, and that copy is complete (T3-M21).
+It is not a register we write (route 0x12 writes only C0F13xxx).  What
+is left is inside PREPRO: its port to RABBIT and its port to the first
+pass are not independent, and while RABBIT takes a frame the first pass
+gets a constant.  The ROM has no list that sets both ports for one
+frame, so this cannot be settled offline.  Canon's other encode route
+(0x14) needs OPE, which the display chain holds in every mode.
+
+**Left to try (camera, cheap, diagnostic only):** the route values the
+driver never uses (0x11, 0x13, 0x15-0x19, 0x1B-0x1F) with the encode
+mode, in LiveView: which give a valid frame, from which data (stream or
+our read DMA), and whether the LiveView frame stays a picture.  A
+memory-to-memory route (RABBIT reading ML's raw copy from the read DMA)
+would leave PREPRO alone and keep Canon's picture, at the cost of a
+whole-frame memory read per frame (about 63 MB/s at 25 fps in 1x).  To
+be batched with the next diagnostic run, not a test of its own.
+
 ## Hypothesis
 
 The encoder's tap (RABBIT_ENC) and LiveView's first pass (FSTPAS) both
