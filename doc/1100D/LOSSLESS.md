@@ -376,3 +376,6 @@ the table to replace.
   expected 766 rows, Canon's x5 window has 765); no RABBIT route reads
   memory (no preview that way).  T3-M45 (sheet): x5 + 192 lines at 30
   fps and + 384 at 25 fps.
+  T3-M45: the timing side takes 957 lines at 30 fps and 1149 at 25 fps,
+  but the extra rows are clipped white (no sensor data): the sensor's
+  own mode / CMOS settings limit x5's rows.

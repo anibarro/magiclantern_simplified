@@ -142,10 +142,23 @@ and last column block, 5 apart) and CMOS[4] (first row block, 0-20);
 no CMOS register holds the height, so the timing generator's values
 are the ones to change.
 
+## Camera data (T3-M45)
+
+The timing generator, the raw copy and Canon's pipeline take a taller
+x5 frame: 957 lines at 30 fps and 1149 lines at 25 fps (timer B 1339)
+ran without trouble.  But the extra rows are clipped white in every
+column, optical black included: the sensor itself still stops after
+x5's usual rows.  Its row count is set elsewhere: the sensor mode
+Canon sends on entering x5 (ADTG 8000 = 5, 8300 = 1; 1x: 6 / 2) or a
+CMOS bit that the still-capture list (FFA90D98) clears (CMOS[2] bit 2,
+CMOS[3] bit 10, CMOS[4] bits 6 / 11, CMOS[5] 0x80A).
+(`tests/T3-M45.md`)
+
 ## Next
 
-T3-M45 (`tests/T3-M45.md`): x5 + 192 lines at Canon's 30 fps (957
-lines), and + 384 at 25 fps (timer B 1339, power save OFF 1288; 1149
-lines), one raw frame each and a 1x frame of the same scene.  If the
-extra rows are picture, the next step is `raw.c` / `mlv_lite` sizes
-for a taller x5 mode at 25 fps.
+Offline: what 8000 / 8300 and the 83xx block (FFA90584: 8337 = 0x15F,
+8338 = 0x75F, ...) select, from the code that sends each mode list and
+the modes' line counts.  Then a diagnostic (T3-M46): the 25 fps tall x5
+with one sensor value at a time moved toward the still-capture values,
+showing which one moves the clipped rows down.  The test must clear its
+buffers well before the frame it keeps (T3-M45's garbled band).
