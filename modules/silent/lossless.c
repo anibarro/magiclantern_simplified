@@ -1046,6 +1046,67 @@ void * lossless_live_shown_buffer()
     return ttj_d4 ? (void *) MEM(0x2438) : NULL;
 }
 
+/* Showing our own image instead of Canon's LiveView buffers (mlv_lite's
+ * preview in x5, where Canon keeps displaying its pink frames while the
+ * encoder takes the stream; T3-M42).  Canon's DisplayState (MEM(0x2428))
+ * shows a buffer in two inputs: 19 stores its address at 0x2438, 20
+ * programs the display from 0x2438 (ROM, T3-M26).  Another address
+ * written there just before input 20 is what is shown: ML's display
+ * filters do so (src/state-object.c), and so did T3-M26's hold, seen on
+ * the LCD.  The hook is chained in front of ML's own (StateTransition at
+ * +0x0C) while an image is shown.  Counts the display updates it
+ * redirected. */
+uint32_t lossless_live_show_count = 0;
+static void * volatile d4_show_buf = NULL;
+static int (*d4_disp_next)(void *, int, int, int, int) = NULL;
+
+static int d4_disp_hook(void * self, int x, int input, int z, int t)
+{
+    void * buf = d4_show_buf;
+    if (input == 20 && buf)
+    {
+        MEM(0x2438) = (uint32_t) buf;
+        lossless_live_show_count++;
+    }
+    return d4_disp_next(self, x, input, z, t);
+}
+
+/* buf: a LiveView-sized UYVY image (1100D: 720x240), shown from the
+ * next display update on; NULL: Canon's buffers again.  Returns 0 if the
+ * hook is in place (or removed), -1 if not (not a DIGIC 4 lossless cam,
+ * or DisplayState not as expected: nothing changed then). */
+int lossless_live_show(void * buf)
+{
+    if (!ttj_d4)
+    {
+        return -1;
+    }
+    uint32_t obj = MEM(0x2428);
+    if (!obj || !streq((char *) MEM(obj), "StateObject")
+             || !streq((char *) MEM(obj + 4), "DisplayState"))
+    {
+        return -1;
+    }
+    uint32_t cur = MEM(obj + 0x0C);
+    if (buf)
+    {
+        d4_show_buf = buf;
+        if (cur != (uint32_t) d4_disp_hook)
+        {
+            d4_disp_next = (void *) cur;
+            MEM(obj + 0x0C) = (uint32_t) d4_disp_hook;
+        }
+        return 0;
+    }
+    if (cur == (uint32_t) d4_disp_hook)
+    {
+        MEM(obj + 0x0C) = (uint32_t) d4_disp_next;
+    }
+    /* the hook may be running right now: it reads d4_show_buf once */
+    d4_show_buf = NULL;
+    return 0;
+}
+
 /* 1 while Canon's raw window is ours, or none is set; 0 when Canon
  * has written its own since (a LiveView mode change): stop then */
 int lossless_live_window_ok()
