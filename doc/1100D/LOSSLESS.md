@@ -366,3 +366,6 @@ the table to replace.
   line); grey preview draw 22 ms instead of 73; in x5 ML's preview never
   draws (Canon keeps flipping).  T3-M43 (sheet): no margin; in x5 ML's
   preview image is shown instead of Canon's (DisplayState hook).
+  T3-M43: full height works (1424x950, 2160x718, every frame); in x5
+  ML's grey preview is shown (user).  x5's last row is weak (44%):
+  `raw.c` skips 2 rows there (2160x716), to be confirmed by a clip.
