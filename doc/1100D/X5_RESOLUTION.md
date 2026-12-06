@@ -154,11 +154,29 @@ CMOS bit that the still-capture list (FFA90D98) clears (CMOS[2] bit 2,
 CMOS[3] bit 10, CMOS[4] bits 6 / 11, CMOS[5] 0x80A).
 (`tests/T3-M45.md`)
 
+## The sensor modes (ROM, LvTgDriver, FF3C6C80 state switch)
+
+The TG struct (RAM 0x744660, from ROM FFA90F60) holds one ADTG list per
+sensor mode; the driver's states send them:
+
+| state (Canon's log name) | lists sent | sensor mode |
+|---|---|---|
+| LV_TGSTATE_RESET_ACCUMULATE | CMOS, TG + 0x17C | 8000 = 3 |
+| LV_TGSTATE_DUMMY_READOUT (FF3C5EF8, LiveView) | TG + 0x19C / + 0x1BC (x5), + 0x528 (1x) | 8000 = 5, 8300 = 1 (x5); 8000 = 6, 8300 = 2 (1x) |
+| LV_TGSTATE_SR_1ST_FRAME | TG + 0x54C | |
+| LV_TGSTATE_SR_FINAL_FRAME | TG + 0x1DC, + 0x1FC, + 0x21C | 8000 = 0, 8300 = 0 (still readout) |
+| (init, FF3C6A80) | TG + 0x118: 8300 = 0 and the 83xx block | |
+
+So 8000 is the sensor's readout mode: 0 = full still readout, 5 = x5
+window, 6 = 1x (line skipping), 3 = reset.  T3-M45 says mode 5 reads a
+fixed number of rows from CMOS[4]'s position, whatever the timing
+generator asks for.
+
 ## Next
 
-Offline: what 8000 / 8300 and the 83xx block (FFA90584: 8337 = 0x15F,
-8338 = 0x75F, ...) select, from the code that sends each mode list and
-the modes' line counts.  Then a diagnostic (T3-M46): the 25 fps tall x5
+Offline: the 83xx block (FFA90584: 8337 = 0x15F, 8338 = 0x75F, ...) and
+the SR lists (TG + 0x21C, + 0x54C): whether one of them holds a row
+count that mode 5 would also use.  Then a diagnostic (T3-M46): the 25 fps tall x5
 with one sensor value at a time moved toward the still-capture values,
 showing which one moves the clipped rows down.  The test must clear its
 buffers well before the frame it keeps (T3-M45's garbled band).
