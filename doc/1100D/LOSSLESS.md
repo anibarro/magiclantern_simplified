@@ -384,3 +384,5 @@ the table to replace.
   T3-M46: x5's sensor mode reads exactly 766 rows whatever the timing
   asks for; neither the mode nor CMOS[4] / [5] changes that.  Left to
   try: ADTG 802C / 8047 / 8079 (`X5_RESOLUTION.md`).
+  T3-M47 (sheet, diagnostic): those three; Canon's x5 at 25 fps; a
+  wider x5 at 25 fps (longer line period, 3128 columns).

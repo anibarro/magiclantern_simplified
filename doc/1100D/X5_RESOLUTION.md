@@ -194,3 +194,11 @@ What is left for more resolution in x5:
   shape (3.8:1).
 - **Shape inside 2160 x 716**, as today.
 - **1x** (1424 x 950, whole view) for a taller frame.
+
+## Next: T3-M47
+
+802C / 8047 / 8079 one at a time in the tall 25 fps x5; then the width
+idea above at 25 fps (timer A 1400, B 914, 896 more columns in the
+timing generator and the raw window, with and without CMOS[3]'s last
+block + 2), and Canon's x5 at 25 fps for the lower data rate
+(`tests/T3-M47.md`).
