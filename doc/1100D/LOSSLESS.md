@@ -369,3 +369,6 @@ the table to replace.
   T3-M43: full height works (1424x950, 2160x718, every frame); in x5
   ML's grey preview is shown (user).  x5's last row is weak (44%):
   `raw.c` skips 2 rows there (2160x716), to be confirmed by a clip.
+  T3-M44 (sheet, diagnostic): Canon's sensor lists logged, x5 + 192
+  lines (`X5_RESOLUTION.md`), and the unused RABBIT routes for a
+  preview (`LIVEVIEW_PREVIEW.md`).

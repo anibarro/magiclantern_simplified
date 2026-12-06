@@ -165,6 +165,8 @@ memory-to-memory route (RABBIT reading ML's raw copy from the read DMA)
 would leave PREPRO alone and keep Canon's picture, at the cost of a
 whole-frame memory read per frame (about 63 MB/s at 25 fps in 1x).  To
 be batched with the next diagnostic run, not a test of its own.
+Batched into T3-M44 (`tests/T3-M44.md`, step R): one encoder run per
+route on a synthetic input, output saved per route, pink vsyncs counted.
 
 ## Hypothesis
 

@@ -74,8 +74,23 @@ read up to 1182 lines (below).
   (1424, 2160).  So 0x88C4-0x88D2 are the timing generator's line and
   column window, the 1100D's counterpart of the registers crop_rec
   changes.
-- ADTG 8172 / 8173 / 8178 / 8179 exist too, but only in the
-  still-capture code (FF3C6018, `dwSrFstAdtg`).
+- ADTG 8172 / 8173 / 8178 / 8179 and 82B6: written by FF3C5EF8,
+  LiveView's sensor setup (state DUMMY_READOUT), into the list at
+  TG + 0x574 (`dwSrFstAdtg`), NRZI-encoded (FF2DE2C8:
+  `(v & 0x80000000) | ((v ^ (v << 1)) >> 1)`):
+  - 8172 / 8178: power save ON (the line after which the sensor rests),
+    8173 / 8179: power save OFF;
+  - 82B6: the last line read, NRZI(765) = 0x383 in x5, NRZI(969) =
+    0x22D in 1x.
+  The same function picks the DFE list (DFE + 0xF0 for 1x, DFE + 0x15C,
+  "dwArkDfeMode2Magnify", for x5) and sets CMOS[3] = 0x3400 | f8 |
+  f0C << 5 and CMOS[4] = 0x4800 | f10 from the zoom box's sensor
+  parameters (+8, +0xC, +0x10).  So CMOS[3] / [4] carry the zoom
+  position; which field is the first line is not known yet.
+- Power save timing, FF3C7428 (`PowerSaveTiming`): x5 ON 768 and line
+  period (timer A) 956; 1x ON 970 and 960 (1000 in one branch).  OFF =
+  lines per frame - 48000 / line period - 1.  So x5's timers are A 956,
+  B 1116: 32 MHz / (956 x 1116) = 29.99 fps; 1x A 960, B 1112 (T3-M18).
 - Raw window C0F06084 / C0F06088 + C0F06000 = 1: known and in use
   (T3-M34).
 - FPS timer B (C0F06014): ML's FPS override already sets it.
@@ -119,7 +134,11 @@ for a few seconds (the 48 MB buffer fills at the excess rate).
 
 ## Next
 
-Offline: the CMOS register for x5's first line (the zoom box position
-must write it); the timer A value Canon uses in x5 (to replace the
-estimated 1339 by the exact timer B).  Then one diagnostic camera run,
-batched with the RABBIT route sweep (`LIVEVIEW_PREVIEW.md`).
+The values crop_rec would change are known: DFE 88C6 / 88CE, ADTG
+8172 / 8178 (ON) and 82B6, raw window C0F06088, HEAD3 / HEAD4; timer B
+only for 25 fps (956 x 1339).  At 30 fps x5's 1116 line periods hold
+958 lines (1x reads 968 in 1112), so +192 lines need no frame rate
+change.  T3-M44 (`tests/T3-M44.md`) logs Canon's ADTG / CMOS lists in
+1x, x5 and at the zoom box's corners, and tries +192 lines with and
+without a change to CMOS[3]: the saved frames show whether the extra
+rows are picture.
