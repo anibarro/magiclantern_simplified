@@ -379,3 +379,5 @@ the table to replace.
   T3-M45: the timing side takes 957 lines at 30 fps and 1149 at 25 fps,
   but the extra rows are clipped white (no sensor data): the sensor's
   own mode / CMOS settings limit x5's rows.
+  T3-M46 (sheet, diagnostic): the sensor mode and two CMOS bits, one at
+  a time, toward the still readout.

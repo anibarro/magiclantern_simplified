@@ -174,9 +174,10 @@ generator asks for.
 
 ## Next
 
-Offline: the 83xx block (FFA90584: 8337 = 0x15F, 8338 = 0x75F, ...) and
-the SR lists (TG + 0x21C, + 0x54C): whether one of them holds a row
-count that mode 5 would also use.  Then a diagnostic (T3-M46): the 25 fps tall x5
-with one sensor value at a time moved toward the still-capture values,
-showing which one moves the clipped rows down.  The test must clear its
-buffers well before the frame it keeps (T3-M45's garbled band).
+The 83xx lists (TG + 0x11C at start-up, TG + 0x46C on entering
+LiveView: 8337 / 8338, 833F / 8340, ...) are sent once, the same for 1x
+and x5, so they cannot set x5's shorter readout; no value in them
+decodes to x5's row count.  Left: the sensor mode (8000 / 8300) and the
+CMOS bits the still readout clears.  T3-M46 (`tests/T3-M46.md`) changes
+one at a time in the 25 fps tall x5 and looks where the clipped rows
+start.
