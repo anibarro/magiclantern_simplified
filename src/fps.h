@@ -7,6 +7,9 @@
 // This will crash at least Digic 6 cams (ARMv7-R).
 int fps_get_current_x1000();
 
+/* see fps-engio.c; 0 to clear */
+void fps_set_nominal_x1000(int fps_x1000);
+
 /* current shutter speed, maybe modified by FPS */
 int get_current_shutter_reciprocal_x1000();
 

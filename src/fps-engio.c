@@ -915,10 +915,24 @@ static void fps_setup_timerB(int fps_x1000)
 #endif
 }
 
+/* A module that runs the sensor at an exact nominal frame rate by
+ * varying timer B between frames (crop_rec on the 1100D: the average
+ * period is exact, no single timer pair is) reports that rate here, so
+ * MLV headers and the rest of ML see the nominal value rather than the
+ * timer pair of the moment.  0: none, the timers tell. */
+static int fps_nominal_x1000 = 0;
+
+void fps_set_nominal_x1000(int fps_x1000)
+{
+    fps_nominal_x1000 = fps_x1000;
+}
+
 int fps_get_current_x1000()
 {
     if (!lv)
         return 0;
+    if (fps_nominal_x1000)
+        return fps_nominal_x1000;
     int fps_timer = (get_fps_register_b() & 0xFFFF) + 1;
     int fps_x1000 = TIMER_TO_FPS_x1000(fps_timer);
     return fps_x1000;
