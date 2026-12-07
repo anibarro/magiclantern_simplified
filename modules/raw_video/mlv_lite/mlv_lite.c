@@ -2173,6 +2173,49 @@ void show_recording_status()
     }
 }
 
+/* set by the recording's cleanup, which frees the memory suites: the
+ * polling callback reallocates them (otherwise only a change in Canon's
+ * state would, and a start after a failed one had 0 frame slots) */
+static volatile int buffers_freed_at_stop = 0;
+
+/* raw.c's LiveView raw buffer comes from shoot memory too (fio_malloc),
+ * and realloc_buffers takes all of it.  When the raw size grows after
+ * that, past Canon's own raw buffer (1100D: crop_rec's x5 wide needs
+ * 4 MB, Canon's holds 2232x765), raw.c cannot get its buffer and every
+ * raw_update_params fails: the first record press in x5 wide always
+ * gave "Raw detect error" (1100D, T3-M50 to T3-M54).  Then give the
+ * memory back, let raw.c take its buffer, and take the rest again.
+ * Once per failure, so a camera really short of memory does not
+ * reallocate (1-2 s each) over and over. */
+static EXCLUDES(settings_sem)
+void make_room_for_raw_buffer()
+{
+    static int tried = 0;
+
+    if (!raw_lv_buffer_alloc_failed())
+    {
+        tried = 0;
+        return;
+    }
+    if (tried || (!shoot_mem_suite && !srm_mem_suite)
+        || gui_state != GUISTATE_IDLE)
+    {
+        return;
+    }
+    tried = 1;
+
+    gui_uilock(UILOCK_EVERYTHING);
+    take_semaphore(settings_sem, 0);
+    if (RAW_IS_IDLE)
+    {
+        free_buffers();
+        raw_update_params();
+        realloc_buffers();
+    }
+    give_semaphore(settings_sem);
+    gui_uilock(UILOCK_NONE);
+}
+
 static REQUIRES(ShootTask) EXCLUDES(settings_sem)
 unsigned int raw_rec_polling_cbr(unsigned int unused)
 {
@@ -2200,9 +2243,10 @@ unsigned int raw_rec_polling_cbr(unsigned int unused)
     current_state ^= (video_mode_fps << 16);
     current_state ^= (video_mode_crop << 24);
 
-    if (current_state != prev_state)
+    if (current_state != prev_state || buffers_freed_at_stop)
     {
         realloc = 1;
+        buffers_freed_at_stop = 0;
     }
     prev_state = current_state;
 
@@ -2237,6 +2281,7 @@ unsigned int raw_rec_polling_cbr(unsigned int unused)
     if (RAW_IS_IDLE && !gui_menu_shown())
     {
         refresh_raw_settings(0);
+        make_room_for_raw_buffer();
     }
     
     /* update status messages */
@@ -4073,7 +4118,18 @@ void raw_video_rec_task(uint32_t card_index)
 
         /* detect raw parameters (geometry, black level etc) */
         raw_set_dirty();
-        if (!raw_update_params())
+        int raw_ok = raw_update_params();
+        if (!raw_ok && raw_lv_buffer_alloc_failed()
+            && (shoot_mem_suite || srm_mem_suite))
+        {
+            /* no room for raw.c's buffer: see make_room_for_raw_buffer */
+            take_semaphore(settings_sem, 0);
+            free_buffers();
+            raw_ok = raw_update_params();
+            realloc_buffers();
+            give_semaphore(settings_sem);
+        }
+        if (!raw_ok)
         {
             NotifyBox(5000, "Raw detect error");
             /* T3-M50: raw.c's last messages, newest first */
@@ -4098,6 +4154,12 @@ void raw_video_rec_task(uint32_t card_index)
         }
 
         take_semaphore(settings_sem, 0);
+        if (!shoot_mem_suite && !srm_mem_suite)
+        {
+            /* freed by the last cleanup and not yet reallocated: without
+             * this, 0 frame slots (1100D, T3-M50 to T3-M54) */
+            realloc_buffers();
+        }
         update_resolution_params();
         setup_buffers();
         setup_bit_depth();
@@ -4604,6 +4666,7 @@ cleanup:
     {
         take_semaphore(settings_sem, 0);
         free_buffers();
+        buffers_freed_at_stop = 1;
         restore_bit_depth();
         give_semaphore(settings_sem);
 
