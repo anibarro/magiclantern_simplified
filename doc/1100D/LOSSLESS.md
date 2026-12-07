@@ -464,3 +464,7 @@ the table to replace.
   encoder's PREPRO port?  x5 at movie FPS recorded with Canon's whole
   frame (2232 x 764, window untouched) against cropped; Canon's shown
   buffer measured.
+  T3-M60: x5 at movie FPS keeps Canon's live colour view while
+  recording when the clip is Canon's whole raw frame (2232 x 764, window
+  untouched): the cropped window froze it (Evf error every frame).  1x
+  whole frame: live but pink-tinted.
