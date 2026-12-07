@@ -437,3 +437,9 @@ the table to replace.
   T3-M56: clips start at the first frame with the sound; wide on x5's
   rows.  New: the encoder busy past a frame loses a frame in the wide
   modes (1-2 per 10 s), numbers kept contiguous: picture early after.
+  Correction (user): the frame before each gap is wrong: the encoder's
+  input loses (29.97: 304 pixels, near column 1820) or repeats a run
+  of pixels from row 105-133 on.  Committed (0ff3e7a29, b69ee1520).
+  T3-M57 (sheet): not a late vsync callback (intervals before the bad
+  frames normal); three 29.97 wide clips split the wide-only causes
+  (ML preview, timer B stepping), with draw / write / busy times logged.
