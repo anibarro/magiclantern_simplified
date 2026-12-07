@@ -112,6 +112,36 @@ audio_data_t *mlv_snd_next_buffer = NULL;
 
 static uint32_t mlv_snd_state = MLV_SND_STATE_IDLE;
 
+/* one line per recording in ML/LOGS/MLVSND.LOG: the state found at
+ * STARTING (-1: not called), buffers got, started callbacks without
+ * buffers, the state at the stop and how long the stop took */
+static int mlv_snd_diag_start_state = -1;
+static int mlv_snd_diag_buffers = -1;
+static int mlv_snd_diag_no_buffers = 0;
+static int mlv_snd_diag_stop_state = -1;
+static int mlv_snd_diag_stop_ms = 0;
+
+static void mlv_snd_diag_write()
+{
+    FILE *f = FIO_CreateFileOrAppend("ML/LOGS/MLVSND.LOG");
+    if(f)
+    {
+        char line[160];
+        snprintf(line, sizeof(line),
+            "start: state %d, buffers %d, started without buffers %d; stop: state %d, %d ms\n",
+            mlv_snd_diag_start_state, mlv_snd_diag_buffers,
+            mlv_snd_diag_no_buffers, mlv_snd_diag_stop_state,
+            mlv_snd_diag_stop_ms);
+        FIO_WriteFile(f, line, strlen(line));
+        FIO_CloseFile(f);
+    }
+    mlv_snd_diag_start_state = -1;
+    mlv_snd_diag_buffers = -1;
+    mlv_snd_diag_no_buffers = 0;
+    mlv_snd_diag_stop_state = -1;
+    mlv_snd_diag_stop_ms = 0;
+}
+
 /* this tells the audio backend that we are going to record sound */
 static ml_cbr_action mlv_snd_snd_rec_cbr (const char *event, void *data)
 {
@@ -267,6 +297,29 @@ static void mlv_snd_stop()
     trace_write(trace_ctx, "mlv_snd_stop: flush mlv_snd_buffers_done");
     mlv_snd_flush_entries(mlv_snd_buffers_done, 0);
     trace_write(trace_ctx, "mlv_snd_stop: flush mlv_snd_buffers_empty");
+    mlv_snd_flush_entries(mlv_snd_buffers_empty, 1);
+}
+
+/* stop when ASIF was never started: its callback is what moves the
+ * state on to MLV_SND_STATE_SOUND_STOP_TASK, so mlv_snd_stop would wait
+ * 2 s in vain and leave the writer task running; meanwhile a new
+ * recording found the state not idle and recorded without sound
+ * (1100D, T3-M52 / T3-M54: after a start with 0 frame slots) */
+static void mlv_snd_stop_unstarted()
+{
+    trace_write(trace_ctx, "mlv_snd_stop_unstarted: stopping worker");
+
+    /* the writer exits at its next look at the state (100 ms) */
+    mlv_snd_state = MLV_SND_STATE_SOUND_STOP_TASK;
+
+    uint32_t loops = 50;
+    while((mlv_snd_state != MLV_SND_STATE_SOUND_STOPPED) && (--loops > 0))
+    {
+        msleep(20);
+    }
+
+    /* give the slots back */
+    mlv_snd_flush_entries(mlv_snd_buffers_done, 0);
     mlv_snd_flush_entries(mlv_snd_buffers_empty, 1);
 }
 
@@ -491,6 +544,7 @@ static void mlv_snd_cbr_starting(uint32_t event, void *ctx, mlv_hdr_t *hdr)
         return;
     }
     
+    mlv_snd_diag_start_state = mlv_snd_state;
     if(mlv_snd_state != MLV_SND_STATE_IDLE)
     {
         return;
@@ -499,8 +553,23 @@ static void mlv_snd_cbr_starting(uint32_t event, void *ctx, mlv_hdr_t *hdr)
     /* recording is about to start, everything was set up there, now it is our turn */
     trace_write(trace_ctx, "mlv_snd_cbr_starting: starting mlv_snd");
     mlv_snd_start();
-    mlv_snd_queue_wavi();
     mlv_snd_alloc_buffers();
+
+    uint32_t msgs = 0;
+    msg_queue_count(mlv_snd_buffers_empty, &msgs);
+    mlv_snd_diag_buffers = msgs;
+    if(msgs < 2)
+    {
+        /* no frame slots for sound: record without it, and say so */
+        trace_write(trace_ctx, "mlv_snd_cbr_starting: no buffers");
+        mlv_snd_stop_unstarted();
+        mlv_snd_state = MLV_SND_STATE_IDLE;
+        NotifyBox(5000, "No memory for sound");
+        return;
+    }
+
+    /* only now: a WAVI block promises sound */
+    mlv_snd_queue_wavi();
     
     /* reset all variables first */
     mlv_snd_file_num = UINT16_MAX;
@@ -527,6 +596,7 @@ static void mlv_snd_cbr_started(uint32_t event, void *ctx, mlv_hdr_t *hdr)
     
     if(msgs < 2)
     {
+        mlv_snd_diag_no_buffers++;
         trace_write(trace_ctx, "mlv_snd_cbr_started: fatal error, no buffers");
         bmp_printf(FONT(FONT_MED, COLOR_RED, COLOR_BLACK), 10, 130, "fatal: no buffers");
         beep();
@@ -574,7 +644,10 @@ static void mlv_snd_cbr_stopping(uint32_t event, void *ctx, mlv_hdr_t *hdr)
     }
     
     trace_write(trace_ctx, "mlv_snd_cbr_stopping: stopping");
+    mlv_snd_diag_stop_state = mlv_snd_state;
+    int t0 = get_ms_clock();
     mlv_snd_stop();
+    mlv_snd_diag_stop_ms = get_ms_clock() - t0;
 
     mlv_snd_state = MLV_SND_STATE_IDLE;
 }
@@ -583,12 +656,25 @@ static void mlv_snd_cbr_stopped(uint32_t event, void *ctx, mlv_hdr_t *hdr)
 {
     if(mlv_snd_state == MLV_SND_STATE_IDLE)
     {
+        mlv_snd_diag_write();
         return;
     }
     
     trace_write(trace_ctx, "mlv_snd_cbr_stopped: seems recording aborted during setup");
-    mlv_snd_stop();
+    mlv_snd_diag_stop_state = mlv_snd_state;
+    int t0 = get_ms_clock();
+    if(mlv_snd_state == MLV_SND_STATE_READY)
+    {
+        /* the recording ended before sound started */
+        mlv_snd_stop_unstarted();
+    }
+    else
+    {
+        mlv_snd_stop();
+    }
+    mlv_snd_diag_stop_ms = get_ms_clock() - t0;
     mlv_snd_state = MLV_SND_STATE_IDLE;
+    mlv_snd_diag_write();
 }
 
 
