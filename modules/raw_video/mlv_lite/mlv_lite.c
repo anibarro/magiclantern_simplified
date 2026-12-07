@@ -184,6 +184,9 @@ static CONFIG_INT("raw.output_format", output_format, 3);
 
 /* LIVE_LOSSLESS: 0 idle, 1 start sent to compress_task, 2 running */
 static volatile int live_state = 0;
+/* LIVE_LOSSLESS: frame 0 dropped, and the clip (with its audio) starts
+ * at frame 1, see live_frame_cbr */
+static volatile int live_frame0_dropped = 0;
 /* LIVE_LOSSLESS: the slot being compressed, -1 none */
 static volatile int live_slot = -1;
 /* compress_task message: start a LIVE_LOSSLESS run into live_slot */
@@ -3129,9 +3132,17 @@ int start_frame()
     }
 
     /* some modules may do some specific stuff right when we started recording */
-    if (frame_count == 1)
+    /* LIVE_LOSSLESS: only at frame 1, the first frame kept (live_frame_cbr) */
+    if (frame_count == 1 && (!LIVE_LOSSLESS || live_frame0_dropped))
     {
         mlv_rec_call_cbr(MLV_REC_EVENT_STARTED, NULL);
+        if (LIVE_LOSSLESS)
+        {
+            /* mlv_snd has just started audio, at the start of this
+             * frame: keep the frame (a skip here would only leave the
+             * encoder idle for a frame and start the picture later) */
+            skip_frames = 0;
+        }
     }
 
     /* other modules can ask for some frames to skip, e.g. for syncing audio */
@@ -3270,7 +3281,25 @@ void * live_frame_cbr(void * done, int size, int err)
     if (done && live_slot >= 0)
     {
         ASSERT(done == slots[live_slot].ptr + VIDF_HDR_SIZE);
-        live_finish_slot(live_slot, size, err);
+        if (!live_frame0_dropped && !err)
+        {
+            /* Frame 0's slot and timestamp are taken one frame before
+             * the encoder starts, which sets the raw window and waits
+             * for frames in progress (about 120 ms): its timestamp was
+             * 160 ms (25 fps) before frame 1's, 40 ms after it is right,
+             * and the audio, started one frame before it, ran about
+             * 200 ms ahead of the picture (1100D, T3-M51, T3-M55).
+             * Drop it; frame 1 becomes frame 0 (renumbered) and the
+             * STARTED event, which starts mlv_snd's audio, comes now, at
+             * the start of that frame. */
+            free_slot(live_slot);
+            frame_count--;
+            live_frame0_dropped = 1;
+        }
+        else
+        {
+            live_finish_slot(live_slot, size, err);
+        }
     }
     live_slot = -1;
 
@@ -4027,6 +4056,7 @@ void init_vsync_vars()
     skipped_frames = 0;
     live_state = 0;
     live_slot = -1;
+    live_frame0_dropped = 0;
     live_prev_draws = live_prev_skips = live_prev_own = 0;
     lossless_live_show_count = 0;
     live_prev_us_sum = live_prev_us_max = 0;
