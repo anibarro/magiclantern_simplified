@@ -443,3 +443,7 @@ the table to replace.
   T3-M57 (sheet): not a late vsync callback (intervals before the bad
   frames normal); three 29.97 wide clips split the wide-only causes
   (ML preview, timer B stepping), with draw / write / busy times logged.
+  T3-M57: the wrong wide frames come with mlv_lite's preview draws:
+  Preview "Real-time" 0 in 1625 frames, "Framing" 4 and 3 in about
+  1400 (Exact OFF too); each logged one during a draw; always 304
+  pixels lost, rows 73-133.  Which draws do it is not known.
