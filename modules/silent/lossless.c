@@ -91,6 +91,10 @@ int lossless_d4_variant = 0;
  * gets SamplePrecision 0xE, the only one it loads a raw table for). */
 int lossless_d4_mode = 0xE08;
 
+/* 1100D: RABBIT's route for the direct route (C0F13050).  0x12 is the
+ * only value that works (T3-M19); lltest tries the others (T3-M44). */
+int lossless_d4_route = 0x12;
+
 /* 1100D: Huffman tables for lossless_live_begin, or NULL for Canon's.
  * 96 bytes: two DHT tables (components 1, 3 and 2, 4), each BITS[16] +
  * HUFFVAL[32].  Canon's Prepare copies them as they are from RAM 0x769F0
@@ -519,6 +523,7 @@ int lossless_compress_raw_rectangle(
         /* RDMAC -> RABBIT -> WDMAC; none of Canon's PREPRO lists */
         ttj4_direct_cmd1[3] = (lossless_d4_variant == 3) ? 0x008 : lossless_d4_mode;
         ttj4_direct_cmd1[5] = PACK32(width - 1, height - 1);
+        ttj4_direct_cmd1[7] = lossless_d4_route;
         TTL_Args.engio_cmd_1_prepare   = ttj4_direct_cmd1;
         TTL_Args.engio_cmd_2_prepare   = 0;
         TTL_Args.engio_cmd_pre_jpcore  = (lossless_d4_variant >= 5) ? ttj4_direct_pre_armed : ttj4_direct_pre;

@@ -15,11 +15,15 @@
 #include <exmem.h>
 #include <propvalues.h>
 #include <vram.h>
+#include <patch.h>
+#include <shoot.h>
+#include <zebra.h>
 #include "../silent/lossless.h"
 
 static void ll_log(const char *fmt, ...);
 extern int lossless_d4_variant;
 extern int lossless_d4_in_bpp;
+extern int lossless_d4_route;
 extern uint32_t lossless_d4_diag[10];
 extern volatile int lossless_d4_armed;
 /* T3-M26 display hold: removed from lossless.c (not usable at 25 fps,
@@ -117,6 +121,8 @@ static void ll_synth(uint16_t *p, int w, int h)
             p[y * w + x] = ((x * 3 + y * 5) & 0x3FFF) | (((x >> 3) & 3) << 14);
 }
 
+static int ll_run_route = -1;   /* T3-M44: route in the file name */
+
 static int ll_run(int v, void *in, int w, int h, uint8_t *out, int out_size)
 {
     memset(out, 0, out_size);
@@ -145,7 +151,15 @@ static int ll_run(int v, void *in, int w, int h, uint8_t *out, int out_size)
     if (n < 64 * 1024) n = 64 * 1024;
     if (n > out_size) n = out_size;
     char name[32];
-    snprintf(name, sizeof(name), "ML/LOGS/LL_V%d.%s", v, r > 0 ? "LJ" : "BAD");
+    if (ll_run_route >= 0)
+    {
+        /* T3-M44: one file per RABBIT route */
+        snprintf(name, sizeof(name), "ML/LOGS/LL_R%x.%s", ll_run_route, r > 0 ? "LJ" : "BAD");
+    }
+    else
+    {
+        snprintf(name, sizeof(name), "ML/LOGS/LL_V%d.%s", v, r > 0 ? "LJ" : "BAD");
+    }
     ll_save(name, out, n);
     return r;
 }
@@ -301,6 +315,21 @@ static uint32_t ll_win_a = 0, ll_win_b = 0;
 static volatile int ll_win_guard = 0;
 static volatile int ll_win_evf = 0;
 
+/* T3-M45 taller x5: while sl_eng is set, every vsync writes the raw
+ * window's last line (C0F06088), FPS timer B (C0F06014, value - 1 as in
+ * fps-engio.c; 0 = Canon's) and the HEAD3 / HEAD4 timers (C0F0713C,
+ * C0F07150, as crop_rec does for taller modes), each block applied as in
+ * Canon's list FF6E7610 (C0F06000 = 1, C0F07008 = 1).  While sl_redirect
+ * is set, every frame's raw copy goes to our buffers, never to Canon's
+ * (whose size is not verified, consts.h): to sl_raw, or to sl_raw2 while
+ * sl_hold keeps the last frame in sl_raw for saving */
+static volatile int sl_eng = 0;
+static uint32_t sl_win_b = 0, sl_head3 = 0, sl_head4 = 0, sl_timer_b = 0;
+static uint32_t sl_timer_a = 0;     /* C0F06008 value, 0 = Canon's */
+static volatile int sl_redirect = 0;
+static volatile int sl_hold = 0;
+static void *sl_raw = NULL, *sl_raw2 = NULL;
+
 static void ll_evf_clear()
 {
     uint32_t base = MEM(0x505C);
@@ -325,6 +354,22 @@ static unsigned int FAST ll_vsync_cbr(unsigned int unused)
          * with it); without it T3-M33 changed only the shadow */
         EngDrvOut(0xC0F06000, 1);
         ll_win_req = 0;
+    }
+    if (sl_eng)
+    {
+        EngDrvOut(0xC0F06088, sl_win_b);
+        if (sl_timer_a) EngDrvOut(0xC0F06008, sl_timer_a);
+        if (sl_timer_b) EngDrvOut(0xC0F06014, sl_timer_b - 1);
+        EngDrvOut(0xC0F06000, 1);
+        EngDrvOut(0xC0F0713C, sl_head3);
+        EngDrvOut(0xC0F07150, sl_head4);
+        EngDrvOut(0xC0F07008, 1);
+    }
+    if (sl_redirect)
+    {
+        /* valid for this frame only; raw_lv_vsync runs after the module
+         * callbacks */
+        raw_lv_redirect_edmac(sl_hold ? sl_raw2 : sl_raw);
     }
     if (ll_win_guard)
     {
@@ -1630,6 +1675,523 @@ end:
     ll_log("%s\n", ll_result);
 }
 
+/* T3-M46 (doc/1100D/X5_RESOLUTION.md; T3-M44 ran L and the RABBIT routes,
+ * T3-M45 the taller frame: the sensor stops after its x5 rows).
+ *
+ * L: log every list Canon's sensor writers send, in 1x, x5 and with the
+ *    zoom box at two corners: ADTG FF2DBB28(cs, list of reg << 16 | value,
+ *    0xFFFFFFFF, tab) and CMOS FF2DBD1C(list of reg << 12 | value, 0xFFFF,
+ *    tab), both "[REG] Start ..." in Canon's log.  Plus the C0F06 / C0F07
+ *    engine shadow at each step.  Binary records in ML/LOGS/SENSOR.BIN.
+ * T: x5 taller by N lines, crop_rec style.  The ADTG hook changes only
+ *    Canon's x5 values in a copy of the list: DFE 88C6 / 88CE (last line
+ *    765), ADTG 8172 / 8178 (power save ON, NRZI 768), 8173 / 8179 (OFF,
+ *    NRZI 1065: FF3C7428) and 82B6 (NRZI 765); the vsync callback sets the
+ *    raw window, HEAD3 / HEAD4 (+N) and, at 25 fps, timer B.  CMOS is only
+ *    logged: CMOS[3] / [4] hold the box's column and row position
+ *    (T3-M44), not the height.  T3-M46: Canon's x5, then 1149 lines at
+ *    25 fps alone and with one sensor value moved toward the still
+ *    readout (sl_var).  One raw frame per phase, and one 1x frame at the
+ *    end. */
+#define SL_WORDS        (64 * 1024)
+#define SL_ADTG         0xFF2DBB28
+#define SL_CMOS         0xFF2DBD1C
+/* x5 as Canon sets it (T3-M44 log and SENSOR.BIN, as in ROM FF3C5EF8 /
+ * FF3C7428): raw window 2232 x 765 (C0F06084 / 088 rows 2..0x2FF), the
+ * timing generator's last line 765 (DFE 88C6 / 88CE, ADTG 82B6), power
+ * save ON 768 / OFF 1065 (ADTG 8172 / 8178, 8173 / 8179), timers A 956,
+ * B 1116 (30 fps, in 25 fps movie mode too) */
+#define SL_X5_W         2232
+#define SL_X5_H         765
+#define SL_X5_LAST      765
+#define SL_X5_ON        768
+#define SL_X5_OFF       1065
+#define SL_X5_A         956
+#define SL_X5_B         1116
+#define SL_MAX_N        384
+#define SL_X5_DFE_END   0x4C9   /* DFE 88CA / 88D2, units of 2 columns */
+#define SL_MAX_WIDE     576     /* extra columns / 2 */
+#define SL_PITCH        (SL_X5_W * 14 / 8)
+#define SL_RAW_SIZE     MAX((((SL_PITCH * (SL_X5_H + SL_MAX_N)) + 0xFFF) & ~0xFFF), \
+                            ((((SL_X5_W + 2 * SL_MAX_WIDE) * 14 / 8 * SL_X5_H) + 0xFFF) & ~0xFFF))
+
+static uint32_t *sl_buf = NULL;
+static volatile int sl_pos = 0;
+static volatile int sl_lost = 0;
+static volatile int sl_tall = 0;        /* extra x5 lines, 0 = no change */
+static volatile int sl_mods = 0;        /* values the hooks changed */
+static uint32_t sl_on_new = 0, sl_off_new = 0, sl_end_new = 0;
+static uint32_t sl_adtg_copy[256];
+/* T3-M46: one sensor value at a time moved toward Canon's still readout
+ * (ROM: LV_TGSTATE_SR_FINAL_FRAME sends 8000 = 0, 8300 = 0; its CMOS
+ * list FFA90D98 has CMOS[4] = 0x000, CMOS[5] = 0x000) */
+#define SL_VAR_NONE     0
+#define SL_VAR_802C     1       /* T3-M47: x5's 802C 0 -> 1x's 0x110 */
+#define SL_VAR_8047     2       /* x5's 8047 0x550 -> 1x's 0x440 */
+#define SL_VAR_8079     3       /* x5's 8079 0x101 -> 1x's 0 */
+#define SL_VAR_CMOS3    4       /* CMOS[3]'s last column block + 2 */
+#define SL_VAR_SHIFT    5       /* T3-M48: both CMOS[3] blocks - sl_shift */
+static volatile int sl_var = SL_VAR_NONE;
+static volatile int sl_shift = 0;
+static volatile int sl_on = 0;          /* the hooks change x5's values */
+static volatile int sl_wide = 0;        /* extra columns / 2 (DFE units) */
+static uint16_t sl_cmos_copy[64];
+
+/* Canon's encoding of the timing values (FF2DE2C8) */
+static uint32_t sl_nrzi(uint32_t v)
+{
+    return (v & 0x80000000) | ((v ^ (v << 1)) >> 1);
+}
+
+/* record: magic | kind, vsync count, a, b, caller, n, then n words */
+static void sl_rec(uint32_t kind, uint32_t a, uint32_t b, uint32_t lr,
+                   const void *data, int n, int halves)
+{
+    uint32_t old = cli();
+    int p = sl_pos;
+    if (!sl_buf || p + 6 + n > SL_WORDS)
+    {
+        sl_lost++;
+        sei(old);
+        return;
+    }
+    sl_pos = p + 6 + n;
+    sei(old);
+
+    uint32_t *o = sl_buf + p;
+    o[0] = 0x5E500000 | kind;
+    o[1] = ll_vs_count;
+    o[2] = a;
+    o[3] = b;
+    o[4] = lr;
+    o[5] = n;
+    for (int i = 0; i < n; i++)
+    {
+        o[6 + i] = halves ? ((const uint16_t *) data)[i] : ((const uint32_t *) data)[i];
+    }
+}
+
+/* runs in the caller's context (possibly an interrupt): no waits */
+static void sl_adtg_hook(uint32_t *regs, uint32_t *stack, uint32_t pc)
+{
+    const uint32_t *l = (const uint32_t *) regs[1];
+    int n = 0;
+    while (n < 250 && l[n] != 0xFFFFFFFF)
+    {
+        n++;
+    }
+    sl_rec(1, regs[0], (uint32_t) l, regs[13], l, n + 2, 0);
+    if (!sl_on || n >= 250)
+    {
+        return;
+    }
+
+    int changed = 0;
+    for (int i = 0; i < n + 2; i++)
+    {
+        uint32_t w = l[i];
+        uint32_t reg = w >> 16, val = w & 0xFFFF;
+        if (i < n && (reg == 0x88C6 || reg == 0x88CE) && val == SL_X5_LAST)
+        {
+            w = (reg << 16) | (SL_X5_LAST + sl_tall);
+        }
+        else if (i < n && (reg == 0x8172 || reg == 0x8178) && val == sl_nrzi(SL_X5_ON))
+        {
+            w = (reg << 16) | sl_on_new;
+        }
+        else if (i < n && (reg == 0x8173 || reg == 0x8179) && val == sl_nrzi(SL_X5_OFF))
+        {
+            w = (reg << 16) | sl_off_new;
+        }
+        else if (i < n && reg == 0x82B6 && val == sl_nrzi(SL_X5_LAST))
+        {
+            w = (reg << 16) | sl_end_new;
+        }
+        else if (i < n && (reg == 0x88CA || reg == 0x88D2) && val == SL_X5_DFE_END)
+        {
+            w = (reg << 16) | (SL_X5_DFE_END + sl_wide);
+        }
+        /* x5's own values, sent after the common setup list (which has
+         * 1x's values 802C 0x110, 8047 0x440, 8079 0 in both modes) */
+        else if (i < n && sl_var == SL_VAR_802C && reg == 0x802C && val == 0)
+        {
+            w = (reg << 16) | 0x110;
+        }
+        else if (i < n && sl_var == SL_VAR_8047 && reg == 0x8047 && val == 0x550)
+        {
+            w = (reg << 16) | 0x440;
+        }
+        else if (i < n && sl_var == SL_VAR_8079 && reg == 0x8079 && val == 0x101)
+        {
+            w = reg << 16;
+        }
+        changed += (w != l[i]);
+        sl_adtg_copy[i] = w;
+    }
+    if (changed)
+    {
+        sl_mods += changed;
+        regs[1] = (uint32_t) sl_adtg_copy;
+        sl_rec(3, regs[0], changed, 0, sl_adtg_copy, n + 2, 0);
+    }
+}
+
+static void sl_cmos_hook(uint32_t *regs, uint32_t *stack, uint32_t pc)
+{
+    const uint16_t *l = (const uint16_t *) regs[0];
+    int n = 0;
+    while (n < 60 && l[n] != 0xFFFF)
+    {
+        n++;
+    }
+    sl_rec(2, 0, (uint32_t) l, regs[13], l, n + 2, 1);
+    if (!sl_on || n >= 60 || (sl_var != SL_VAR_CMOS3 && sl_var != SL_VAR_SHIFT))
+    {
+        return;
+    }
+
+    /* only x5's lists (CMOS[4] = 0x4800 | row position; 1x: 0x4840) */
+    int x5 = 0;
+    for (int i = 0; i < n; i++)
+    {
+        x5 |= ((l[i] & 0xFFC0) == 0x4800);
+    }
+    if (!x5)
+    {
+        return;
+    }
+    int changed = 0;
+    for (int i = 0; i < n + 2; i++)
+    {
+        uint16_t h = l[i];
+        /* CMOS[3] = 0x3400 | first block | last block << 5 (FF3C7324) */
+        if (i < n && (h & 0xFC00) == 0x3400 && (h & 0x3FF) != 0
+            && sl_var == SL_VAR_CMOS3)
+        {
+            int last = MIN(((h >> 5) & 0x1F) + 2, 31);
+            h = (h & ~0x3E0) | (last << 5);
+        }
+        /* T3-M48: the box's read moved left, as Canon does for another
+         * box position (first and last block together) */
+        else if (i < n && (h & 0xFC00) == 0x3400 && (h & 0x3FF) != 0
+            && sl_var == SL_VAR_SHIFT && (h & 0x1F) >= sl_shift)
+        {
+            int first = (h & 0x1F) - sl_shift;
+            int last = ((h >> 5) & 0x1F) - sl_shift;
+            h = (h & ~0x3FF) | first | (last << 5);
+        }
+        changed += (h != l[i]);
+        sl_cmos_copy[i] = h;
+    }
+    if (changed)
+    {
+        sl_mods += changed;
+        regs[0] = (uint32_t) sl_cmos_copy;
+        sl_rec(4, 0, changed, 0, sl_cmos_copy, n + 2, 1);
+    }
+}
+
+/* a step: the timing and window registers in the log, the whole C0F06 /
+ * C0F07 shadow in SENSOR.BIN (kind 5 and 6) */
+static void sl_mark(const char *what)
+{
+    int x = 0, y = 0, sw = 0, sh = 0;
+    get_afframe_pos(1000, 1000, &x, &y);
+    get_afframe_sensor_res(&sw, &sh);
+    ll_log("%s: record %d, vsync %d, zoom %d, box %d,%d of 1000 (sensor %dx%d); "
+        "6008 %x 600C %x 6014 %x 6084 %x 6088 %x 713C %x 7150 %x; hook changes %d, lost %d\n",
+        what, sl_pos, ll_vs_count, lv_dispsize, x, y, sw, sh,
+        ll33_shadow(0xC0F06008), ll33_shadow(0xC0F0600C), ll33_shadow(0xC0F06014),
+        ll33_shadow(0xC0F06084), ll33_shadow(0xC0F06088),
+        ll33_shadow(0xC0F0713C), ll33_shadow(0xC0F07150), sl_mods, sl_lost);
+    uint32_t shadow = MEM(MEM(0xFF1D49FC) + 8);
+    sl_rec(5, 0xC0F06000, 0, 0, (void *)(shadow + 0x6000), 64, 0);
+    sl_rec(6, 0xC0F07000, 0, 0, (void *)(shadow + 0x7000), 128, 0);
+}
+
+static void sl_task()
+{
+    snprintf(ll_result, sizeof(ll_result), "running...");
+    ll_log("lltest (T3-M49)\n");
+    int ok = is_camera("1100D", "1.0.5") && lossless_init();
+    if (!ok || !lv || lv_dispsize != 1)
+    {
+        snprintf(ll_result, sizeof(ll_result), ok ? "LiveView 1x only" : "1100D 1.0.5 only");
+        return;
+    }
+    if (MEM(SL_ADTG) != 0xE92D47F0 || MEM(SL_CMOS) != 0xE92D41F0)
+    {
+        snprintf(ll_result, sizeof(ll_result), "ROM?");
+        return;
+    }
+
+    int hooks = 0, n_raw = 0, raw_on = 0;
+    void *raw_alloc[2] = { NULL, NULL };
+    sl_buf = fio_malloc(SL_WORDS * 4);
+    for (int i = 0; i < 2; i++)
+    {
+        raw_alloc[i] = fio_malloc(SL_RAW_SIZE + 0x1000);
+    }
+    if (!sl_buf || !raw_alloc[0] || !raw_alloc[1])
+    {
+        ll_log("no memory (RAW video must be off)\n");
+        snprintf(ll_result, sizeof(ll_result), "no memory");
+        goto end;
+    }
+    sl_raw  = UNCACHEABLE(((uint32_t) raw_alloc[0] + 0xFFF) & ~0xFFF);
+    sl_raw2 = UNCACHEABLE(((uint32_t) raw_alloc[1] + 0xFFF) & ~0xFFF);
+    sl_pos = 0; sl_lost = 0; sl_mods = 0; sl_tall = 0;
+
+    struct vram_info *vr = get_yuv422_vram();
+    ll_lv_w = vr->width;
+    ll_lv_h = vr->height;
+    ll_lv_pitch = vr->pitch;
+
+    /* the menu must be closed for the zoom box to move */
+    for (int t = 0; t < 100 && !liveview_display_idle(); t++)
+    {
+        msleep(100);
+    }
+    NotifyBox(10000, "Sensor test: log");
+
+    int e1 = patch_hook_function(SL_ADTG, 0xE92D47F0, sl_adtg_hook, "lltest: ADTG");
+    int e2 = patch_hook_function(SL_CMOS, 0xE92D41F0, sl_cmos_hook, "lltest: CMOS");
+    hooks = (e1 == 0) + 2 * (e2 == 0);
+    ll_log("hooks: ADTG %x, CMOS %x\n", e1, e2);
+    if (hooks != 3)
+    {
+        goto save;
+    }
+
+    /* L: log */
+    sl_mark("L 1x");
+    msleep(1000);
+    set_lv_zoom(5);
+    msleep(1500);
+    sl_mark("L x5");
+    move_lv_afframe(-5000, -5000);
+    msleep(1500);
+    sl_mark("L x5 top left");
+    move_lv_afframe(10000, 10000);
+    msleep(1500);
+    sl_mark("L x5 bottom right");
+    {
+        int x = 500, y = 500, sw = 0, sh = 0;
+        get_afframe_pos(1000, 1000, &x, &y);
+        get_afframe_sensor_res(&sw, &sh);
+        move_lv_afframe((500 - x) * sw / 1000, (500 - y) * sh / 1000);
+    }
+    msleep(1500);
+    sl_mark("L x5 centre");
+    /* saved again at the end; this copy survives a hang in T */
+    ll_save("ML/LOGS/SENSOR.BIN", sl_buf, sl_pos * 4);
+
+    /* T: taller x5 */
+    uint32_t a0 = ll33_shadow(0xC0F06084), b0 = ll33_shadow(0xC0F06088);
+    uint32_t h3 = ll33_shadow(0xC0F0713C), h4 = ll33_shadow(0xC0F07150);
+    uint32_t tb0 = ll33_shadow(0xC0F06014), ta0 = ll33_shadow(0xC0F06008);
+    int w0 = ((b0 & 0xFFFF) - (a0 & 0xFFFF)) * 2, hh0 = (b0 >> 16) - (a0 >> 16);
+    ll_log("x5 window %x %x (%dx%d), HEAD3 %x HEAD4 %x, timer A %x B %x\n",
+        a0, b0, w0, hh0, h3, h4, ta0, tb0);
+    if (lv_dispsize != 5 || w0 != SL_X5_W || hh0 != SL_X5_H
+        || (ta0 & 0xFFFF) != SL_X5_A - 1 || (tb0 & 0xFFFF) != SL_X5_B - 1)
+    {
+        ll_log("not Canon's x5 as expected: no taller frames\n");
+        goto back;
+    }
+
+    /* T3-M48, all wide (T3-M47 W1: 3128 x 765 at A 1400, B 914):
+     * C: the box's read moved 0, 1, 2, 4 CMOS[3] blocks left (centre box:
+     *    first block 7; Canon's leftmost is 3): a block's width;
+     * M: 3384 columns at W1's line period: how many columns it reads;
+     * F: crop_rec's 24 and 30 fps wide timings;
+     * E: the box at the sensor's right edge (first block 14), and moved
+     *    2 blocks left: what the read gives past the sensor's edge */
+    static const struct
+    {
+        const char *name;
+        int n, timer_a, timer_b, var, wide, shift, right;
+    } ph[] = {
+        { "C0",  0, 1400, 914, SL_VAR_NONE,  448, 0, 0 },
+        { "C1",  0, 1400, 914, SL_VAR_SHIFT, 448, 1, 0 },
+        { "C2",  0, 1400, 914, SL_VAR_SHIFT, 448, 2, 0 },
+        { "C4",  0, 1400, 914, SL_VAR_SHIFT, 448, 4, 0 },
+        { "M1",  0, 1400, 914, SL_VAR_NONE,  576, 0, 0 },
+        { "F24", 0, 1460, 914, SL_VAR_NONE,  508, 0, 0 },
+        { "F30", 0, 1168, 914, SL_VAR_NONE,  188, 0, 0 },
+        { "E0",  0, 1400, 914, SL_VAR_NONE,  448, 0, 1 },
+        { "E2",  0, 1400, 914, SL_VAR_SHIFT, 448, 2, 1 },
+    };
+    NotifyBox(10000, "Sensor test: wide x5");
+    raw_lv_request();
+    raw_on = 1;
+    ll_win_evf = 0;
+    ll_win_guard = 1;
+    sl_redirect = 1;
+    for (int p = 0; p < COUNT(ph); p++)
+    {
+        int n = ph[p].n;
+        int tb = ph[p].timer_b ? ph[p].timer_b : SL_X5_B;
+        int ta = ph[p].timer_a ? ph[p].timer_a : SL_X5_A;
+        int wide = ph[p].wide;
+        int w = SL_X5_W + 2 * wide, h = SL_X5_H + n;
+        int pitch = w * 14 / 8;
+        sl_on_new  = sl_nrzi(SL_X5_ON + n);
+        /* Canon's PowerSaveTiming (FF3C7428): OFF = B - 48000 / A - 1 */
+        sl_off_new = sl_nrzi(tb - 48000 / ta - 1);
+        sl_end_new = sl_nrzi(SL_X5_LAST + n);
+        sl_mods = 0;
+        sl_var = ph[p].var;
+        sl_shift = ph[p].shift;
+        sl_tall = n;
+        sl_wide = wide;
+        sl_on = 1;
+
+        /* T3-M45: a memset of these (uncached) buffers while a frame was
+         * copied garbled that frame; clear them long before the kept one */
+        memset(sl_raw, 0x5A, SL_RAW_SIZE);
+        memset(sl_raw2, 0x5A, SL_RAW_SIZE);
+
+        /* Canon sends the x5 lists again when it enters x5 */
+        set_lv_zoom(1);
+        msleep(1000);
+        set_lv_zoom(5);
+        msleep(1500);
+        if (lv_dispsize != 5)
+        {
+            ll_log("phase %s: not in x5\n", ph[p].name);
+            break;
+        }
+        if (ph[p].right)
+        {
+            /* Canon sends its setup lists again for the new position */
+            move_lv_afframe(10000, 0);
+            msleep(1500);
+        }
+        sl_win_b = b0 + (n << 16) + wide;
+        sl_head3 = h3 + n;
+        sl_head4 = h4 + n;
+        sl_timer_b = ph[p].timer_b;
+        /* timer A: new value low, Canon's high (fps-engio.c's PACK) */
+        sl_timer_a = ph[p].timer_a ? ((ta0 & 0xFFFF0000) | (ta - 1)) : 0;
+        sl_eng = 1;
+        int v0 = ll_vs_count;
+        /* T3-M48: ML's raw copy skips a frame larger than its own buffer,
+         * also when redirected to ours, and the 1100D's default buffer is
+         * now x5's size (consts.h): let raw.c see the new size and take a
+         * buffer for it.  The first call after a size change fails. */
+        int ru = 0;
+        for (int i = 0; i < 10 && raw_info.width != w; i++)
+        {
+            ll_wait_vsyncs(2);
+            ru += raw_update_params();
+        }
+        msleep(1500);
+        char what[16];
+        snprintf(what, sizeof(what), "T%s", ph[p].name);
+        sl_mark(what);
+        ll33_vs_stats(what, v0, ll_vs_count);
+
+        /* keep the last whole frame in sl_raw */
+        sl_hold = 1;
+        ll_wait_vsyncs(3);
+        char name[32];
+        snprintf(name, sizeof(name), "ML/LOGS/LL_T%s.RAW", ph[p].name);
+        ll_save(name, sl_raw, pitch * h);
+        ll_log("phase %s: timer A %d B %d, variant %d shift %d right %d: saved %s (%dx%d), Evf errors %d; raw %dx%d (%d updates ok)\n",
+            ph[p].name, ta, tb, ph[p].var, ph[p].shift, ph[p].right, name, w, h, ll_win_evf,
+            raw_info.width, raw_info.height, ru);
+        n_raw++;
+        sl_hold = 0;
+
+        /* back to Canon's x5 values before leaving x5 */
+        sl_eng = 0;
+        sl_timer_b = 0;
+        sl_timer_a = 0;
+        EngDrvOut(0xC0F06088, b0);
+        EngDrvOut(0xC0F06008, ta0);
+        EngDrvOut(0xC0F06014, tb0);
+        EngDrvOut(0xC0F06000, 1);
+        EngDrvOut(0xC0F0713C, h3);
+        EngDrvOut(0xC0F07150, h4);
+        EngDrvOut(0xC0F07008, 1);
+        ll_wait_vsyncs(2);
+        if (ph[p].right)
+        {
+            /* back to the centre, as at the start */
+            int x = 500, y = 500, sw = 0, sh = 0;
+            get_afframe_pos(1000, 1000, &x, &y);
+            get_afframe_sensor_res(&sw, &sh);
+            move_lv_afframe((500 - x) * sw / 1000, (500 - y) * sh / 1000);
+            msleep(1000);
+        }
+    }
+    sl_tall = 0;
+    sl_wide = 0;
+    sl_on = 0;
+    sl_var = SL_VAR_NONE;
+    sl_shift = 0;
+
+back:
+    sl_eng = 0;
+    sl_timer_b = 0;
+    sl_timer_a = 0;
+    set_lv_zoom(1);
+    msleep(1500);
+    sl_mark("back in 1x");
+    if (raw_on && lv_dispsize == 1)
+    {
+        /* a 1x frame of the same scene, to place the x5 frames in */
+        uint32_t a1 = ll33_shadow(0xC0F06084), b1 = ll33_shadow(0xC0F06088);
+        int w1 = ((b1 & 0xFFFF) - (a1 & 0xFFFF)) * 2, h1 = (b1 >> 16) - (a1 >> 16);
+        int size1 = w1 * 14 / 8 * h1;
+        if (w1 > 0 && h1 > 0 && size1 <= SL_RAW_SIZE)
+        {
+            memset(sl_raw2, 0x5A, SL_RAW_SIZE);
+            memset(sl_raw, 0x5A, SL_RAW_SIZE);
+            ll_wait_vsyncs(3);
+            sl_hold = 1;
+            ll_wait_vsyncs(3);
+            ll_save("ML/LOGS/LL_T1X.RAW", sl_raw, size1);
+            ll_log("1x: saved LL_T1X.RAW (%dx%d)\n", w1, h1);
+            sl_hold = 0;
+        }
+    }
+    /* 1x's frame fits Canon's buffer again */
+    sl_redirect = 0;
+    sl_hold = 0;
+    ll_win_guard = 0;
+    if (raw_on) raw_lv_release();
+
+save:
+    /* sl_redirect is 0 on every path here */
+    for (int i = 0; i < 2; i++)
+    {
+        if (raw_alloc[i]) fio_free(raw_alloc[i]);
+        raw_alloc[i] = NULL;
+    }
+    sl_raw = sl_raw2 = NULL;
+    if (hooks & 1) unpatch_memory(SL_ADTG);
+    if (hooks & 2) unpatch_memory(SL_CMOS);
+    if (sl_buf && sl_pos)
+    {
+        ll_save("ML/LOGS/SENSOR.BIN", sl_buf, sl_pos * 4);
+        ll_log("SENSOR.BIN: %d words, %d records lost\n", sl_pos, sl_lost);
+    }
+
+end:
+    for (int i = 0; i < 2; i++)
+    {
+        if (raw_alloc[i]) fio_free(raw_alloc[i]);
+    }
+    sl_raw = sl_raw2 = NULL;
+    if (sl_buf) fio_free(sl_buf);
+    sl_buf = NULL;
+    snprintf(ll_result, sizeof(ll_result), "done: hooks %d, %d frames", hooks, n_raw);
+    NotifyBox(5000, "Sensor test %s", ll_result);
+    ll_log("%s\n", ll_result);
+}
+
 static MENU_UPDATE_FUNC(lltest_update)
 {
     MENU_SET_VALUE("%s", ll_result);
@@ -1703,12 +2265,12 @@ static MENU_UPDATE_FUNC(dump_update)
 
 static struct menu_entry lltest_menu[] = {
     {
-        .name   = "Lossless test",
+        .name   = "Sensor test",
         .select = (void (*)(void*,int))run_in_separate_task,
-        .priv   = ll39_task,
+        .priv   = sl_task,
         .update = lltest_update,
-        .help   = "LiveView, RAW video off: 4 phases of raw window placement.",
-        .help2  = "Files in ML/LOGS (LL*); doc/1100D/tests/T3-M42.md.",
+        .help   = "LiveView 1x, RAW video off: sensor log, taller x5 frames.",
+        .help2  = "Files in ML/LOGS (LL_T*, SENSOR.BIN); doc/1100D/tests/T3-M49.md.",
     },
     {
         .name   = "Register dump",
