@@ -449,3 +449,8 @@ the table to replace.
   pixels lost, rows 73-133.  Which draws do it is not known.
   T3-M58 (sheet): the preview drawn in slices, only in the blank lines
   between frames (stops 2.5 ms before the next frame's window).
+  T3-M58: the sliced preview never drew past its first slice (a 212 ms
+  first chunk stuck the time estimate above the budget).  A wrong
+  frame (304 lost, row 175) with no draw running: draws make them about
+  9 times more frequent, not the only cause.
+  T3-M59 (sheet): estimate capped, gamma table built before slicing.
