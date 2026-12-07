@@ -1033,9 +1033,12 @@ int raw_update_params_work()
 
         #ifdef CONFIG_1100D
         /* x5: rows 16-45 hold another readout (shifted, noisier), the
-         * same 30 rows in every frame of two clips (T3-M10, T3-M11) */
+         * same 30 rows in every frame of two clips (T3-M10, T3-M11).
+         * The last row is weak: 44% of the signal over its whole width
+         * (T3-M43); 2 rows skipped to keep the Bayer pattern */
         skip_top = zoom ? 46 : 16;
         skip_left = zoom ? 72 : 68;
+        skip_bottom = zoom ? 2 : 0;
         #endif
 
         #ifdef CONFIG_1300D
