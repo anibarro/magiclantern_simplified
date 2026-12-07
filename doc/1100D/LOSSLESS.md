@@ -431,3 +431,6 @@ the table to replace.
   than x5 at movie FPS with the same CMOS[4] (open); frame-0 gap open.
   T3-M55 code committed (5c22e4209..563b1faa2).  Open: wide frame 288
   rows higher; 160 ms gap after frame 0.
+  T3-M56 (sheet): frame 0 dropped, audio starts with frame 1; the
+  wide frame's 288-row offset was crop_rec's CMOS[3] move (about 144
+  rows up a block, T3-M47/M52/M55 frames): CMOS[3] left as Canon's.
