@@ -434,3 +434,6 @@ the table to replace.
   T3-M56 (sheet): frame 0 dropped, audio starts with frame 1; the
   wide frame's 288-row offset was crop_rec's CMOS[3] move (about 144
   rows up a block, T3-M47/M52/M55 frames): CMOS[3] left as Canon's.
+  T3-M56: clips start at the first frame with the sound; wide on x5's
+  rows.  New: the encoder busy past a frame loses a frame in the wide
+  modes (1-2 per 10 s), numbers kept contiguous: picture early after.
