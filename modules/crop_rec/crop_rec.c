@@ -1460,13 +1460,12 @@ static void FAST engio_write_hook(uint32_t* regs, uint32_t* stack, uint32_t pc)
  * - in Canon's ADTG list: the DFE's last column 88CA / 88D2 (wide), and
  *   the power save OFF line 8173 / 8179 = B - 48000 / A - 1 (Canon's
  *   PowerSaveTiming formula, FF3C7428);
- * - in the CMOS list (wide): CMOS[3] = 0x3400 | first column block |
- *   last block << 5 is where the box's read starts (T3-M44: the only
- *   value that differs between box positions, with CMOS[4] for rows).
- *   The wider read only extends to the right, so both fields are moved
- *   left by half the extra width, within the values Canon uses itself
- *   (3 at the left edge, 14 at the right).  The width of a block is not
- *   known yet: X5_BLOCK_EST is an estimate.
+ * - not the CMOS list: CMOS[3] stays Canon's.  Moving both its block
+ *   fields left (to centre the wider read) did not move the picture
+ *   left but up, about 144 rows a block: 288 rows at 25 fps (2 blocks),
+ *   146 at 29.97 (1), against x5 at movie FPS (T3-M52, T3-M55); with
+ *   Canon's CMOS[3], A 1400 reads the same rows as x5 (T3-M47 W1).  So
+ *   the wide read extends to the right of the zoom box.
  * Values are replaced only where they equal Canon's x5 ones, so 1x lists
  * pass unchanged.
  *
@@ -1488,9 +1487,6 @@ static void FAST engio_write_hook(uint32_t* regs, uint32_t* stack, uint32_t pc)
 #define X5_TIMER_B      1116
 #define X5_DFE_END      0x4C9           /* 88CA / 88D2, 2-column units */
 #define X5_PS_OFF       1065            /* 8173 / 8179, before NRZI */
-#define X5_BLOCK_MIN    3               /* CMOS[3] first block, box left */
-#define X5_BLOCK_MAX    14              /* ... box right (T3-M44) */
-#define X5_BLOCK_EST    180             /* sensor columns per block: guess */
 #define X5_LOG          "ML/LOGS/CROP_REC.LOG"
 #define X5_PREPRO_MAX_W 3072            /* PREPRO's line limit (T3-M52) */
 
@@ -1504,10 +1500,7 @@ struct x5_timing
 };
 
 static volatile int x5_adtg_changes = 0;
-static volatile int x5_cmos_changes = 0;
-static volatile uint32_t x5_cmos3_in = 0, x5_cmos3_out = 0;
-/* Canon's CMOS[3] / CMOS[4] (columns / rows) in its last x5 list, in
- * both x5 modes: is the wide frame's row offset in them? (T3-M54) */
+/* Canon's CMOS[3] / CMOS[4] in its last x5 list, for the log */
 static volatile uint32_t x5_cmos3_seen = 0, x5_cmos4_seen = 0;
 static volatile int x5_timer_writes = 0;
 static volatile int x5_b_writes = 0;
@@ -1563,23 +1556,6 @@ static void x5_get_timing(struct x5_timing * t)
 static int x5_timer_b_min(const struct x5_timing * t)
 {
     return t->num / (t->den * t->timer_a);
-}
-
-/* how many blocks to move CMOS[3] left, for a read of this width that
- * starts at block "first" */
-static int x5_shift_blocks(int first, int width)
-{
-    int extra = width - X5_W;
-    if (extra <= 0)
-    {
-        return 0;
-    }
-    int shift = (extra / 2 + X5_BLOCK_EST / 2) / X5_BLOCK_EST;
-    /* the read must not end past where Canon's rightmost box ends */
-    int last_ok = X5_BLOCK_MAX - (extra + X5_BLOCK_EST - 1) / X5_BLOCK_EST;
-    int f = MIN(first - shift, last_ok);
-    f = MAX(f, X5_BLOCK_MIN);
-    return MAX(first - f, 0);
 }
 
 /* ADTG writer FF2DBB28: regs[0] chip select, regs[1] list of
@@ -1674,8 +1650,7 @@ static void x5_adtg_hook(uint32_t* regs, uint32_t* stack, uint32_t pc)
 }
 
 /* CMOS writer FF2DBD1C: regs[0] list of 16-bit reg << 12 | value,
- * ending with 0xFFFF; sent at every frame (T3-M44) */
-static uint16_t x5_cmos_copy[64];
+ * ending with 0xFFFF; sent at every frame (T3-M44).  Only logged. */
 static void x5_cmos_hook(uint32_t* regs, uint32_t* stack, uint32_t pc)
 {
     if (!x5_mode_wanted())
@@ -1694,42 +1669,10 @@ static void x5_cmos_hook(uint32_t* regs, uint32_t* stack, uint32_t pc)
         if ((l[n] & 0xF000) == 0x4000) cmos4 = l[n];
         n++;
     }
-    if (n >= 60 || !x5)
+    if (n < 60 && x5)
     {
-        return;
-    }
-    x5_cmos3_seen = cmos3;
-    x5_cmos4_seen = cmos4;
-    if (crop_preset != CROP_PRESET_1100D_X5_WIDE)
-    {
-        return;
-    }
-
-    struct x5_timing t;
-    x5_get_timing(&t);
-    int changed = 0;
-    for (int i = 0; i < n + 2; i++)
-    {
-        uint16_t h = l[i];
-        if (i < n && (h & 0xFC00) == 0x3400 && (h & 0x3FF) != 0)
-        {
-            int first = h & 0x1F;
-            int last = (h >> 5) & 0x1F;
-            int s = x5_shift_blocks(first, t.width);
-            if (s > 0 && last >= s)
-            {
-                x5_cmos3_in = h;
-                h = (h & ~0x3FF) | (first - s) | ((last - s) << 5);
-                x5_cmos3_out = h;
-            }
-        }
-        changed += (h != l[i]);
-        x5_cmos_copy[i] = h;
-    }
-    if (changed)
-    {
-        x5_cmos_changes += changed;
-        regs[0] = (uint32_t) x5_cmos_copy;
+        x5_cmos3_seen = cmos3;
+        x5_cmos4_seen = cmos4;
     }
 }
 
@@ -2053,15 +1996,14 @@ static void x5_log_poll()
             evf = MEM(MEM(base + 0x140C) + 0x28);
         }
         x5_event("x5 on: exact %d, B writes %d; A %d B %d/%d (%d / %d frames) width %d, "
-            "%d frames in %d us; ADTG %d CMOS %d (CMOS[3] %x -> %x, Canon's 3 %x 4 %x) "
+            "%d frames in %d us; ADTG %d, CMOS[3] %x CMOS[4] %x; "
             "timer A writes %d window writes %d foreign %d; evf %x; "
             "raw buffer %x (Canon's %x); VDFrame %d, shutter %d writes, %d -> %d lines; "
             "prepro %d, %d lists; "
             "80B0 %x 8188 %x 8194 %x 8198 %x 8548 %x 8518 %x\n",
             x5_exact, x5_b_writes,
             t.timer_a, x5_b_lo, x5_b_lo + 1, x5_b_lo_n, x5_b_hi_n, t.width,
-            n, dt, x5_adtg_changes, x5_cmos_changes, x5_cmos3_in,
-            x5_cmos3_out, x5_cmos3_seen, x5_cmos4_seen, x5_timer_writes, x5_window_writes, x5_foreign,
+            n, dt, x5_adtg_changes, x5_cmos3_seen, x5_cmos4_seen, x5_timer_writes, x5_window_writes, x5_foreign,
             evf, (uint32_t) raw_info.buffer, MEM(MEM(0x4C64)),
             MEM(0xE160 + 0x4C), x5_shutter_writes, x5_shutter_canon, x5_shutter_new,
             x5_prepro, x5_prepro_lists,
