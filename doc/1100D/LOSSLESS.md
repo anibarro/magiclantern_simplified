@@ -487,3 +487,9 @@ the table to replace.
   one column off (a line move gives the diagonal phase).
   T3-M63 (sheet): 1x, Canon's display stage OPE (C0F0D) window moved
   one column; and OPE's input size set to a cropped recording.
+  T3-M63: OPE's window one column off changes nothing (still pink);
+  OPE's input size set to a 1x crop turns the frozen view into a choppy
+  one (half the frames).  Route 0x13 (1416 wide) is not raw.
+  T3-M64 (sheet): automatic: Canon's register shadow before / while
+  encoding, and a sweep of candidate colour-phase registers measured
+  from Canon's picture, idle and while recording.
