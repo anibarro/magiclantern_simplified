@@ -399,3 +399,9 @@ the table to replace.
   up to 780 ppm off.
   T3-M49 (sheet): exact rates (timer B stepped per frame), an event
   log, the T3-M48 retakes and an audio sync clip.
+  T3-M49: the Sensor test frames are good; the centred wide read ends
+  at the sensor's right edge (3128 fits), and CMOS[3] in Canon's lists
+  barely moves it.  No x5 recording recorded a frame: wide fails raw
+  detection, x5 at movie FPS stalls on its first frame.
+  T3-M50 (sheet, diagnostic): fixed vs stepped timer B, and why raw
+  detection fails.
