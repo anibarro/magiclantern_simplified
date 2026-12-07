@@ -3931,6 +3931,13 @@ void raw_video_rec_task(uint32_t card_index)
     int fps = 1;
 
     written_total[card_index] = 0; /* in bytes */
+    if (card_index == 0)
+    {
+        /* still the last clip's name: a start that fails before the new
+         * file is named ("Raw detect error") would remove that clip at
+         * cleanup (T3-M48, T3-M50: clips lost on the 1100D) */
+        raw_movie_filename = NULL;
+    }
     writing_time[card_index] = 0;
     idle_time[card_index] = 0;
     measured_write_speeds[card_index] = 0;
