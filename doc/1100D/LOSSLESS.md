@@ -416,3 +416,7 @@ the table to replace.
   T3-M52: wide frames whole at 25 and 29.97 fps; at 25 fps (3128 set) a
   dash at pixels 3072-3127 of every 3128 of the stream: a PREPRO block
   holds 3072 pixels per line.  T3-M53 (sheet): width capped at 3072.
+  T3-M53: dashes gone; every other wide frame black, the others (and
+  x5 at movie FPS) too bright: Canon's shutter value (ADTG 805F / 8061,
+  in its own x5 lines) not converted to crop_rec's timers.  T3-M54
+  (sheet): converted, exposure kept.
