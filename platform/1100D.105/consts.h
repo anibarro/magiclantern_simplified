@@ -156,7 +156,18 @@
 #define MVR_992_STRUCT (*(void**)0x1DF4)
 
 #define DEFAULT_RAW_BUFFER MEM(MEM(0x4C64)) // how much do we have allocated?
-#define DEFAULT_RAW_BUFFER_SIZE 8*1024*1024 // is this really overwritten by other code? needs some investigation
+/* Canon's buffer size is not known.  RAM dumps (1x) show two buffers
+ * 0x28CB00 (2.6 MB) apart, followed by LiveView image data, so the old
+ * 8 MB here was not safe.  Kept at the largest frame actually copied into
+ * it so far: x5, 2232x765 14-bit, 3.0 MB (since T3-M10; whether that
+ * fits is not verified either).  Larger frames (crop_rec's wide x5) get
+ * a buffer of their own, RAW_LV_BUFFER_ALLOC_SIZE. */
+#define DEFAULT_RAW_BUFFER_SIZE (2232 * 765 * 14 / 8)
+
+/* raw.c allocates this much for frames larger than the above (default:
+ * SRM_BUFFER_SIZE, 21 MB, too much here): crop_rec's widest, 3128x765
+ * 14-bit, fits.  Memory is tight: T3-M50 failed to get 4.5 MB at times */
+#define RAW_LV_BUFFER_ALLOC_SIZE 0x400000
 
 //Same as 600D
 #define REG_EDMAC_WRITE_LV_ADDR 0xc0f04308
