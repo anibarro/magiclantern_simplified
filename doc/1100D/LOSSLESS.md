@@ -468,3 +468,7 @@ the table to replace.
   recording when the clip is Canon's whole raw frame (2232 x 764, window
   untouched): the cropped window froze it (Evf error every frame).  1x
   whole frame: live but pink-tinted.
+  T3-M61 (sheet): in x5 at movie FPS, does the cropped width or height
+  freeze Canon's view, and does Canon's display block (C0F08518) set to
+  the cropped size keep it live?  1x: Canon's picture saved before and
+  while encoding (whole and cropped windows).  x5 wide: a black screen.
