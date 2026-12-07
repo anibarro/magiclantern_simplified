@@ -420,3 +420,9 @@ the table to replace.
   x5 at movie FPS) too bright: Canon's shutter value (ADTG 805F / 8061,
   in its own x5 lines) not converted to crop_rec's timers.  T3-M54
   (sheet): converted, exposure kept.
+  T3-M54: exposure the same in 1x, x5 at movie FPS and wide; wide
+  frame about 290 rows higher; wide still needs three presses, a wide
+  clip without sound.  T3-M55 (sheet): mlv_lite gives the memory back
+  for raw.c's 4 MB wide buffer and reallocates after a failed start;
+  mlv_snd stops at once when audio never started; preview and CMOS[4]
+  diagnostics.
