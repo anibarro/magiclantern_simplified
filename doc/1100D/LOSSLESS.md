@@ -472,3 +472,12 @@ the table to replace.
   freeze Canon's view, and does Canon's display block (C0F08518) set to
   the cropped size keep it live?  1x: Canon's picture saved before and
   while encoding (whole and cropped windows).  x5 wide: a black screen.
+  T3-M61: first run by mlv_lite's test runner (8 clips, no handling).
+  x5: fewer rows freeze Canon's view (also with its display block
+  resized), shorter lines give bands.  1x: any crop freezes, the whole
+  window is live but pink: Canon's display chain gets the Bayer pattern
+  one pixel or line off while the encoder runs.  x5 wide: black screen
+  works.
+  T3-M62 (sheet): x5 columns cropped with the display block's line
+  length set; 1x whole window moved one line up / down (flips the
+  phase).
