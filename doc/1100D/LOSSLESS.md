@@ -481,3 +481,9 @@ the table to replace.
   T3-M62 (sheet): x5 columns cropped with the display block's line
   length set; 1x whole window moved one line up / down (flips the
   phase).
+  T3-M62: x5 at movie FPS with the columns cropped and Canon's display
+  block told the line length: Canon's live colour view, cropped at the
+  sides (2160 x 764 recorded).  1x: the encoder puts Canon's display
+  one column off (a line move gives the diagonal phase).
+  T3-M63 (sheet): 1x, Canon's display stage OPE (C0F0D) window moved
+  one column; and OPE's input size set to a cropped recording.
