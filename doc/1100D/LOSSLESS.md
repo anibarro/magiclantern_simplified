@@ -405,3 +405,11 @@ the table to replace.
   detection, x5 at movie FPS stalls on its first frame.
   T3-M50 (sheet, diagnostic): fixed vs stepped timer B, and why raw
   detection fails.
+  T3-M50: timer B and the apply bit written only on a change fixes the
+  stall; Canon's 30 fps is exactly 29.97 by stepping B; wide fails on
+  memory (raw buffer, audio buffers).
+  T3-M51: exact 25 / 29.97 fps recorded; wide records, but each frame
+  holds 2232 x 766 pixels of one sensor frame and the start of the
+  next: Canon's x5 frame size in PREPRO cuts the encoder's input.
+  T3-M52 (sheet): Canon's x5 PREPRO list given the wide columns
+  (crop_rec, engio_write hook).
