@@ -24,9 +24,16 @@ static int is_5D3 = 0;
 static int is_6D = 0;
 static int is_EOSM = 0;
 static int is_basic = 0;
+static int is_1100D = 0;
 
 static CONFIG_INT("crop.preset", crop_preset_index, 0);
 static CONFIG_INT("crop.shutter_range", shutter_range, 0);
+/* 1100D x5 modes: step timer B for the exact rate (T3-M49) */
+static CONFIG_INT("crop.x5_exact", x5_exact, 1);
+/* 1100D x5 wide: PREPRO's frame size set to the wide one (T3-M52);
+ * 0: Canon's, 1: the blocks in front of the encoder, 2: also the
+ * display's block (C0F08518) */
+static CONFIG_INT("crop.x5_prepro", x5_prepro, 1);
 
 enum crop_preset {
     CROP_PRESET_OFF = 0,
@@ -42,6 +49,8 @@ enum crop_preset {
     CROP_PRESET_3x1,
     CROP_PRESET_40_FPS,
     CROP_PRESET_CENTER_Z,
+    CROP_PRESET_1100D_X5_FPS,
+    CROP_PRESET_1100D_X5_WIDE,
     NUM_CROP_PRESETS
 };
 
@@ -125,6 +134,28 @@ static const char crop_choices_help2_basic[] =
     "3x3 binning in 720p (square pixels in RAW, vertical crop)";
 
 
+/* menu choices for 1100D: 1:1 modes in x5 zoom (prototype, T3-M48) */
+static enum crop_preset crop_presets_1100d[] = {
+    CROP_PRESET_OFF,
+    CROP_PRESET_1100D_X5_FPS,
+    CROP_PRESET_1100D_X5_WIDE,
+};
+
+static const char * crop_choices_1100d[] = {
+    "OFF",
+    "x5 at movie FPS",
+    "x5 wide",
+};
+
+static const char crop_choices_help_1100d[] =
+    "1:1 modes in x5 zoom, at the frame rate of Canon's movie mode.";
+
+static const char crop_choices_help2_1100d[] =
+    "\n"
+    "x5 at movie FPS: Canon's x5, 2160x716, at 25 or 29.97 fps\n"
+    "x5 wide: 3056x716 at 25, 2536x716 at 29.97 fps\n";
+
+
 /* camera-specific parameters */
 static uint32_t CMOS_WRITE      = 0;
 static uint32_t MEM_CMOS_WRITE  = 0;
@@ -167,6 +198,10 @@ static int is_supported_mode()
         /* (we need to apply CMOS settings before PROP_LV_DISPSIZE fires) */
         case CROP_PRESET_CENTER_Z:
             return 1;
+
+        case CROP_PRESET_1100D_X5_FPS:
+        case CROP_PRESET_1100D_X5_WIDE:
+            return is_movie_mode();
 
         default:
             return is_1080p() || is_720p();
@@ -1410,6 +1445,639 @@ static void FAST engio_write_hook(uint32_t* regs, uint32_t* stack, uint32_t pc)
     }
 }
 
+/* 1100D (DIGIC 4): 1:1 modes in x5 zoom.
+ *
+ * FIXME AB: prototype written by an LLM (Claude), for camera tests
+ * T3-M48 / T3-M49; not for a pull request as it is (LLM_POLICY.md).
+ *
+ * Canon's x5 reads 2232x765 at 30 fps whatever the movie mode (timer A
+ * 956, B 1116; doc/1100D/X5_RESOLUTION.md).  The sensor's x5 mode reads
+ * exactly 766 rows (T3-M46, T3-M47), but a longer line period reads more
+ * columns: 3128 at 25 fps with A 1400 (T3-M47).  What changes:
+ * - timer A / B (C0F06008 / C0F06014) and, for the wide mode, the raw
+ *   window (C0F06088), from the vsync callback: Canon writes them when
+ *   it enters x5, ML writes its own once Canon's are there;
+ * - in Canon's ADTG list: the DFE's last column 88CA / 88D2 (wide), and
+ *   the power save OFF line 8173 / 8179 = B - 48000 / A - 1 (Canon's
+ *   PowerSaveTiming formula, FF3C7428);
+ * - in the CMOS list (wide): CMOS[3] = 0x3400 | first column block |
+ *   last block << 5 is where the box's read starts (T3-M44: the only
+ *   value that differs between box positions, with CMOS[4] for rows).
+ *   The wider read only extends to the right, so both fields are moved
+ *   left by half the extra width, within the values Canon uses itself
+ *   (3 at the left edge, 14 at the right).  The width of a block is not
+ *   known yet: X5_BLOCK_EST is an estimate.
+ * Values are replaced only where they equal Canon's x5 ones, so 1x lists
+ * pass unchanged.
+ *
+ * Frame rate.  Audio (mlv_snd, 48 kHz) and the MLV header's frame rate
+ * only stay in sync if the sensor's frame period is exactly the nominal
+ * one: 1 / 25 s, 1001 / 24000 s, 1001 / 30000 s.  A frame lasts A x B
+ * clocks of 32 MHz (Canon's 1x 25p: 1000 x 1280 = 1 280 000).  No single
+ * pair gives 23.976 or 29.97, and few give 25 with the line period a
+ * width needs.  So A stays fixed and B is chosen per frame, B or B + 1,
+ * so that the clocks add up exactly (an integer accumulator, in units of
+ * 1/3 clock): the average period is exact, a single frame is off by less
+ * than one line (about 45 us).  ML is told the nominal rate
+ * (fps_set_nominal_x1000), which goes into the MLV header. */
+
+#define X5_W            2232            /* Canon's x5 raw width */
+#define X5_WIN_A        0x000202FA      /* C0F06084: first line | column */
+#define X5_WIN_B        0x02FF0756      /* C0F06088: last line | column */
+#define X5_TIMER_A      956
+#define X5_TIMER_B      1116
+#define X5_DFE_END      0x4C9           /* 88CA / 88D2, 2-column units */
+#define X5_PS_OFF       1065            /* 8173 / 8179, before NRZI */
+#define X5_BLOCK_MIN    3               /* CMOS[3] first block, box left */
+#define X5_BLOCK_MAX    14              /* ... box right (T3-M44) */
+#define X5_BLOCK_EST    180             /* sensor columns per block: guess */
+#define X5_LOG          "ML/LOGS/CROP_REC.LOG"
+#define X5_PREPRO_MAX_W 3072            /* PREPRO's line limit (T3-M52) */
+
+struct x5_timing
+{
+    int timer_a;
+    int width;
+    uint32_t num;       /* frame period: num / den clocks */
+    uint32_t den;
+    int fps_x1000;      /* nominal, for ML */
+};
+
+static volatile int x5_adtg_changes = 0;
+static volatile int x5_cmos_changes = 0;
+static volatile uint32_t x5_cmos3_in = 0, x5_cmos3_out = 0;
+/* Canon's CMOS[3] / CMOS[4] (columns / rows) in its last x5 list, in
+ * both x5 modes: is the wide frame's row offset in them? (T3-M54) */
+static volatile uint32_t x5_cmos3_seen = 0, x5_cmos4_seen = 0;
+static volatile int x5_timer_writes = 0;
+static volatile int x5_b_writes = 0;
+static volatile int x5_window_writes = 0;
+static volatile int x5_prepro_lists = 0;    /* Canon's x5 lists patched */
+static volatile int x5_shutter_writes = 0;  /* 805F / 8061 converted */
+static volatile int x5_shutter_canon = 0, x5_shutter_new = 0;   /* last, in lines */
+static volatile int x5_foreign = 0;     /* timers neither Canon's nor ours */
+static volatile int x5_vsyncs = 0;
+static volatile uint32_t x5_vsync_us = 0;
+/* timer B values written, and how often (the stepping) */
+static volatile int x5_b_lo = 0, x5_b_lo_n = 0, x5_b_hi_n = 0;
+static uint32_t x5_acc = 0;             /* clocks x den not yet used */
+static int x5_nominal = 0;              /* reported to ML */
+/* Canon's own timers in 1x, for the movie mode's exact rate */
+static volatile int x1_frames = 0;
+static volatile uint32_t x1_a = 0, x1_b_min = 0, x1_b_max = 0;
+static volatile int x1_b_changes = 0;
+static volatile int x1_fps = 0;         /* movie mode of these stats */
+static volatile uint16_t x1_b_seq[12];
+
+static int x5_mode_wanted()
+{
+    return is_1100D && is_movie_mode()
+        && (crop_preset == CROP_PRESET_1100D_X5_FPS
+            || crop_preset == CROP_PRESET_1100D_X5_WIDE);
+}
+
+/* Movie mode frame rates (50 / 60 fps modes, 720p, as 25 / 30): the
+ * nominal period in clocks of 32 MHz.  x5 at the movie frame rate keeps
+ * Canon's A (T3-M47 W0: B 1339 at 25 fps clean).  The wide mode's line
+ * period sets its width: 2232 columns in 956 clocks (Canon) and 3128 in
+ * 1400 (T3-M47) work, so the read is at least as fast as the line
+ * through these two points (2.02 columns a clock); the widths below are
+ * on or under it.  B is 914 or 915 for all three (766 rows and 148
+ * blank lines, as in T3-M47). */
+static void x5_get_timing(struct x5_timing * t)
+{
+    /* the 1100D films at 25 (PAL) or 30 fps (NTSC); Canon's 30 is 29.97
+     * exactly: A 960, B 1112 with 1114 every 9th frame (T3-M50) */
+    static const struct x5_timing at_fps[2] = {
+        { 956,  X5_W, 1280000, 1, 25000 },
+        { 956,  X5_W, 3203200, 3, 29970 },
+    };
+    static const struct x5_timing wide[2] = {
+        { 1400, 3128, 1280000, 1, 25000 },
+        { 1168, 2608, 3203200, 3, 29970 },
+    };
+    int i = (video_mode_fps == 25) ? 0 : 1;
+    *t = (crop_preset == CROP_PRESET_1100D_X5_WIDE) ? wide[i] : at_fps[i];
+}
+
+static int x5_timer_b_min(const struct x5_timing * t)
+{
+    return t->num / (t->den * t->timer_a);
+}
+
+/* how many blocks to move CMOS[3] left, for a read of this width that
+ * starts at block "first" */
+static int x5_shift_blocks(int first, int width)
+{
+    int extra = width - X5_W;
+    if (extra <= 0)
+    {
+        return 0;
+    }
+    int shift = (extra / 2 + X5_BLOCK_EST / 2) / X5_BLOCK_EST;
+    /* the read must not end past where Canon's rightmost box ends */
+    int last_ok = X5_BLOCK_MAX - (extra + X5_BLOCK_EST - 1) / X5_BLOCK_EST;
+    int f = MIN(first - shift, last_ok);
+    f = MAX(f, X5_BLOCK_MIN);
+    return MAX(first - f, 0);
+}
+
+/* ADTG writer FF2DBB28: regs[0] chip select, regs[1] list of
+ * reg << 16 | value, ending with 0xFFFFFFFF.  Changes a copy, never
+ * Canon's list (some are in ROM).  Runs in Canon's task: no waits. */
+/* The electronic shutter: Canon sends ADTG 805F / 8061 at every frame
+ * (FF3C5BC8): nrzi(VDFrame - exposure lines), the line at which the
+ * sensor's reset runs, VDFrame being its own frame length in lines
+ * (SetVDFrameLiveViewDevice, RAM 0xE160 + 0x4C; 1116 in x5).  With our
+ * timers the lines are longer (wide) and the frame has another count,
+ * so Canon's value gave the wrong exposure: x5 at movie FPS (B 1339) 223
+ * lines too long; wide (A 1400, B 914) another length, and once the
+ * reset line was past our frame's end, every other frame black and the
+ * others too bright (T3-M53).  So the exposure time Canon chose is kept:
+ * Canon's exposure lines x its line period (X5_TIMER_A), in lines of
+ * the timers running now (shadow of C0F06008 / C0F06014), from the end
+ * of our frame.  Bounds as crop_rec's adjust_shutter_blanking (5D3).
+ * Returns Canon's value when Canon is not in its x5 frame. */
+static uint32_t x5_shutter(uint32_t canon_val)
+{
+    int vd_frame = MEM(0xE160 + 0x4C);
+    if (vd_frame != X5_TIMER_B)
+    {
+        return canon_val;
+    }
+    int exposure = vd_frame - (int) nrzi_decode(canon_val);
+    if (exposure < 0)
+    {
+        return canon_val;
+    }
+    int a = (shamem_read(0xC0F06008) & 0xFFFF) + 1;
+    int b = (shamem_read(0xC0F06014) & 0xFFFF) + 1;
+    int exposure_new = (exposure * X5_TIMER_A + a / 2) / a;
+    int blanking = COERCE(b - exposure_new, 10, b - 2);
+    x5_shutter_canon = exposure;
+    x5_shutter_new = b - blanking;
+    return nrzi_encode(blanking);
+}
+
+static uint32_t x5_adtg_copy[256];
+static void x5_adtg_hook(uint32_t* regs, uint32_t* stack, uint32_t pc)
+{
+    if (!x5_mode_wanted())
+    {
+        return;
+    }
+    const uint32_t * l = (const uint32_t *) regs[1];
+    int n = 0;
+    while (n < 250 && l[n] != 0xFFFFFFFF)
+    {
+        n++;
+    }
+    if (n >= 250)
+    {
+        return;
+    }
+
+    struct x5_timing t;
+    x5_get_timing(&t);
+    /* for the shorter of the two frame lengths: power comes back one
+     * line early on the longer ones */
+    int b = x5_timer_b_min(&t);
+    uint32_t off_canon = nrzi_encode(X5_PS_OFF);
+    uint32_t off_new = nrzi_encode(b - 48000 / t.timer_a - 1);
+    uint32_t dfe_new = X5_DFE_END + (t.width - X5_W) / 2;
+    int changed = 0;
+    for (int i = 0; i < n + 2; i++)
+    {
+        uint32_t w = l[i];
+        uint32_t reg = w >> 16, val = w & 0xFFFF;
+        if (i < n && (reg == 0x88CA || reg == 0x88D2) && val == X5_DFE_END)
+        {
+            w = (reg << 16) | dfe_new;
+        }
+        else if (i < n && (reg == 0x8173 || reg == 0x8179) && val == off_canon)
+        {
+            w = (reg << 16) | off_new;
+        }
+        else if (i < n && (reg == 0x805F || reg == 0x8061))
+        {
+            w = (reg << 16) | (x5_shutter(val) & 0xFFFF);
+            x5_shutter_writes += (w != l[i]);
+        }
+        changed += (w != l[i]);
+        x5_adtg_copy[i] = w;
+    }
+    if (changed)
+    {
+        x5_adtg_changes += changed;
+        regs[1] = (uint32_t) x5_adtg_copy;
+    }
+}
+
+/* CMOS writer FF2DBD1C: regs[0] list of 16-bit reg << 12 | value,
+ * ending with 0xFFFF; sent at every frame (T3-M44) */
+static uint16_t x5_cmos_copy[64];
+static void x5_cmos_hook(uint32_t* regs, uint32_t* stack, uint32_t pc)
+{
+    if (!x5_mode_wanted())
+    {
+        return;
+    }
+    const uint16_t * l = (const uint16_t *) regs[0];
+    int n = 0;
+    int x5 = 0;
+    uint32_t cmos3 = 0, cmos4 = 0;
+    while (n < 60 && l[n] != 0xFFFF)
+    {
+        /* x5's lists: CMOS[4] = 0x4800 | row block (1x: 0x4840) */
+        x5 |= ((l[n] & 0xFFC0) == 0x4800);
+        if ((l[n] & 0xF000) == 0x3000) cmos3 = l[n];
+        if ((l[n] & 0xF000) == 0x4000) cmos4 = l[n];
+        n++;
+    }
+    if (n >= 60 || !x5)
+    {
+        return;
+    }
+    x5_cmos3_seen = cmos3;
+    x5_cmos4_seen = cmos4;
+    if (crop_preset != CROP_PRESET_1100D_X5_WIDE)
+    {
+        return;
+    }
+
+    struct x5_timing t;
+    x5_get_timing(&t);
+    int changed = 0;
+    for (int i = 0; i < n + 2; i++)
+    {
+        uint16_t h = l[i];
+        if (i < n && (h & 0xFC00) == 0x3400 && (h & 0x3FF) != 0)
+        {
+            int first = h & 0x1F;
+            int last = (h >> 5) & 0x1F;
+            int s = x5_shift_blocks(first, t.width);
+            if (s > 0 && last >= s)
+            {
+                x5_cmos3_in = h;
+                h = (h & ~0x3FF) | (first - s) | ((last - s) << 5);
+                x5_cmos3_out = h;
+            }
+        }
+        changed += (h != l[i]);
+        x5_cmos_copy[i] = h;
+    }
+    if (changed)
+    {
+        x5_cmos_changes += changed;
+        regs[0] = (uint32_t) x5_cmos_copy;
+    }
+}
+
+static void x5_set_nominal(int fps_x1000)
+{
+    if (x5_nominal != fps_x1000)
+    {
+        x5_nominal = fps_x1000;
+        fps_set_nominal_x1000(fps_x1000);
+    }
+}
+
+/* Canon's timers in 1x: what the movie mode itself runs at */
+static void x1_vsync()
+{
+    uint32_t a = shamem_read(0xC0F06008) & 0xFFFF;
+    uint32_t b = shamem_read(0xC0F06014) & 0xFFFF;
+    if (x1_frames == 0 || a != x1_a || x1_fps != video_mode_fps)
+    {
+        x1_fps = video_mode_fps;
+        x1_a = a;
+        x1_b_min = x1_b_max = b;
+        x1_b_changes = 0;
+        x1_frames = 0;
+    }
+    if (b < x1_b_min) x1_b_min = b;
+    if (b > x1_b_max) x1_b_max = b;
+    if (x1_frames >= 100 && x1_frames < 100 + (int) COUNT(x1_b_seq))
+    {
+        x1_b_seq[x1_frames - 100] = b + 1;
+    }
+    static uint32_t prev_b = 0;
+    x1_b_changes += (b != prev_b);
+    prev_b = b;
+    x1_frames++;
+}
+
+/* PREPRO's frame size in the wide mode.
+ *
+ * T3-M51: every wide frame given to the encoder held the first 2232 x 766
+ * pixels of one sensor frame, then the start of the next (M07-1054,
+ * 3056 wide: break at row 559, column 1408; M07-1052, 2560 wide: row
+ * 667, column 2192; both 1,709,712 pixels), so each clip frame took two
+ * sensor frames.  2232 x 766 is the frame size in Canon's x5 PREPRO list
+ * (FF625E30, FF629588), written by its LiveView path code with
+ * engio_write when x5 is entered: the defect block (C0F080B0, YB_XB),
+ * HIV (C0F08184 lines; 8188 / 8194 / 8198 columns) and the 0x540 block
+ * (C0F08548), all (last line << 16 | last column); the display's block
+ * has it too (C0F08518).  ML's raw copy, another PREPRO output, is not
+ * cut (T3-M47: 3128 wide).  Which block cuts the encoder's input is not
+ * known, so the columns of all of them are set to the wide raw window's
+ * (rows stay: the wide mode reads Canon's 766), at most 3072: with 3128
+ * (T3-M52), pixels 3072-3127 of each 3128-pixel line of the stream were
+ * garbage (a dash in every recorded row, moving 72 columns per row), so
+ * one of these blocks holds 3072 pixels per line.  A size larger than
+ * the frame is harmless, and the blocks' lines need not match the
+ * recorded ones: x5 at movie FPS gives the encoder 2160 x 716 against
+ * 2232 x 766, and the 29.97 wide mode 2536 x 716 against 2608 x 766;
+ * both clean, every frame whole.
+ *
+ * Canon's list is in ROM: it is copied with the new values and
+ * engio_write is given the copy, so Canon applies it in its own order
+ * (blocks stopped, set, started; start list FF626240). */
+static uint32_t x5_prepro_copy[2 * 200 + 2];
+
+static void FAST x5_engio_hook(uint32_t* regs, uint32_t* stack, uint32_t pc)
+{
+    if (!x5_prepro || crop_preset != CROP_PRESET_1100D_X5_WIDE
+        || !x5_mode_wanted())
+    {
+        return;
+    }
+    const uint32_t * l = (const uint32_t *) regs[0];
+    const uint32_t x5_size = 0x02FD08B7;    /* 766 x 2232, as last line | column */
+    int n = 0, found = 0;
+    while (n < 200 && l[2 * n] != 0xFFFFFFFF)
+    {
+        found |= (l[2 * n] == 0xC0F08548 && l[2 * n + 1] == x5_size);
+        n++;
+    }
+    if (!found || n >= 200)
+    {
+        return;
+    }
+
+    struct x5_timing t;
+    x5_get_timing(&t);
+    uint32_t last_col = MIN(t.width, X5_PREPRO_MAX_W) - 1;
+    uint32_t size = (x5_size & 0xFFFF0000) | last_col;
+    for (int i = 0; i < n; i++)
+    {
+        uint32_t reg = l[2 * i];
+        uint32_t val = l[2 * i + 1];
+        if ((reg == 0xC0F080B0 || reg == 0xC0F08548) && val == x5_size)
+        {
+            val = size;
+        }
+        else if (x5_prepro == 2 && reg == 0xC0F08518 && val == x5_size)
+        {
+            val = size;
+        }
+        else if ((reg == 0xC0F08188 || reg == 0xC0F08194 || reg == 0xC0F08198)
+            && val == (x5_size & 0xFFFF))
+        {
+            val = last_col;
+        }
+        x5_prepro_copy[2 * i] = reg;
+        x5_prepro_copy[2 * i + 1] = val;
+    }
+    x5_prepro_copy[2 * n] = 0xFFFFFFFF;
+    x5_prepro_copy[2 * n + 1] = 0xFFFFFFFF;
+    regs[0] = (uint32_t) x5_prepro_copy;
+    x5_prepro_lists++;
+}
+
+/* Canon's Evf task, every frame */
+static unsigned int x5_vsync_cbr(unsigned int unused)
+{
+    if (!is_1100D)
+    {
+        return 0;
+    }
+    if (lv && lv_dispsize == 1)
+    {
+        x1_vsync();
+    }
+    if (!lv || lv_dispsize < 5 || !x5_mode_wanted())
+    {
+        x5_set_nominal(0);
+        x5_acc = 0;
+        return 0;
+    }
+    x5_vsyncs++;
+    x5_vsync_us = (uint32_t) get_us_clock();
+
+    struct x5_timing t;
+    x5_get_timing(&t);
+    int b_min = x5_timer_b_min(&t);
+    uint32_t a = shamem_read(0xC0F06008);
+    uint32_t b = shamem_read(0xC0F06014);
+    /* hardware takes value - 1; timer A's high half stays Canon's, as in
+     * ML's FPS override (fps-engio.c) and T3-M47 */
+    uint32_t a_new = (a & 0xFFFF0000) | (t.timer_a - 1);
+    int canon = (a & 0xFFFF) == X5_TIMER_A - 1 && b == X5_TIMER_B - 1;
+    int ours = (a & 0xFFFF) == (uint32_t) t.timer_a - 1
+        && (b == (uint32_t) b_min - 1 || b == (uint32_t) b_min);
+    if (!canon && !ours)
+    {
+        /* someone else's (ML's FPS override?): leave them */
+        x5_foreign++;
+        x5_set_nominal(0);
+        return 0;
+    }
+
+    /* this frame's length: the clocks still owed, in whole lines;
+     * not exact: the nearest fixed timer B (T3-M48's way) */
+    uint32_t line = t.den * t.timer_a;
+    uint32_t b_new;
+    if (x5_exact)
+    {
+        x5_acc += t.num;
+        b_new = x5_acc / line;
+        x5_acc -= b_new * line;
+    }
+    else
+    {
+        b_new = (t.num + line / 2) / line;
+        x5_acc = 0;
+    }
+    if ((int) b_new == b_min)
+    {
+        x5_b_lo_n++;
+    }
+    else
+    {
+        x5_b_hi_n++;
+    }
+    x5_b_lo = b_min;
+
+    int changed = 0;
+    if (a != a_new)
+    {
+        EngDrvOut(0xC0F06008, a_new);
+        x5_timer_writes++;
+        changed = 1;
+    }
+    if (b != b_new - 1)
+    {
+        EngDrvOut(0xC0F06014, b_new - 1);
+        x5_b_writes++;
+        changed = 1;
+    }
+
+    /* the raw window, only while it is Canon's x5 one: mlv_lite's crop
+     * (lossless.c) sets its own inside ours */
+    if (crop_preset == CROP_PRESET_1100D_X5_WIDE
+        && shamem_read(0xC0F06084) == X5_WIN_A
+        && shamem_read(0xC0F06088) == X5_WIN_B)
+    {
+        EngDrvOut(0xC0F06088, X5_WIN_B + (t.width - X5_W) / 2);
+        x5_window_writes++;
+        changed = 1;
+    }
+
+    /* applies the C0F06 block (Canon's lists, ML's FPS override);
+     * T3-M49: written at every frame, recordings stalled (suspect) */
+    if (changed)
+    {
+        EngDrvOut(0xC0F06000, 1);
+    }
+    x5_set_nominal(t.fps_x1000);
+    return 0;
+}
+
+/* T3-M49 event log: lines kept in memory and written to the card when
+ * not recording, from the shoot task */
+static char x5_ev[8192];
+static int x5_ev_len = 0;
+
+static void x5_event(const char * fmt, ...)
+{
+    if (x5_ev_len > (int) sizeof(x5_ev) - 400)
+    {
+        return;
+    }
+    int n = snprintf(x5_ev + x5_ev_len, sizeof(x5_ev) - x5_ev_len, "%d ", get_ms_clock());
+    x5_ev_len += MIN(n, (int) sizeof(x5_ev) - x5_ev_len - 1);
+    va_list ap;
+    va_start(ap, fmt);
+    n = vsnprintf(x5_ev + x5_ev_len, sizeof(x5_ev) - x5_ev_len, fmt, ap);
+    va_end(ap);
+    /* Canon's vsnprintf may return more than it wrote */
+    x5_ev_len += MIN(n, (int) sizeof(x5_ev) - x5_ev_len - 1);
+}
+
+static void x5_flush()
+{
+    if (!x5_ev_len)
+    {
+        return;
+    }
+    FILE * f = FIO_CreateFileOrAppend(X5_LOG);
+    if (f)
+    {
+        FIO_WriteFile(f, x5_ev, x5_ev_len);
+        FIO_CloseFile(f);
+    }
+    x5_ev_len = 0;
+}
+
+/* Every change of LiveView, zoom, menu, recording, preset or the raw
+ * window / timers, with the registers; and 2 s into each x5 entry, the
+ * measured frame rate and what the hooks did.  Called from the shoot
+ * task in every state (before crop_rec's own early returns). */
+static void x5_log_poll()
+{
+    static int prev[8];
+    static int t_on = 0, vs0 = 0, logged = 0, was_on = 0;
+    static uint32_t us0 = 0;
+    if (!is_1100D)
+    {
+        return;
+    }
+    int cur[8] = {
+        lv, lv_dispsize, gui_menu_shown(), RECORDING, crop_preset,
+        (int) shamem_read(0xC0F06088), (int) shamem_read(0xC0F06008),
+        raw_info.width,
+    };
+    int changed = 0;
+    for (int i = 0; i < 8; i++)
+    {
+        changed |= (cur[i] != prev[i]);
+        prev[i] = cur[i];
+    }
+    if (changed)
+    {
+        x5_event("lv %d zoom %d menu %d rec %d preset %d movie %d fps; "
+            "6084 %x 6088 %x 6008 %x 6014 %x; raw %dx%d\n",
+            lv, lv_dispsize, gui_menu_shown(), RECORDING, crop_preset,
+            video_mode_fps,
+            shamem_read(0xC0F06084), shamem_read(0xC0F06088),
+            shamem_read(0xC0F06008), shamem_read(0xC0F06014),
+            raw_info.width, raw_info.height);
+    }
+
+    /* Canon's own 1x timers, once per movie mode, after 6 s of frames
+     * (whether Canon itself varies timer B, and between which values) */
+    static int x1_logged_fps = 0;
+    if (lv && lv_dispsize == 1 && x1_frames >= 150 && x1_fps == video_mode_fps
+        && x1_logged_fps != x1_fps)
+    {
+        x5_event("1x, movie %d fps: timer A %d, B %d..%d, %d changes in %d frames; "
+            "B %d %d %d %d %d %d %d %d %d %d %d %d\n",
+            video_mode_fps, x1_a + 1, x1_b_min + 1, x1_b_max + 1,
+            x1_b_changes, x1_frames,
+            x1_b_seq[0], x1_b_seq[1], x1_b_seq[2], x1_b_seq[3],
+            x1_b_seq[4], x1_b_seq[5], x1_b_seq[6], x1_b_seq[7],
+            x1_b_seq[8], x1_b_seq[9], x1_b_seq[10], x1_b_seq[11]);
+        x1_logged_fps = video_mode_fps;
+    }
+
+    int on = lv && lv_dispsize >= 5 && x5_mode_wanted();
+    int now = get_ms_clock();
+    if (on && !was_on)
+    {
+        t_on = now;
+        vs0 = x5_vsyncs;
+        us0 = x5_vsync_us;
+        logged = 0;
+    }
+    if (on && !logged && now - t_on > 2000)
+    {
+        struct x5_timing t;
+        x5_get_timing(&t);
+        int n = x5_vsyncs - vs0;
+        uint32_t dt = x5_vsync_us - us0;
+        /* Canon's Evf frame error history (lossless.c, d4_evf_clear) */
+        uint32_t base = MEM(0x505C), evf = 0;
+        if (base && MEM(base + 0x1408) == 0xFF0F79A4 && MEM(base + 0x140C))
+        {
+            evf = MEM(MEM(base + 0x140C) + 0x28);
+        }
+        x5_event("x5 on: exact %d, B writes %d; A %d B %d/%d (%d / %d frames) width %d, "
+            "%d frames in %d us; ADTG %d CMOS %d (CMOS[3] %x -> %x, Canon's 3 %x 4 %x) "
+            "timer A writes %d window writes %d foreign %d; evf %x; "
+            "raw buffer %x (Canon's %x); VDFrame %d, shutter %d writes, %d -> %d lines; "
+            "prepro %d, %d lists; "
+            "80B0 %x 8188 %x 8194 %x 8198 %x 8548 %x 8518 %x\n",
+            x5_exact, x5_b_writes,
+            t.timer_a, x5_b_lo, x5_b_lo + 1, x5_b_lo_n, x5_b_hi_n, t.width,
+            n, dt, x5_adtg_changes, x5_cmos_changes, x5_cmos3_in,
+            x5_cmos3_out, x5_cmos3_seen, x5_cmos4_seen, x5_timer_writes, x5_window_writes, x5_foreign,
+            evf, (uint32_t) raw_info.buffer, MEM(MEM(0x4C64)),
+            MEM(0xE160 + 0x4C), x5_shutter_writes, x5_shutter_canon, x5_shutter_new,
+            x5_prepro, x5_prepro_lists,
+            shamem_read(0xC0F080B0), shamem_read(0xC0F08188),
+            shamem_read(0xC0F08194), shamem_read(0xC0F08198),
+            shamem_read(0xC0F08548), shamem_read(0xC0F08518));
+        logged = 1;
+    }
+    was_on = on;
+
+    if (!RECORDING)
+    {
+        x5_flush();
+    }
+}
+
 static int patch_active = 0;
 
 static void update_patch()
@@ -1422,11 +2090,15 @@ static void update_patch()
         /* install our hooks, if we haven't already do so */
         if (!patch_active)
         {
-            patch_hook_function(CMOS_WRITE, MEM_CMOS_WRITE, &cmos_hook, "crop_rec: CMOS[1,2,6] parameters hook");
-            patch_hook_function(ADTG_WRITE, MEM_ADTG_WRITE, &adtg_hook, "crop_rec: ADTG[8000,8806] parameters hook");
+            patch_hook_function(CMOS_WRITE, MEM_CMOS_WRITE,
+                is_1100D ? &x5_cmos_hook : &cmos_hook, "crop_rec: CMOS[1,2,6] parameters hook");
+            patch_hook_function(ADTG_WRITE, MEM_ADTG_WRITE,
+                is_1100D ? &x5_adtg_hook : &adtg_hook, "crop_rec: ADTG[8000,8806] parameters hook");
             if (ENGIO_WRITE)
             {
-                patch_hook_function(ENGIO_WRITE, MEM_ENGIO_WRITE, engio_write_hook, "crop_rec: video timers hook");
+                patch_hook_function(ENGIO_WRITE, MEM_ENGIO_WRITE,
+                    is_1100D ? &x5_engio_hook : &engio_write_hook,
+                    is_1100D ? "crop_rec: x5 PREPRO size hook" : "crop_rec: video timers hook");
             }
             patch_active = 1;
         }
@@ -1465,7 +2137,22 @@ static MENU_UPDATE_FUNC(crop_update)
 {
     if (CROP_PRESET_MENU && lv)
     {
-        if (CROP_PRESET_MENU == CROP_PRESET_CENTER_Z)
+        if (is_1100D)
+        {
+            if (!is_movie_mode())
+            {
+                MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "This preset only works in movie mode.");
+            }
+            else if (x5_foreign)
+            {
+                MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Timers changed by something else: turn FPS override off.");
+            }
+            else if (lv_dispsize == 1)
+            {
+                MENU_SET_WARNING(MENU_WARN_ADVICE, "To use this mode, exit ML menu & press the zoom button (x5).");
+            }
+        }
+        else if (CROP_PRESET_MENU == CROP_PRESET_CENTER_Z)
         {
             if (lv_dispsize == 1)
             {
@@ -1500,6 +2187,27 @@ static MENU_UPDATE_FUNC(target_yres_update)
 {
     MENU_SET_RINFO("from %d", max_resolutions[crop_preset][get_video_mode_index()]);
 }
+
+static struct menu_entry crop_1100d_children[] =
+{
+    {
+        .name       = "Exact frame rate",
+        .priv       = &x5_exact,
+        .max        = 1,
+        .help       = "x5 modes: 25 / 29.97 fps exactly, for sound sync.",
+        .help2      = "Changes timer B between frames. OFF: one fixed timer B.",
+    },
+    {
+        .name       = "Wide frame size",
+        .priv       = &x5_prepro,
+        .max        = 2,
+        .choices    = CHOICES("Canon's", "Encoder", "+ display"),
+        .help       = "x5 wide: PREPRO's frame size, set when entering x5 (T3-M52).",
+        .help2      = "Canon's: 2232 wide. Encoder: wide, blocks before the encoder.\n"
+                      "+ display: also the display's block (C0F08518).",
+    },
+    MENU_EOL,
+};
 
 static struct menu_entry crop_rec_menu[] =
 {
@@ -1709,6 +2417,9 @@ static unsigned int crop_rec_polling_cbr(unsigned int unused)
     /* also check at startup */
     static int lv_dirty = 1;
 
+    /* 1100D prototype log, in every state */
+    x5_log_poll();
+
     int menu_shown = gui_menu_shown();
     if (lv && menu_shown)
     {
@@ -1769,6 +2480,9 @@ static LVINFO_UPDATE_FUNC(crop_info)
             {
                 case CROP_PRESET_CENTER_Z:
                     snprintf(buffer, sizeof(buffer), "3.5K");
+                    break;
+                case CROP_PRESET_1100D_X5_WIDE:
+                    snprintf(buffer, sizeof(buffer), "wide");
                     break;
                 default:
                     break;
@@ -2019,6 +2733,30 @@ static unsigned int crop_rec_init()
         crop_rec_menu[0].help       = crop_choices_help_basic;
         crop_rec_menu[0].help2      = crop_choices_help2_basic;
     }      
+    else if (is_camera("1100D", "1.0.5"))
+    {
+        /* Canon's ADTG / CMOS writers; T3-M44 checked both start with
+         * these instructions (and patch_hook_function checks again) */
+        CMOS_WRITE = 0xFF2DBD1C;
+        MEM_CMOS_WRITE = 0xE92D41F0;
+
+        ADTG_WRITE = 0xFF2DBB28;
+        MEM_ADTG_WRITE = 0xE92D47F0;
+
+        /* Canon's engio_write (stubs.S _engio_write); its LiveView path
+         * code writes the PREPRO lists with it */
+        ENGIO_WRITE = 0xFF1D4C8C;
+        MEM_ENGIO_WRITE = 0xE92D407C;
+
+        is_1100D = 1;
+        crop_presets                = crop_presets_1100d;
+        crop_rec_menu[0].choices    = crop_choices_1100d;
+        crop_rec_menu[0].max        = COUNT(crop_choices_1100d) - 1;
+        crop_rec_menu[0].help       = crop_choices_help_1100d;
+        crop_rec_menu[0].help2      = crop_choices_help2_1100d;
+        /* the 5D3's submenu replaced by the 1100D's */
+        crop_rec_menu[0].children   = crop_1100d_children;
+    }
     menu_add("Movie", crop_rec_menu, COUNT(crop_rec_menu));
     lvinfo_add_items (info_items, COUNT(info_items));
 
@@ -2043,6 +2781,7 @@ MODULE_CONFIGS_END()
 MODULE_CBRS_START()
     MODULE_CBR(CBR_SHOOT_TASK, crop_rec_polling_cbr, 0)
     MODULE_CBR(CBR_RAW_INFO_UPDATE, raw_info_update_cbr, 0)
+    MODULE_CBR(CBR_VSYNC, x5_vsync_cbr, 0)
 MODULE_CBRS_END()
 
 MODULE_PROPHANDLERS_START()
