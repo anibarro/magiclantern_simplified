@@ -454,3 +454,8 @@ the table to replace.
   frame (304 lost, row 175) with no draw running: draws make them about
   9 times more frequent, not the only cause.
   T3-M59 (sheet): estimate capped, gamma table built before slicing.
+  T3-M59: sliced preview draws, but more than half of the wide slices
+  run into the next frame, 4-8 frames per image; user: no usable
+  preview in either x5 mode.  After a restart (following a stop on "no
+  free slot"), every frame of 4 clips pure white (1023), every other
+  frame recorded, in both x5 modes; the raw copy was fine.  Open.
