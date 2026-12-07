@@ -207,6 +207,11 @@ static int live_stop_window = 0, live_frames = 0;
  * frame error (err, size, frame number), no free slot, EDMAC busy */
 static int live_begin_err = 0, live_frame_err = 0, live_frame_err_size = 0;
 static int live_frame_err_n = -1, live_no_slot = 0, live_edmac_busy = 0;
+/* T3-M50 diagnostics: the vsync callback while recording (calls, stops
+ * for a changed raw size and what it saw, LIVE_LOSSLESS starts tried
+ * and refused by start_frame) */
+static int live_vs_rec = 0, live_vs_invalid = 0, live_vs_start = 0, live_vs_noslot = 0;
+static int live_vs_raw_w = 0, live_vs_raw_h = 0, live_vs_inv_w = 0, live_vs_inv_h = 0;
 extern uint32_t lossless_live_diag[9];
 
 /* container BPP (variable for uncompressed, always 14 for lossless JPEG) */
@@ -3244,9 +3249,35 @@ void * live_frame_cbr(void * done, int size, int err)
  * about 200 ms per draw (T3-M37) and recordings seemed to stop earlier
  * with it (user, X5-1), so it is the cheapest one: grey, 4 per second.
  * With "Auto" or "Canon", Canon's last frame stays frozen, at no cost. */
+/* for MLVLIVE.LOG (T3-M55, x5 wide: nothing seen while recording): the
+ * preview's geometry at its first draw, the mean luma of its own image
+ * and of Canon's last buffer at the end */
+static int live_prev_geo[12];
+static int live_prev_luma_own = -1, live_prev_luma_canon = -1;
+
+static int live_prev_mean_luma(void * buf, int size)
+{
+    if (!buf || size <= 0)
+    {
+        return -1;
+    }
+    uint8_t * p = CACHEABLE(buf);
+    uint32_t sum = 0, n = 0;
+    for (int i = 1; i < size; i += 64)
+    {
+        sum += p[i];    /* UYVY: odd bytes are Y */
+        n++;
+    }
+    return n ? (int)(sum / n) : -1;
+}
+
 static void live_preview_task()
 {
     void * prev = NULL;
+    void * canon_last = NULL;
+    int geo_done = 0;
+    memset(live_prev_geo, 0, sizeof(live_prev_geo));
+    live_prev_luma_own = live_prev_luma_canon = -1;
     int same = 0, changed = 0, own_shown = 0;
 
     /* our own image, shown instead of Canon's while Canon keeps updating
@@ -3265,6 +3296,10 @@ static void live_preview_task()
         same = (shown == prev) ? same + 1 : 0;
         changed = (shown != prev) ? changed + 1 : 0;
         prev = shown;
+        if (shown && shown != own_shown_addr)
+        {
+            canon_last = shown;
+        }
 
         void * dst = NULL;
         if (!raw_rec_should_preview())
@@ -3312,6 +3347,22 @@ static void live_preview_task()
         /* the raw copy holds only the recorded area */
         raw_set_preview_rect(0, 0, res_x, res_y, 1);
         raw_force_aspect_ratio(0, 0);
+        if (!geo_done)
+        {
+            geo_done = 1;
+            live_prev_geo[0] = vram_lv.width;
+            live_prev_geo[1] = vram_lv.height;
+            live_prev_geo[2] = vram_lv.pitch;
+            live_prev_geo[3] = RAW2LV_X(0);
+            live_prev_geo[4] = RAW2LV_X(res_x);
+            live_prev_geo[5] = LV2RAW_Y(0);
+            live_prev_geo[6] = LV2RAW_Y(vram_lv.height - 1);
+            live_prev_geo[7] = raw_info.bits_per_pixel;
+            live_prev_geo[8] = (int) raw_info.buffer;
+            live_prev_geo[9] = (int) dst;
+            live_prev_geo[10] = lv_vram->width;
+            live_prev_geo[11] = lv_vram->height;
+        }
         raw_preview_fast_ex((void*)-1, dst, -1, -1,
             RAW_PREVIEW_GRAY_ULTRA_FAST);
         give_semaphore(settings_sem);
@@ -3339,6 +3390,9 @@ static void live_preview_task()
     {
         lossless_live_show(NULL);
     }
+    int vram_size = lv_vram->pitch * lv_vram->height;
+    live_prev_luma_own = live_prev_mean_luma(own, vram_size);
+    live_prev_luma_canon = live_prev_mean_luma(canon_last, vram_size);
     live_prev_running = 0;
 }
 
@@ -3446,6 +3500,18 @@ static void live_write_log()
             lossless_live_diag[0], lossless_live_diag[1], lossless_live_diag[2],
             lossless_live_diag[3], lossless_live_diag[4], lossless_live_diag[6],
             lossless_live_diag[7], lossless_live_diag[8]);
+        my_fprintf(f, "preview: vram %dx%d pitch %d (task saw %dx%d), raw x 0..%d -> lv x %d..%d, lv y 0..%d -> raw y %d..%d, raw %d bpp at %x, first draw into %x; mean Y own %d, Canon %d\n",
+            live_prev_geo[0], live_prev_geo[1], live_prev_geo[2],
+            live_prev_geo[10], live_prev_geo[11], res_x,
+            live_prev_geo[3], live_prev_geo[4], live_prev_geo[1] - 1,
+            live_prev_geo[5], live_prev_geo[6], live_prev_geo[7],
+            live_prev_geo[8], live_prev_geo[9],
+            live_prev_luma_own, live_prev_luma_canon);
+        my_fprintf(f, "memory: %d slots (%d usable) of %d KB\n",
+            total_slot_count, valid_slot_count, max_frame_size / 1024);
+        my_fprintf(f, "vsync: %d while recording, %d raw size stops (raw_info %dx%d, registers %dx%d), %d starts tried, %d without a slot\n",
+            live_vs_rec, live_vs_invalid, live_vs_raw_w, live_vs_raw_h,
+            live_vs_inv_w, live_vs_inv_h, live_vs_start, live_vs_noslot);
         FIO_CloseFile(f);
     }
 }
@@ -3470,10 +3536,15 @@ unsigned int FAST raw_rec_vsync_cbr(unsigned int unused)
     /* LIVE_LOSSLESS: once lossless.c has set Canon's raw window, the raw
      * size differs from raw_info on purpose; a LiveView mode change
      * shows as Canon writing its own window back */
+    live_vs_rec++;
     if (LIVE_LOSSLESS && live_state == 2
         ? !lossless_live_window_ok()
         : !raw_lv_settings_still_valid())
     {
+        live_vs_invalid++;
+        live_vs_raw_w = raw_info.width;
+        live_vs_raw_h = raw_info.height;
+        raw_lv_get_invalid_size(&live_vs_inv_w, &live_vs_inv_h);
         live_stop_window = (live_state == 2);
         raw_recording_state = RAW_FINISHING;
         return 0;
@@ -3487,7 +3558,9 @@ unsigned int FAST raw_rec_vsync_cbr(unsigned int unused)
          * Once running, lossless_live_vsync() above takes the slots. */
         if (live_state == 0)
         {
+            live_vs_start++;
             live_slot = start_frame();
+            live_vs_noslot += (live_slot < 0);
             if (live_slot >= 0)
             {
                 live_state = 1;
@@ -3916,6 +3989,8 @@ void init_vsync_vars()
     live_begin_err = live_frame_err = live_frame_err_size = 0;
     live_frame_err_n = -1;
     live_no_slot = live_edmac_busy = 0;
+    live_vs_rec = live_vs_invalid = live_vs_start = live_vs_noslot = 0;
+    live_vs_raw_w = live_vs_raw_h = live_vs_inv_w = live_vs_inv_h = 0;
 }
 
 static REQUIRES(RawRecTask) EXCLUDES(settings_sem)
@@ -4001,6 +4076,24 @@ void raw_video_rec_task(uint32_t card_index)
         if (!raw_update_params())
         {
             NotifyBox(5000, "Raw detect error");
+            /* T3-M50: raw.c's last messages, newest first */
+            FILE * lf = FIO_CreateFileOrAppend("ML/LOGS/MLVLIVE.LOG");
+            if (lf)
+            {
+                int iw = 0, ih = 0;
+                raw_lv_get_invalid_size(&iw, &ih);
+                my_fprintf(lf, "raw detect error: raw_info %dx%d, zoom %d, last invalid size %dx%d; raw.c said:\n",
+                    raw_info.width, raw_info.height, lv_dispsize, iw, ih);
+                for (int i = 0; i < 8; i++)
+                {
+                    const char * m = raw_get_debug_msg(i);
+                    if (m)
+                    {
+                        my_fprintf(lf, "  %s%s", m, strchr(m, '\n') ? "" : "\n");
+                    }
+                }
+                FIO_CloseFile(lf);
+            }
             goto cleanup;
         }
 
