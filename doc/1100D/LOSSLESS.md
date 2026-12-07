@@ -447,3 +447,5 @@ the table to replace.
   Preview "Real-time" 0 in 1625 frames, "Framing" 4 and 3 in about
   1400 (Exact OFF too); each logged one during a draw; always 304
   pixels lost, rows 73-133.  Which draws do it is not known.
+  T3-M58 (sheet): the preview drawn in slices, only in the blank lines
+  between frames (stops 2.5 ms before the next frame's window).
