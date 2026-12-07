@@ -459,3 +459,8 @@ the table to replace.
   preview in either x5 mode.  After a restart (following a stop on "no
   free slot"), every frame of 4 clips pure white (1023), every other
   frame recorded, in both x5 modes; the raw copy was fine.  Open.
+  T3-M60 (sheet): is Canon's striped x5 picture while recording caused
+  by our cropped raw window (narrower than its display block) or by the
+  encoder's PREPRO port?  x5 at movie FPS recorded with Canon's whole
+  frame (2232 x 764, window untouched) against cropped; Canon's shown
+  buffer measured.
