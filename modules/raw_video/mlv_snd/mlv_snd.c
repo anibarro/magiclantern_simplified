@@ -521,9 +521,6 @@ static void mlv_snd_cbr_started(uint32_t event, void *ctx, mlv_hdr_t *hdr)
         return;
     }
     
-    /* "delaying audio" in the video timeline means to skip video frames */
-    mlv_rec_skip_frames(mlv_snd_vsync_delay);
-    
     /* fetch buffers to start recording */
     uint32_t msgs = 0;
     msg_queue_count(mlv_snd_buffers_empty, &msgs);
@@ -552,6 +549,12 @@ static void mlv_snd_cbr_started(uint32_t event, void *ctx, mlv_hdr_t *hdr)
         beep();
         return;
     }
+
+    /* "delaying audio" in the video timeline means to skip video frames;
+     * only once audio has its buffers: this callback runs again at each
+     * frame until the recorder takes one, so a skip before the checks
+     * above made it skip every frame when they failed (1100D, T3-M50) */
+    mlv_rec_skip_frames(mlv_snd_vsync_delay);
 
     audio_configure(1);
     StartASIFDMAADC(mlv_snd_current_buffer->data, mlv_snd_current_buffer->length, mlv_snd_next_buffer->data, mlv_snd_next_buffer->length, mlv_snd_asif_in_cbr, 0);
