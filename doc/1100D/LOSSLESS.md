@@ -413,3 +413,6 @@ the table to replace.
   next: Canon's x5 frame size in PREPRO cuts the encoder's input.
   T3-M52 (sheet): Canon's x5 PREPRO list given the wide columns
   (crop_rec, engio_write hook).
+  T3-M52: wide frames whole at 25 and 29.97 fps; at 25 fps (3128 set) a
+  dash at pixels 3072-3127 of every 3128 of the stream: a PREPRO block
+  holds 3072 pixels per line.  T3-M53 (sheet): width capped at 3072.
