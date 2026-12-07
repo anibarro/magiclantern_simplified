@@ -426,3 +426,6 @@ the table to replace.
   for raw.c's 4 MB wide buffer and reallocates after a failed start;
   mlv_snd stops at once when audio never started; preview and CMOS[4]
   diagnostics.
+  T3-M55: wide starts at the first press, sound in every clip, ML's
+  grey preview seen while recording wide.  Wide frame 288 rows higher
+  than x5 at movie FPS with the same CMOS[4] (open); frame-0 gap open.
