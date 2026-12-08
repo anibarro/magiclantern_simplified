@@ -517,3 +517,7 @@ the table to replace.
   bands); the clip's frames then hold 720 picture rows and 44 empty
   ones.  T3-M68 (sheet): each frame's header set to 716 rows (lj92
   decodes exactly those), 2 x 30 s.
+  T3-M68: both 30 s clips live in colour (user), 2160 x 716, every
+  frame's header set, picture from the first row, no gaps: x5 at movie
+  FPS at 25 fps records only picture rows with Canon's view.  The unread
+  rows cost about 5.5 % of each frame.
