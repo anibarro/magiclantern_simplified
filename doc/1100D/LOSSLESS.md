@@ -504,3 +504,7 @@ the table to replace.
   turn pink while recording; the second chain alone freezes the 1x
   display.  Left for 1x: x5's whole display input (second chain plus
   the 8510 block) set up for 1x.
+  User: clip with picture rows only, and Canon's view.  T3-M66 (sheet):
+  x5's sensor has no rows past Canon's 766, so Canon's raw window keeps
+  its line count but moves down to the first recorded line (empty lines
+  at the bottom) and the encoder takes only the recorded rows.
