@@ -508,3 +508,7 @@ the table to replace.
   x5's sensor has no rows past Canon's 766, so Canon's raw window keeps
   its line count but moves down to the first recorded line (empty lines
   at the bottom) and the encoder takes only the recorded rows.
+  T3-M66: frozen in all three: the sensor stream ends at Canon's last
+  line, so the moved window was 720 lines.  T3-M67 (sheet): the stream
+  48 lines taller first (T3-M45's ADTG / HEAD values, with which Canon's
+  x5 display ran), then the window moved into it.
