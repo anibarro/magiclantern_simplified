@@ -497,3 +497,6 @@ the table to replace.
   the encoder changes only RABBIT, C0F26900 and the stop of Canon's
   statistics output: the 1x one-column shift is the shared hardware.
   x5 at movie FPS cropped colour view confirmed (second run).
+  User: keep looking for a 1x way.  T3-M65 (sheet): Canon's 1x display
+  input selector (C0F110C4, x5 uses 0xA) swept with and without PREPRO's
+  second chain, idle and recording; colour and motion measured.
