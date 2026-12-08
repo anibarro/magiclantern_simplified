@@ -521,3 +521,6 @@ the table to replace.
   frame's header set, picture from the first row, no gaps: x5 at movie
   FPS at 25 fps records only picture rows with Canon's view.  The unread
   rows cost about 5.5 % of each frame.
+  User: build it.  T3-M69 (sheet): product build, diagnostics and the
+  runner removed; x5 at movie FPS sets this up by itself; clips at 25
+  and 29.97 fps, and x5 wide's black screen, by hand.
