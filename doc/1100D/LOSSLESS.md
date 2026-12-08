@@ -512,3 +512,8 @@ the table to replace.
   line, so the moved window was 720 lines.  T3-M67 (sheet): the stream
   48 lines taller first (T3-M45's ADTG / HEAD values, with which Canon's
   x5 display ran), then the window moved into it.
+  T3-M67: with the taller stream and the moved window Canon's x5 colour
+  view runs, if the encoder takes all 764 window rows (716: frozen pink
+  bands); the clip's frames then hold 720 picture rows and 44 empty
+  ones.  T3-M68 (sheet): each frame's header set to 716 rows (lj92
+  decodes exactly those), 2 x 30 s.
