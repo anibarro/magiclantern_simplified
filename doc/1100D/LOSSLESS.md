@@ -493,3 +493,7 @@ the table to replace.
   T3-M64 (sheet): automatic: Canon's register shadow before / while
   encoding, and a sweep of candidate colour-phase registers measured
   from Canon's picture, idle and while recording.
+  T3-M64: no candidate register sets the 1x display's phase; starting
+  the encoder changes only RABBIT, C0F26900 and the stop of Canon's
+  statistics output: the 1x one-column shift is the shared hardware.
+  x5 at movie FPS cropped colour view confirmed (second run).
