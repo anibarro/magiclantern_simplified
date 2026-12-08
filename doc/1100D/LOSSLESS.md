@@ -500,3 +500,7 @@ the table to replace.
   User: keep looking for a 1x way.  T3-M65 (sheet): Canon's 1x display
   input selector (C0F110C4, x5 uses 0xA) swept with and without PREPRO's
   second chain, idle and recording; colour and motion measured.
+  T3-M65: only selector inputs 1 (Canon's) and 3 move in 1x, and both
+  turn pink while recording; the second chain alone freezes the 1x
+  display.  Left for 1x: x5's whole display input (second chain plus
+  the 8510 block) set up for 1x.
