@@ -43,6 +43,9 @@ extern uint32_t lossless_live_show_count;
  * tables (96 bytes, or NULL for Canon's) for the next lossless_live_begin */
 extern int lossless_d4_mode;
 extern const uint8_t * lossless_live_huffman;
+/* 1100D, T3-M66: raw window lines for the next lossless_live_begin, 0:
+ * the encoded height (lossless.c) */
+extern int lossless_live_win_lines;
 /* first JPCORE error code of the last run (lossless.c), 0 if none */
 extern uint32_t lossless_live_err_code;
 

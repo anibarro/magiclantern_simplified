@@ -912,6 +912,18 @@ static uint32_t d4_win_canon[2];
 static uint32_t d4_win_ours[2];
 static volatile int d4_win_on = 0;
 
+/* 1100D: the raw window's line count for the next lossless_live_begin,
+ * or 0 for the encoded height.  Canon's display stops when the window
+ * has fewer lines than Canon's own (T3-M61), and the sensor's x5 mode has
+ * no rows beyond Canon's 766 (T3-M46), whose top ~46 are border.  So
+ * mlv_lite's x5 view keeps Canon's line count and starts the window at
+ * the first recorded line; crop_rec's taller stream gives the lines past
+ * the sensor's rows (empty).  The window may end up to 64 lines past
+ * Canon's frame; the stream must reach that far, or the window ends
+ * with it (T3-M66).  The encoder must then take all the window's rows,
+ * or Canon's display stops too (T3-M67). */
+int lossless_live_win_lines = 0;
+
 /* Canon's evfReadOutDoneInterrupt (FF0F89E8, EvfState input 5 in state 5)
  * shifts a 1 into ctx + 0x28 for each frame with an engine error (VRAM
  * path check FF26B23C fails: "[PATH] Path Incomplete") and asserts at 32
@@ -1005,12 +1017,14 @@ static int d4_set_window(int x, int y, int width, int height)
     uint32_t b = shamem_read(0xC0F06088);
     int full_w = ((b & 0xFFFF) - (a & 0xFFFF)) * 2;
     int full_h = (b >> 16) - (a >> 16);
-    if (x == 0 && y == 0 && width == full_w && (height == full_h || height == (full_h & ~1)))
+    int win_h = lossless_live_win_lines ? lossless_live_win_lines : height;
+    int max_h = lossless_live_win_lines ? full_h + 64 : full_h;
+    if (x == 0 && y == 0 && width == full_w && (win_h == full_h || win_h == (full_h & ~1)))
     {
         return 0;
     }
     if ((x | y | height) & 1 || (width & 7) || x < 0 || y < 0
-        || x + width > full_w || y + height > full_h)
+        || x + width > full_w || win_h < height || y + win_h > max_h)
     {
         return -1;
     }
@@ -1019,7 +1033,7 @@ static int d4_set_window(int x, int y, int width, int height)
     uint32_t line0 = (a >> 16) + y;
     uint32_t col0 = (a & 0xFFFF) + x / 2;
     d4_win_ours[0] = (line0 << 16) | col0;
-    d4_win_ours[1] = ((line0 + height) << 16) | (col0 + width / 2);
+    d4_win_ours[1] = ((line0 + win_h) << 16) | (col0 + width / 2);
     d4_win_on = 1;
     EngDrvOut(0xC0F06084, d4_win_ours[0]);
     EngDrvOut(0xC0F06088, d4_win_ours[1]);

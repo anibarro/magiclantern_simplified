@@ -1489,6 +1489,23 @@ static void FAST engio_write_hook(uint32_t* regs, uint32_t* stack, uint32_t pc)
 #define X5_PS_OFF       1065            /* 8173 / 8179, before NRZI */
 #define X5_LOG          "ML/LOGS/CROP_REC.LOG"
 #define X5_PREPRO_MAX_W 3072            /* PREPRO's line limit (T3-M52) */
+/* x5 at movie FPS: the sensor stream X5_TALL_N lines taller than
+ * Canon's, Canon's raw window left as it is, so that mlv_lite's lossless
+ * recording can move the window down past the 46 border rows and keep
+ * Canon's display running (mlv_lite, LIVE_X5_TALL; T3-M67, T3-M68).  The
+ * taller stream (T3-M45, lltest's sl_adtg_hook): the
+ * timing generator's last line (DFE 88C6 / 88CE plain, ADTG 82B6 NRZI)
+ * and power save ON (8172 / 8178, NRZI) in Canon's x5 list, and the
+ * HEAD3 / HEAD4 timers (C0F0713C / C0F07150, applied with C0F07008 = 1);
+ * Canon's x5 values from T3-M44 / T3-M45.  T3-M45: 957 and 1149 lines
+ * ran, the lines past the sensor's 766 rows white, Canon's display
+ * running (13 and 20 Evf errors in its phases).  48 lines: the 46
+ * border rows the window moves past, plus 2. */
+#define X5_LAST         765
+#define X5_PS_ON        768
+#define X5_HEAD3        0x2DC
+#define X5_HEAD4        0x2FE
+#define X5_TALL_N       48
 
 struct x5_timing
 {
@@ -1505,6 +1522,7 @@ static volatile uint32_t x5_cmos3_seen = 0, x5_cmos4_seen = 0;
 static volatile int x5_timer_writes = 0;
 static volatile int x5_b_writes = 0;
 static volatile int x5_window_writes = 0;
+static volatile int x5_head_writes = 0;     /* T3-M67 */
 static volatile int x5_prepro_lists = 0;    /* Canon's x5 lists patched */
 static volatile int x5_shutter_writes = 0;  /* 805F / 8061 converted */
 static volatile int x5_shutter_canon = 0, x5_shutter_new = 0;   /* last, in lines */
@@ -1621,6 +1639,7 @@ static void x5_adtg_hook(uint32_t* regs, uint32_t* stack, uint32_t pc)
     uint32_t off_canon = nrzi_encode(X5_PS_OFF);
     uint32_t off_new = nrzi_encode(b - 48000 / t.timer_a - 1);
     uint32_t dfe_new = X5_DFE_END + (t.width - X5_W) / 2;
+    int tall = (crop_preset == CROP_PRESET_1100D_X5_FPS);
     int changed = 0;
     for (int i = 0; i < n + 2; i++)
     {
@@ -1633,6 +1652,18 @@ static void x5_adtg_hook(uint32_t* regs, uint32_t* stack, uint32_t pc)
         else if (i < n && (reg == 0x8173 || reg == 0x8179) && val == off_canon)
         {
             w = (reg << 16) | off_new;
+        }
+        else if (i < n && tall && (reg == 0x88C6 || reg == 0x88CE) && val == X5_LAST)
+        {
+            w = (reg << 16) | (X5_LAST + X5_TALL_N);
+        }
+        else if (i < n && tall && reg == 0x82B6 && val == nrzi_encode(X5_LAST))
+        {
+            w = (reg << 16) | nrzi_encode(X5_LAST + X5_TALL_N);
+        }
+        else if (i < n && tall && (reg == 0x8172 || reg == 0x8178) && val == nrzi_encode(X5_PS_ON))
+        {
+            w = (reg << 16) | nrzi_encode(X5_PS_ON + X5_TALL_N);
         }
         else if (i < n && (reg == 0x805F || reg == 0x8061))
         {
@@ -1877,6 +1908,18 @@ static unsigned int x5_vsync_cbr(unsigned int unused)
         changed = 1;
     }
 
+    /* HEAD3 / HEAD4 for the taller stream, while they are Canon's x5
+     * values (Canon writes them again on entering x5) */
+    if (crop_preset == CROP_PRESET_1100D_X5_FPS
+        && shamem_read(0xC0F0713C) == X5_HEAD3
+        && shamem_read(0xC0F07150) == X5_HEAD4)
+    {
+        EngDrvOut(0xC0F0713C, X5_HEAD3 + X5_TALL_N);
+        EngDrvOut(0xC0F07150, X5_HEAD4 + X5_TALL_N);
+        EngDrvOut(0xC0F07008, 1);
+        x5_head_writes++;
+    }
+
     /* applies the C0F06 block (Canon's lists, ML's FPS override);
      * T3-M49: written at every frame, recordings stalled (suspect) */
     if (changed)
@@ -2000,7 +2043,8 @@ static void x5_log_poll()
             "timer A writes %d window writes %d foreign %d; evf %x; "
             "raw buffer %x (Canon's %x); VDFrame %d, shutter %d writes, %d -> %d lines; "
             "prepro %d, %d lists; "
-            "80B0 %x 8188 %x 8194 %x 8198 %x 8548 %x 8518 %x\n",
+            "80B0 %x 8188 %x 8194 %x 8198 %x 8548 %x 8518 %x; "
+            "HEAD writes %d, 713C %x 7150 %x\n",
             x5_exact, x5_b_writes,
             t.timer_a, x5_b_lo, x5_b_lo + 1, x5_b_lo_n, x5_b_hi_n, t.width,
             n, dt, x5_adtg_changes, x5_cmos3_seen, x5_cmos4_seen, x5_timer_writes, x5_window_writes, x5_foreign,
@@ -2009,7 +2053,8 @@ static void x5_log_poll()
             x5_prepro, x5_prepro_lists,
             shamem_read(0xC0F080B0), shamem_read(0xC0F08188),
             shamem_read(0xC0F08194), shamem_read(0xC0F08198),
-            shamem_read(0xC0F08548), shamem_read(0xC0F08518));
+            shamem_read(0xC0F08548), shamem_read(0xC0F08518),
+            x5_head_writes, shamem_read(0xC0F0713C), shamem_read(0xC0F07150));
         logged = 1;
     }
     was_on = on;

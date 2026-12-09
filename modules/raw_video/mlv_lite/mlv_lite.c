@@ -217,6 +217,42 @@ static int live_vs_rec = 0, live_vs_invalid = 0, live_vs_start = 0, live_vs_nosl
 static int live_vs_raw_w = 0, live_vs_raw_h = 0, live_vs_inv_w = 0, live_vs_inv_h = 0;
 extern uint32_t lossless_live_diag[9];
 
+/* 1100D, x5 at movie FPS: Canon's colour LiveView while recording, and a
+ * clip of picture rows only (T3-M60..T3-M68, doc/1100D/LOSSLESS.md).
+ * Canon's x5 display stops (frozen, one Evf error a frame) when the raw
+ * window has fewer lines than Canon's 765 (T3-M61), or when the encoder
+ * stops taking lines before the window's end (T3-M67): the two share
+ * PREPRO's output.  It takes shorter lines if its block (C0F08518, last
+ * line << 16 | last column) is told the length (T3-M62).  The sensor's
+ * x5 mode has no rows past Canon's (T3-M46), and its top 46 are border.
+ * So crop_rec makes the stream LIVE_X5_TALL lines taller ("x5 at movie
+ * FPS"; the lines past the sensor's rows are empty, white), and here:
+ * - the window keeps Canon's line count but starts at the first recorded
+ *   line (skip_y), columns cropped (lossless_live_win_lines);
+ * - the display block is given the recorded width;
+ * - the encoder takes all the window's rows, and each frame's lossless
+ *   JPEG header gets the recorded height (live_sof_patch): decoders read
+ *   only those rows; the others' bytes stay in the frame, unread (about
+ *   5.5 % of it, T3-M68).
+ * crop_rec's taller stream is recognised by its HEAD3 / HEAD4 timers
+ * (C0F0713C / C0F07150: Canon's x5 0x2DC / 0x2FE, + LIVE_X5_TALL). */
+#define LIVE_X5_TALL        48
+#define LIVE_X5_DISP_SIZE   0x02FD08B7      /* Canon's x5 display block: 766 x 2232 */
+static int live_x5_view_on = 0;
+static uint32_t live_disp_saved = 0, live_disp_set = 0;
+/* encoded height, recorded height; frames whose header was set, not found */
+static int live_sof_from = 0, live_sof_to = 0;
+static volatile int live_sof_patched = 0, live_sof_missed = 0;
+
+/* Before live_begin, while raw_info is Canon's x5 frame */
+static int live_x5_view_ready()
+{
+    return LIVE_LOSSLESS && lv_dispsize == 5 && raw_info.width == 2232
+        && shamem_read(0xC0F0713C) == 0x2DC + LIVE_X5_TALL
+        && shamem_read(0xC0F07150) == 0x2FE + LIVE_X5_TALL
+        && shamem_read(0xC0F08518) == LIVE_X5_DISP_SIZE;
+}
+
 /* container BPP (variable for uncompressed, always 14 for lossless JPEG) */
 static const int bpp_container[] = { 14, 12, 10, 14, 14, 14, 14, 14, 14 };
 
@@ -758,6 +794,13 @@ void update_cropping_offsets()
          * window is set once per clip): no panning */
         skip_x = (left_margin + (max_res_x - res_x) / 2) & ~1;
         skip_y = (top_margin + (max_res_y - res_y) / 2) & ~1;
+        if (live_x5_view_ready())
+        {
+            /* the moved window must end inside the taller stream: a
+             * shorter frame sits at the top of the picture, not centred
+             * (with the full height, 716, skip_y is 46 anyway) */
+            skip_y = MIN(skip_y, LIVE_X5_TALL);
+        }
         refresh_cropmarks();
         return;
     }
@@ -2994,6 +3037,14 @@ static void compress_task()
             {
                 /* the frame in progress, if any, is dropped */
                 int frames = lossless_live_end();
+                if (live_disp_saved)
+                {
+                    /* Canon's display block back, in Canon's order */
+                    EngDrvOut(0xC0F08510, 0x80000000);
+                    EngDrvOut(0xC0F08518, live_disp_saved);
+                    EngDrvOut(0xC0F08510, 1);
+                    live_disp_saved = 0;
+                }
                 /* lossless.c is shared (silent, lltest): back to 14-bit */
                 lossless_d4_mode = 0xE08;
                 lossless_live_huffman = NULL;
@@ -3270,6 +3321,38 @@ void live_finish_slot(int slot, int size, int err)
     }
 }
 
+/* x5 view (above): the encoder took live_sof_from rows, the clip has
+ * live_sof_to.  A lossless JPEG decoder reads as many rows as the frame
+ * header (SOF3: FF C3, length, precision, height, width) says and stops
+ * there (lj92, which mlv_dump and MLV App use: a T3-M67 frame set to 716
+ * of its 764 rows decoded to exactly the first 716).  Canon's header
+ * has SOF3 at byte 70.  Through the uncached alias: the encoder wrote it
+ * by DMA, the card write reads it by DMA.  Vsync callback: no waits. */
+static void live_sof_patch(void * frame, int size)
+{
+    if (!live_sof_from || live_sof_from == live_sof_to)
+    {
+        return;
+    }
+    uint8_t * p = (uint8_t *) UNCACHEABLE(frame);
+    for (int i = 0; i + 9 <= MIN(size, 512); i++)
+    {
+        if (p[i] == 0xFF && p[i + 1] == 0xC3)
+        {
+            int h = (p[i + 5] << 8) | p[i + 6];
+            if (h != live_sof_from)
+            {
+                break;
+            }
+            p[i + 5] = live_sof_to >> 8;
+            p[i + 6] = live_sof_to & 0xFF;
+            live_sof_patched++;
+            return;
+        }
+    }
+    live_sof_missed++;
+}
+
 /* LIVE_LOSSLESS frame callback (lossless.h): called by
  * lossless_live_vsync() from our vsync callback at each frame start,
  * with the frame just done (or NULL when idle); returns the buffer for
@@ -3298,6 +3381,10 @@ void * live_frame_cbr(void * done, int size, int err)
         }
         else
         {
+            if (!err && size > 0)
+            {
+                live_sof_patch(done, size);
+            }
             live_finish_slot(live_slot, size, err);
         }
     }
@@ -3363,6 +3450,26 @@ static void live_preview_task()
         ? CACHEABLE(fullsize_buffers[0]) : NULL;
     /* the display gets the uncached address, as Canon gives its own */
     void * own_shown_addr = own ? UNCACHEABLE(own) : NULL;
+
+    /* x5 wide (crop_rec): Canon's display cannot show the wider lines
+     * (pink stripes, T3-M48), and drawing a preview costs the encoder
+     * pixels (T3-M57).  A black image instead, drawn once (T3-M61). */
+    if (own && live_raw_full.width > 2232)
+    {
+        memset(own, 0, lv_vram->pitch * lv_vram->height);
+        sync_caches();
+        int shown_ok = (lossless_live_show(own_shown_addr) == 0);
+        while (live_raw_cropped)
+        {
+            msleep(100);
+        }
+        if (shown_ok)
+        {
+            lossless_live_show(NULL);
+        }
+        live_prev_running = 0;
+        return;
+    }
 
     while (live_raw_cropped)
     {
@@ -3486,10 +3593,31 @@ static void live_begin()
     live_state = 2;
     lossless_d4_mode = live_mode();
     lossless_live_huffman = live_huffman();
-    int r = lossless_live_begin(skip_x, skip_y, res_x, res_y, out_ptr, max_frame_size - 0x1000,
+    /* x5 view (above): the window and the encoder get all of Canon's
+     * lines; enc_h > res_y fits the slot (res_y rows of 14-bit; the
+     * encoder writes 764 rows at 10-12 bits) */
+    int enc_h = res_y;
+    live_sof_from = live_sof_to = 0;
+    live_sof_patched = live_sof_missed = 0;
+    live_disp_saved = live_disp_set = 0;
+    live_x5_view_on = live_x5_view_ready() && skip_y <= LIVE_X5_TALL;
+    if (live_x5_view_on)
+    {
+        uint32_t a = shamem_read(0xC0F06084);
+        uint32_t b = shamem_read(0xC0F06088);
+        int lines = (int) (b >> 16) - (int) (a >> 16);
+        enc_h = lines & ~1;
+        lossless_live_win_lines = lines;
+        live_sof_from = enc_h;
+        live_sof_to = res_y;
+    }
+    int r = lossless_live_begin(skip_x, skip_y, res_x, enc_h, out_ptr, max_frame_size - 0x1000,
         fullsize_buffers[1], live_frame_cbr);
+    lossless_live_win_lines = 0;
     if (r < 0)
     {
+        live_x5_view_on = 0;
+        live_sof_from = 0;
         printf("Lossless start error %d\n", r);
         live_begin_err = r;
         lossless_d4_mode = 0xE08;
@@ -3505,6 +3633,18 @@ static void live_begin()
      * Canon's registers every frame): describe it for the preview.
      * The clip's RAWI was written from the full frame before. */
     live_raw_full = raw_info;
+
+    /* x5 view: the display block's line length, in Canon's order (block
+     * stopped, set, started); Canon's height kept */
+    if (live_x5_view_on)
+    {
+        live_disp_saved = LIVE_X5_DISP_SIZE;
+        live_disp_set = (LIVE_X5_DISP_SIZE & 0xFFFF0000) | (uint32_t) (res_x - 1);
+        EngDrvOut(0xC0F08510, 0x80000000);
+        EngDrvOut(0xC0F08518, live_disp_set);
+        EngDrvOut(0xC0F08510, 1);
+    }
+
     raw_info.width = res_x;
     raw_info.height = res_y;
     raw_info.pitch = res_x * 14 / 8;
@@ -3515,7 +3655,10 @@ static void live_begin()
     raw_info.active_area.y2 = res_y;
     live_raw_cropped = 1;
 
-    if (PREVIEW_ML || PREVIEW_HACKED)
+    /* x5 view: Canon's own picture, no ML preview; x5 wide: a black
+     * image (live_preview_task) */
+    if (((PREVIEW_ML || PREVIEW_HACKED) && !live_x5_view_on)
+        || live_raw_full.width > 2232)
     {
         live_prev_running = 1;
         if (task_create("live_prev_task", 0x1c, 0x2000, live_preview_task, (void*)0) & 1)
@@ -3581,6 +3724,9 @@ static void live_write_log()
             live_prev_geo[5], live_prev_geo[6], live_prev_geo[7],
             live_prev_geo[8], live_prev_geo[9],
             live_prev_luma_own, live_prev_luma_canon);
+        my_fprintf(f, "x5 view: %d, display block %x -> %x, rows %d -> %d, headers set %d, not found %d\n",
+            live_x5_view_on, live_disp_saved, live_disp_set,
+            live_sof_from, live_sof_to, live_sof_patched, live_sof_missed);
         my_fprintf(f, "memory: %d slots (%d usable) of %d KB\n",
             total_slot_count, valid_slot_count, max_frame_size / 1024);
         my_fprintf(f, "vsync: %d while recording, %d raw size stops (raw_info %dx%d, registers %dx%d), %d starts tried, %d without a slot\n",
