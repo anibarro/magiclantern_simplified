@@ -239,6 +239,12 @@ extern uint32_t lossless_live_diag[9];
 #define LIVE_X5_TALL        48
 #define LIVE_X5_DISP_SIZE   0x02FD08B7      /* Canon's x5 display block: 766 x 2232 */
 static int live_x5_view_on = 0;
+/* ML's LV raw copy is paused while recording with the x5 view
+ * (raw_lv_pause_copy): nothing reads it there, and its memory traffic
+ * (87 MB/s at 29.97) made the encoder's input lose pixels now and then:
+ * at 29.97, 9 broken frames in 5419 with the copy, none in 5442
+ * without (T3-M70). */
+static int live_copy_paused = 0;
 static uint32_t live_disp_saved = 0, live_disp_set = 0;
 /* encoded height, recorded height; frames whose header was set, not found */
 static int live_sof_from = 0, live_sof_to = 0;
@@ -3045,6 +3051,10 @@ static void compress_task()
                     EngDrvOut(0xC0F08510, 1);
                     live_disp_saved = 0;
                 }
+                if (live_copy_paused)
+                {
+                    raw_lv_pause_copy(0);
+                }
                 /* lossless.c is shared (silent, lltest): back to 14-bit */
                 lossless_d4_mode = 0xE08;
                 lossless_live_huffman = NULL;
@@ -3600,6 +3610,7 @@ static void live_begin()
     live_sof_from = live_sof_to = 0;
     live_sof_patched = live_sof_missed = 0;
     live_disp_saved = live_disp_set = 0;
+    live_copy_paused = 0;
     live_x5_view_on = live_x5_view_ready() && skip_y <= LIVE_X5_TALL;
     if (live_x5_view_on)
     {
@@ -3643,6 +3654,8 @@ static void live_begin()
         EngDrvOut(0xC0F08510, 0x80000000);
         EngDrvOut(0xC0F08518, live_disp_set);
         EngDrvOut(0xC0F08510, 1);
+        raw_lv_pause_copy(1);
+        live_copy_paused = 1;
     }
 
     raw_info.width = res_x;
@@ -3724,8 +3737,8 @@ static void live_write_log()
             live_prev_geo[5], live_prev_geo[6], live_prev_geo[7],
             live_prev_geo[8], live_prev_geo[9],
             live_prev_luma_own, live_prev_luma_canon);
-        my_fprintf(f, "x5 view: %d, display block %x -> %x, rows %d -> %d, headers set %d, not found %d\n",
-            live_x5_view_on, live_disp_saved, live_disp_set,
+        my_fprintf(f, "x5 view: %d, raw copy paused %d, display block %x, rows %d -> %d, headers set %d, not found %d\n",
+            live_x5_view_on, live_copy_paused, live_disp_set,
             live_sof_from, live_sof_to, live_sof_patched, live_sof_missed);
         my_fprintf(f, "memory: %d slots (%d usable) of %d KB\n",
             total_slot_count, valid_slot_count, max_frame_size / 1024);

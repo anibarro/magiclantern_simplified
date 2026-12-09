@@ -2174,6 +2174,19 @@ static void* redirected_raw_buffer = 0;
 #endif
 
 /* to be called from vsync hooks */
+/* Used by mlv_lite's lossless recording on the 1100D in x5 at movie
+ * FPS, which does not read the copy (the encoder takes the sensor stream
+ * itself, Canon's display shows the picture): the copy is 87 MB/s of
+ * memory writes at 29.97 fps (2160 x 765, 14-bit), and with it the
+ * encoder's input lost pixels in 9 frames of 5419, without it in none of
+ * 5442 (T3-M70); see raw.h */
+static volatile int raw_lv_copy_paused = 0;
+
+void raw_lv_pause_copy(int pause)
+{
+    raw_lv_copy_paused = pause;
+}
+
 void FAST raw_lv_redirect_edmac(void* ptr)
 {
     #ifdef CONFIG_EDMAC_RAW_SLURP
@@ -2209,7 +2222,7 @@ void FAST raw_lv_vsync()
         if (ok)
         {
             int pitch = width * raw_info.bits_per_pixel / 8;
-            if (raw_lv_buffer_size >= pitch * height)
+            if (raw_lv_buffer_size >= pitch * height && !raw_lv_copy_paused)
             {
                 edmac_raw_slurp(CACHEABLE(buf), pitch, height);
             }

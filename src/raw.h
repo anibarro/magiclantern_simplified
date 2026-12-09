@@ -151,6 +151,11 @@ int raw_lv_enabled();
 /* redirect the LV RAW EDMAC in order to write the raw data at "ptr" */
 void raw_lv_redirect_edmac(void* ptr);
 
+/* 1: no LV raw copy from the next frame on (raw_info and the buffer keep
+ * the last one), 0: copy again.  For a caller that does not read the
+ * copy and wants the memory bandwidth (1100D lossless recording). */
+void raw_lv_pause_copy(int pause);
+
 /* cut the right part of the LV raw image (makes buffer smaller); may reduce DMA load */
 /* returns the value actually used (or 0 if it doesn't work) */
 int raw_lv_shave_right(int offset);
