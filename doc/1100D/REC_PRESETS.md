@@ -110,6 +110,18 @@ them (M09-1510, 1511), as were 14-bit and 12-bit lossless 1424x950 at
   1323, M09-1453..1455).  At 25 fps, uncompressed then lossless without
   a crash was fine (M09-1445..1447).  So the crash is the cause, not
   mixing formats; listing 1424x948 at 25 fps only avoids it.
-- **x5 wide**: garbage at 25 fps in T3-M71, not starting at 29.97.
+- **x5 wide fails with a short shutter, not by frame rate.**  crop_rec's
+  log gives the exposure in lines (Canon's -> rescaled for the longer
+  line).  Good: T3-M69 25 fps "669 -> 457" (20 ms, 1/50 s); T3-M57..59
+  29.97 "369 -> 302" (11 ms).  Bad: T3-M71 25 fps "119 -> 81" and the
+  29.97 failures "119 -> 97" (both 3.5 ms, about 1/280 s).  The
+  2160-wide x5 mode (timer A 956) is fine at 119 lines (M09-1448), so
+  only the wide timing (timer A 1400 / 1168) is hit.  The fault is in
+  the sensor readout, not the recording: raw.c's own copy fails its
+  black check (29.97) or reads black 54 instead of 127 (25 fps), and
+  M09-1449 is the same fixed pattern in every frame (rows 0-180 near
+  black, 190-640 at 10-15, below black, the rest 265), no picture.
+  Which readout setting goes wrong at short exposures is not known;
+  the shutter threshold lies between 3.5 and 11 ms.
 - mlv_lite's fine width step (`raw.res_x_fine`) has no menu entry; the
   module cannot reset or see it.
