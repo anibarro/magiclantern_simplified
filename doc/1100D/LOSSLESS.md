@@ -531,3 +531,6 @@ the table to replace.
   T3-M70 (sheet): the 29.97 break as memory traffic?  ML's raw copy
   (87 MB/s at 29.97, unread with the x5 view) paused while recording
   (raw_lv_pause_copy), 3-minute clips with and without.
+  T3-M70: with ML's raw copy 9 broken frames in 5419 at 29.97, without
+  it none in 5442: the copy's memory traffic is the cause.  The copy is
+  paused while recording with the x5 view.
