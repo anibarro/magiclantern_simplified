@@ -524,3 +524,7 @@ the table to replace.
   User: build it.  T3-M69 (sheet): product build, diagnostics and the
   runner removed; x5 at movie FPS sets this up by itself; clips at 25
   and 29.97 fps, and x5 wide's black screen, by hand.
+  T3-M69: product build as expected (user): 25 and 29.97 fps with
+  Canon's view, 2160 x 716 picture rows; x5 wide black.  Code
+  committed.  Open: one broken frame (5376 pixels lost) in 937 at
+  29.97.
