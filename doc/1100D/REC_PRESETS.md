@@ -40,8 +40,8 @@ Movie menu:
 - **Apply** sets the chosen mode again; it reads "settings changed"
   when RAW video or Crop mode no longer match it.
 - If Canon's rate changes to one where the active mode does not work,
-  the module switches to that mode's fallback by itself (1424x948
-  uncompressed -> 1280x720 uncompressed).
+  the module switches to that mode's fallback by itself (1424x948 or
+  1424x800 uncompressed -> 1280x720 uncompressed).
 
 How it sets the other modules: the calls Lua's `menu.set` / `menu.get`
 use (`menu_set_value_from_script`, `menu_set_str_value_from_script`,
@@ -68,6 +68,7 @@ encoder drops the low bits itself), hence "10bit lossless".
 | 2160x716 / 10bit lossless | lossless, 2240, 16:9, Framing, Crop "x5 at movie FPS", Exact ON | listed: continuous (T3-M69, M09-1448) | listed: continuous (T3-M69, T3-M70) |
 | 1424x950 / 10bit lossless | lossless, 1600, 3:2, Framing, Crop OFF | listed: good (M09-1447) | listed: good (M09-1313..1315) |
 | 1424x948 / 10bit | 10-bit, 1600, 3:2, Real-time, Crop OFF | listed: 147 frames, 5.9 s (M09-1446) | **not listed**: Canon's Evf assert twice (M09-1316, M09-1452) |
+| 1424x800 / 10bit | 10-bit, 1600 (1424), 16:9, Real-time, Crop OFF | listed: 341 frames, no gaps, 35.6 MB/s (M09-1514, user: "works well") | **not listed**: 42.7 MB/s, not tried |
 | 1280x720 / 10bit | 10-bit, 1280, 16:9, Real-time, Crop OFF | listed: 150 frames (M09-1445) | listed: 374 and 85 frames (M09-1450, 1451) |
 
 Not listed: **x5 wide** (3056x716 at 25, 2536x716 at 29.97).  At 25 fps
@@ -94,6 +95,11 @@ still offers it.
   (`set_lv_zoom` refuses while `RECORDING`).  In an x5 mode it goes to
   x5, waits until the zoom is 5 (3 s at most) and 1 s more; mlv_lite
   then sees x5 and does not touch the zoom.
+
+After T3-M71 (T3-M71b, 15:08-15:13, `1100D_extras\T3-M71b\card`):
+1424x950 and 2160x716 lossless at 29.97 good again with no crash before
+them (M09-1510, 1511), as were 14-bit and 12-bit lossless 1424x950 at
+25 set by hand (M09-1512, 1513).
 
 ## Open problems (not shown to the user)
 
