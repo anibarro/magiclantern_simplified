@@ -528,3 +528,6 @@ the table to replace.
   Canon's view, 2160 x 716 picture rows; x5 wide black.  Code
   committed.  Open: one broken frame (5376 pixels lost) in 937 at
   29.97.
+  T3-M70 (sheet): the 29.97 break as memory traffic?  ML's raw copy
+  (87 MB/s at 29.97, unread with the x5 view) paused while recording
+  (raw_lv_pause_copy), 3-minute clips with and without.
