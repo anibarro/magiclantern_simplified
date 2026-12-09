@@ -23,7 +23,8 @@ Only active on the 1100D 1.0.5 (`is_camera`); elsewhere it adds nothing.
 Movie menu, **1100D recording**: shows the active setup, or "custom"
 with a warning when the settings were changed by hand.  Submenu:
 
-- **Setup**: one of the setups below, with a one-line description.
+- **Frame rate**: Canon's, read only.
+- **Setup**: one of the setups below, with its result at that rate.
 - **Apply**: sets them (when the menu closes), then the zoom.
 
 How it sets the other modules: the calls Lua's `menu.set` / `menu.get`
@@ -41,24 +42,32 @@ line reads indexes only (no `menu_sem`).
 | Movie > FPS override | "OFF" (crop_rec's x5 modes set the timers themselves; "Timers changed by something else") |
 | Movie > Crop mode | index (1100D list: OFF, x5 at movie FPS, x5 wide) |
 | Crop mode > Exact frame rate | 1 in x5 setups |
+| Crop mode > Wide frame size | "Encoder" (1, as in T3-M69) in the wide setup |
 
 ## The setups
 
-| setup | sets | expected | evidence |
+Named by the size they record, so no two share a name.  Each has a
+result per frame rate; the menu shows the one for Canon's current rate
+(`video_mode_fps`: Setup > Video system, PAL 25 / NTSC 29.97).  The
+module reads the rate, it does not change it.
+
+| setup | sets | 25 fps (PAL) | 29.97 fps (NTSC) |
 |---|---|---|---|
-| Live preview 720p | 10-bit uncompressed, 1280, 16:9, Preview Real-time, Crop OFF, 1x | real-time colour preview; 28.8 MB/s at 25 fps, 34.5 at 29.97 | 1x uncompressed recorded since T3-M10 / T3-M14 (card 36-37 MB/s with 8 MB chunks); this exact setup not checked for continuity or preview |
-| Live preview full | 10-bit uncompressed, 1600 (1424), 3:2, Real-time, 1x | whole 1x picture; 42 MB/s at 25 fps: seconds only | M09-1316 (2026-12-09, 37 frames, 1424x948) |
-| Lossless full | 11...8-bit lossless, 1600 (1424), 3:2, Framing, 1x | 1424x950 continuous; Canon's view pink while recording | M09-1313 / 1314 / 1315 (2026-12-09, 29.97 fps, good frames) |
-| Lossless 1:1 x5 | 11...8-bit lossless, 2240 (2160), 16:9 (716 rows), Framing, Crop "x5 at movie FPS", Exact ON | 2160x716 at 25 / 29.97, Canon's colour view | T3-M69, T3-M70 |
+| 1280x720 uncompressed | 10-bit, 1280, 16:9, Preview Real-time, Crop OFF | untested; 28.8 MB/s, card about 36 | untested; 34.5 MB/s; 8 s recorded (M09-1317) |
+| 1424x948 uncompressed | 10-bit, 1600 (1424), 3:2, Real-time, Crop OFF | untested; 42 MB/s: seconds | short clips: 37 frames (M09-1316), 50 MB/s |
+| 1424x950 lossless | 11...8-bit lossless, 1600, 3:2, Framing, Crop OFF | untested | tested OK (M09-1313..1315); Canon's view pink |
+| 2160x716 lossless x5 | lossless, 2240 (2160), 16:9, Framing, Crop "x5 at movie FPS", Exact ON | tested OK (T3-M69) | tested OK (T3-M69, T3-M70) |
+| 3056x716 lossless x5 (2536x716 at 29.97) | lossless, 3072, 16:9, Framing, Crop "x5 wide", Exact ON, Wide frame size "Encoder" | tested OK (T3-M69, M09-1227, black screen) | FAILS: every start, raw black check (2026-12-09) |
 
-Not offered: **x5 wide** (every record press failed on raw.c's black
-check on 2026-12-09, 29.97 fps; broken frames with ML's preview,
-T3-M56..M59).  If Crop mode is set to it by hand, the status line says
-"not working".
+**Apply** refuses a setup marked FAILS at the current rate and says to
+switch Video system.  x5 wide set by hand in crop_rec at 29.97 fps is
+flagged on the status line too; crop_rec's own menu is unchanged.
 
-25 or 29.97 fps is Canon's choice (Setup > Video system: PAL 25, NTSC
-30); every setup works in both as far as tested (the 1x ones only at
-29.97 so far).
+Menu (Movie > **1100D recording**): the value is the active setup (or
+"custom"), the right side Canon's frame rate.  Submenu: **Frame rate**
+(read only, with Canon's movie size; a warning outside 1280x720 or in
+Canon's movie crop, where nothing was tested), **Setup** (name, result
+at this rate on the right, note below), **Apply**.
 
 ## x5 zoom handling
 
@@ -109,8 +118,10 @@ One session, logs read by Claude from the card:
    1x; Canon's x5 picture and crop_rec's "x5 on" line in CROP_REC.LOG.
 3. **Record from x10** in the x5 setup: the clip is 2160x716, x5
    (MLVLIVE.LOG "x5 view: 1").
-4. **Record each 1x setup** 20 s at 25 fps (PAL), then at 29.97 (NTSC),
-   restarting the camera between uncompressed and lossless: frames and
-   continuity.
-5. **Hand change**: Data format changed after applying: status
+4. **Record each setup marked untested** 20 s at its rate, restarting
+   the camera between uncompressed and lossless: frames and continuity.
+5. **Frame rate line**: switch Video system PAL / NTSC; the menu's rate
+   and each setup's result follow; Apply refuses the wide setup at
+   29.97.
+6. **Hand change**: Data format changed after applying: status
    "custom".
