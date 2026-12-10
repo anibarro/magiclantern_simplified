@@ -135,3 +135,35 @@ write runs could pair the old compare with the new size).  1280x720
 14-bit RAW at 25 fps: 215 frames before the buffer filled with 2 MB
 chunks, 533 with 8 MB (~36.4 MB/s sustained).  Canon's MOV and CR2/JPG
 written with 8 MB chunks are intact.
+
+## Above 96 MHz? (2026-12-10)
+
+Not tried on this camera.  From the author of the method (wavesoft,
+github.com/reticulatedpines/magiclantern_simplified/pull/291):
+
+- 0xC04000BC = 0x3CFC8 + k * 0x1000, clock = 1152 / k MHz.  Used: k = 24
+  (48), 16 (72), 12 (96), 8 (144).
+- 144 MHz hung the SD driver with the author's card (600D) and failed for
+  a second tester (T3i, Lexar Silver Plus 256 GB).  Both were good at 96.
+- "Off-grid words can hard-hang the camera"; which ones were tried is not
+  said.  sd_pll.c's other reading of the bits has no steps between 96 and
+  144 at all.
+
+If the formula holds between the tested values, for 8 MB chunks, with the
+time per chunk that is not bus transfer (41 ms, T3-M13) unchanged:
+
+| k | word | MHz | MB/s (2^20), estimate |
+|---|---|---|---|
+| 12 | 0x48FC8 | 96 | 37.1 (measured) |
+| 11 | 0x47FC8 | 104.7 | 39.9 |
+| 10 | 0x46FC8 | 115.2 | 42.8 |
+| 9 | 0x45FC8 | 128 | 46.5 |
+| 8 | 0x44FC8 | 144 | 50.8 (reported to fail) |
+
+The rated speed of a UHS-I card needs 1.8 V signalling, which Canon's
+driver here cannot switch to; at 3.3 V the card is only specified to
+50 MHz, so a faster card does not mean a higher limit.
+
+A test needs a spare card with nothing on it, the clock tried for one
+power-on only (never stored, so a hang ends with the battery out), and
+large files written and read back, also at 48 MHz, before any use.
