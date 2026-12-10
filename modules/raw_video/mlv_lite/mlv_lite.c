@@ -202,6 +202,8 @@ static volatile int live_raw_cropped = 0;
 /* LIVE_LOSSLESS crop preview: live_preview_task runs while
  * live_raw_cropped */
 static volatile int live_prev_running = 0;
+/* [0] frames, [1] frames that found the encoder still busy (lossless.c) */
+extern uint32_t lossless_live_diag[9];
 
 /* 1100D, x5 at movie FPS: Canon's colour LiveView while recording, and a
  * clip of picture rows only (T3-M60..T3-M68, doc/1100D/LOSSLESS.md).
@@ -4175,9 +4177,23 @@ void init_vsync_vars()
     live_frame0_dropped = 0;
 }
 
+/* 1100D: in some power-ons, so far only after a short time off, the
+ * lossless encoder gets no picture: every pixel of every frame is the
+ * same value, and it is still busy at every vsync (T3-M75, T3-M76; cause
+ * not known).  Logs of 79 runs of 12 frames or more: busy in all
+ * frames but 2 at most (24 runs), or in less than 1 of 5 (55), nothing
+ * in between.  The clip is lost, so do not let the user go on. */
+static int live_encoder_blank()
+{
+    return cam_1100d && LIVE_LOSSLESS && live_raw_cropped
+        && lossless_live_diag[0] >= 12
+        && lossless_live_diag[1] + 2 >= lossless_live_diag[0];
+}
+
 static REQUIRES(RawRecTask) EXCLUDES(settings_sem)
 void raw_video_rec_task(uint32_t card_index)
 {
+    int blank_stop = 0;
     //~ console_show();
     /* locals */
     FILE *f = 0;
@@ -4392,6 +4408,15 @@ void raw_video_rec_task(uint32_t card_index)
 
         if (card_spanning)
             take_semaphore(write_queue_sem, 0);
+
+        if (live_encoder_blank())
+        {
+            /* stop as if the user did; the message comes at the end */
+            blank_stop = 1;
+            if (card_spanning)
+                give_semaphore(write_queue_sem);
+            break;
+        }
 
         int w_tail = writing_queue_tail; /* this one can be modified outside the loop, so grab it here, just in case */
         int w_head = writing_queue_head; /* this one is modified only here, but use it just for the shorter name */
@@ -4815,6 +4840,12 @@ cleanup:
         redraw();
         raw_recording_state = RAW_IDLE;
         mlv_rec_call_cbr(MLV_REC_EVENT_STOPPED, NULL);
+
+        if (blank_stop)
+        {
+            NotifyBox(15000, "Clip is BLANK, stopped.\nSwitch the camera off,\nwait 2 minutes, try again.");
+            beep_times(3);
+        }
     }
 }
 
