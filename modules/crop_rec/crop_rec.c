@@ -149,7 +149,7 @@ static const char crop_choices_help_1100d[] =
 static const char crop_choices_help2_1100d[] =
     "\n"
     "x5 at movie FPS: Canon's x5, 2160x716, at 25 or 29.97 fps\n"
-    "x5 wide: 2536x716 at 25 and 29.97 fps\n";
+    "x5 wide: 2536x716, for 25 fps (PAL)\n";
 
 
 /* camera-specific parameters */
@@ -1511,7 +1511,11 @@ struct x5_timing
     int fps_x1000;      /* nominal, for ML */
 };
 
-static volatile int x5_foreign = 0;     /* timers neither Canon's nor ours */
+/* frames in a row with timers neither Canon's nor ours: a few at every
+ * LiveView or zoom change are normal, only a lasting run is worth a
+ * warning */
+static volatile int x5_foreign_run = 0;
+#define X5_FOREIGN_WARN 10
 static uint32_t x5_acc = 0;             /* clocks x den not yet used */
 static int x5_nominal = 0;              /* reported to ML */
 
@@ -1537,7 +1541,13 @@ static int x5_mode_wanted()
  * at movie FPS (B 1338) exposed right with it 440 lines (13 ms) after
  * (M09-1705, 84 lines).  Why is not known.  So 25 fps now takes the
  * 29.97 line period: 2536 columns recorded, B 1096 (330 blank lines,
- * 12 ms; Canon's own x5 at 30 fps has 350).  29.97 keeps B 914. */
+ * 12 ms; Canon's own x5 at 30 fps has 350).
+ *
+ * 29.97 keeps B 914 and has the same fault: M10-1536 (1/250, reset line
+ * 41 lines after the last row).  x5 always reads 766 rows, so 330 blank
+ * lines there would leave A 974, about 2200 columns recorded: no gain
+ * over x5 at movie FPS.  Only good while the reset line falls within the
+ * readout, 1/160 and slower; the menu says so. */
 static void x5_get_timing(struct x5_timing * t)
 {
     /* the 1100D films at 25 (PAL) or 30 fps (NTSC); Canon's 30 is 29.97
@@ -1845,6 +1855,7 @@ static unsigned int x5_vsync_cbr(unsigned int unused)
     {
         x5_set_nominal(0);
         x5_acc = 0;
+        x5_foreign_run = 0;
         return 0;
     }
 
@@ -1862,10 +1873,11 @@ static unsigned int x5_vsync_cbr(unsigned int unused)
     if (!canon && !ours)
     {
         /* someone else's (ML's FPS override?): leave them */
-        x5_foreign++;
+        x5_foreign_run++;
         x5_set_nominal(0);
         return 0;
     }
+    x5_foreign_run = 0;
 
     /* this frame's length: the clocks still owed, in whole lines;
      * not exact: the nearest fixed timer B (T3-M48's way) */
@@ -1997,9 +2009,13 @@ static MENU_UPDATE_FUNC(crop_update)
             {
                 MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "This preset only works in movie mode.");
             }
-            else if (x5_foreign)
+            else if (x5_foreign_run >= X5_FOREIGN_WARN)
             {
                 MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Timers changed by something else: turn FPS override off.");
+            }
+            else if (CROP_PRESET_MENU == CROP_PRESET_1100D_X5_WIDE && video_mode_fps != 25)
+            {
+                MENU_SET_WARNING(MENU_WARN_ADVICE, "At 29.97 fps the picture breaks if Shutter is faster than 1/160.");
             }
             else if (lv_dispsize == 1)
             {

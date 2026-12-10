@@ -65,7 +65,9 @@ struct rec_mode
  * listed.  1424x800 uncompressed at 25: 341 frames, no gaps (M09-1514);
  * at 29.97 it would need 42.7 MB/s, not tried.  1424x948 uncompressed at 29.97 ended in Canon's Evf assert
  * twice (M09-1316, M09-1452), and lossless clips after it were broken:
- * 25 fps only. */
+ * 25 fps only.
+ * 2536x716 (x5 wide) at 29.97: broken picture with short exposures
+ * (M10-1536, 1/250), see x5_get_timing in crop_rec.c: 25 fps only. */
 static const struct rec_mode modes[] =
 {
     {
@@ -102,7 +104,7 @@ static const struct rec_mode modes[] =
     {
         "2536x716 / 10bit lossless",
         "Wide 1:1 crop (x5). Framing preview; black while recording.",
-        AT_25 | AT_30,
+        AT_25,
         FMT_LOSSLESS_8_11, "2560", 6, ASPECT_16_9, PREVIEW_FRAMING, CROP_X5_WIDE, 0,
     },
 };
