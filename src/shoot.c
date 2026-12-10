@@ -1702,6 +1702,15 @@ iso_toggle( void * priv, int sign )
 
 #ifdef FEATURE_EXPO_SHUTTER
 
+#ifdef CONFIG_MOVIE_SHUTTER_SET_VALUE
+/* Canon's 1/3-stop shutter codes: 1/30 is 96, a stop is 8 */
+static int shutter_is_third_stop(int raw)
+{
+    int r = MOD(raw - 96, 8);
+    return r == 0 || r == 3 || r == 5;
+}
+#endif
+
 static MENU_UPDATE_FUNC(shutter_display)
 {
     if (is_movie_mode())
@@ -1710,11 +1719,25 @@ static MENU_UPDATE_FUNC(shutter_display)
         int fps = fps_get_current_x1000();
         if (fps == 0)
             return;
+        const char * value = NULL;
+        #ifdef CONFIG_MOVIE_SHUTTER_SET_VALUE
+        /* the value set (see get_current_shutter_reciprocal_x1000) */
+        if (lens_info.raw_shutter && expo_override_active() && !fps_override_active())
+        {
+            value = lens_format_shutter(lens_info.raw_shutter);
+        }
+        #endif
+        if (!value)
+        {
+            value = lens_format_shutter_reciprocal(s, 5);
+        }
+        if (s <= 0)
+            return;
         int deg = 3600 * fps / s;
         deg = (deg + 5) / 10;
         MENU_SET_VALUE(
             "%s, %d"SYM_DEGREE,
-            lens_format_shutter_reciprocal(s, 5),
+            value,
             deg);
     }
     else
@@ -1772,6 +1795,15 @@ shutter_toggle(void* priv, int sign)
             break;
         i = new_i;
         if (codes_shutter[i] == 0) continue;
+        #ifdef CONFIG_MOVIE_SHUTTER_SET_VALUE
+        if (is_movie_mode())
+        {
+            /* Canon's 1/3 stops, from 1/25 to bv_apply_tv's 1/8000 (0xA0);
+             * stop at the ends rather than wrap around */
+            if (codes_shutter[i] > 0xA0 || codes_shutter[i] < SHUTTER_1_25) break;
+            if (!shutter_is_third_stop(codes_shutter[i])) { k--; continue; }
+        }
+        #endif
         if (is_movie_mode() && codes_shutter[i] < SHUTTER_1_25) { k--; continue; }  /* there are many values to skip */
         if (lens_set_rawshutter(codes_shutter[i])) break;
     }

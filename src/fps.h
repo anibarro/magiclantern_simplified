@@ -13,6 +13,9 @@ void fps_set_nominal_x1000(int fps_x1000);
 /* current shutter speed, maybe modified by FPS */
 int get_current_shutter_reciprocal_x1000();
 
+/* 1 if ML's FPS override is on (and changes the timers) */
+int fps_override_active();
+
 /* compute shutter speed from timer value (FRAME_SHUTTER_TIMER) */
 int get_shutter_speed_us_from_timer(int timer);
 

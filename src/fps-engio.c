@@ -172,6 +172,9 @@ static inline int get_fps_override()
 #endif
 }
 
+/* fps.h */
+int fps_override_active() { return get_fps_override(); }
+
 static CONFIG_INT("fps.override.idx", fps_override_index, 10);
 
 // 1000 = zero, more is positive, less is negative
@@ -575,6 +578,16 @@ void fps_override_shutter_blanking()
 
 int get_current_shutter_reciprocal_x1000()
 {
+#ifdef CONFIG_MOVIE_SHUTTER_SET_VALUE
+    /* Expo override sets Canon's shutter; with Canon's timers that is the
+     * exposure, and crop_rec's 1100D x5 modes keep Canon's exposure time
+     * with theirs (x5_shutter).  FRAME_SHUTTER_TIMER corrected for those
+     * timers below counts them twice (1/28 shown for 1/40 in x5). */
+    if (is_movie_mode() && expo_override_active() && lens_info.raw_shutter && !get_fps_override())
+    {
+        return (int)(1000.0f / raw2shutterf(lens_info.raw_shutter));
+    }
+#endif
 #ifdef FRAME_SHUTTER_BLANKING_READ
     #ifdef FRAME_SHUTTER_BLANKING_WRITE
     int blanking = nrzi_decode(*FRAME_SHUTTER_BLANKING_WRITE);   /* prefer to use the overriden value */

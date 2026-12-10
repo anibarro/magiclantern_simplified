@@ -144,6 +144,12 @@
 /** There are no manual exposure controls in movie mode => we need expo override */
 #define CONFIG_NO_MANUAL_EXPOSURE_MOVIE
 
+/** Movie mode: the shutter estimated from FRAME_SHUTTER_TIMER lags a key
+ * press and is off (2026-12-09: 1/47.42 shown for 1/50, and it stops near
+ * 1/150 while Canon runs 1/8000); ML's Shutter shows the value set and steps
+ * in Canon's 1/3 stops */
+#define CONFIG_MOVIE_SHUTTER_SET_VALUE
+
 /** Use a patched LiveViewApp dialog hander to hide Canon bottom bar */
 #define CONFIG_LVAPP_HACK_RELOC
 
