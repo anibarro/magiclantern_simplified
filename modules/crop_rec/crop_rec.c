@@ -1777,13 +1777,111 @@ static void x1_vsync()
  * (blocks stopped, set, started; start list FF626240). */
 static uint32_t x5_prepro_copy[2 * 200 + 2];
 
+/* HIV's IR shading table in the wide mode.
+ *
+ * T3-M78 (x5 wide clips): thin horizontal lines in flat areas, a gain
+ * error of up to 6% at columns 2240-2607 of every other 2608-pixel line
+ * of the stream, straight between points 64 columns apart.
+ *
+ * Canon's x5 / x10 PREPRO code (FF49F8B4, FF4A1460) loads that table:
+ * list 13A5C / 13BDC (C0F081A0 = 1: load; C0F08200: address; C0F081B8 /
+ * 81BC: start of the even / odd sensor rows), 144 words to C0F08204,
+ * then list 13A9C / 13C1C (C0F081A0 = 0).  One word per point, even and
+ * odd columns in turn: 36 points per row, enough for 2232 columns.  A
+ * longer line reads past its row's points.
+ *
+ * The table is loaded again with the last point of each row repeated, as
+ * Canon's tables end.  The memory is large enough: for photos, Canon
+ * loads 2 x 140 words (FF6EB8C0). */
+#define X5_IR_LOAD      0x13A5C
+#define X10_IR_LOAD     0x13BDC
+#define X5_IR_DONE      0x13A9C
+#define X10_IR_DONE     0x13C1C
+#define X5_IR_ROW       72      /* words per row in Canon's table */
+
+static uint32_t x5_ir_copy[2 * 16 + 2];
+static int x5_ir_row = 0;       /* words per row being loaded, 0: Canon's */
+static volatile int x5_ir_loads = 0;
+
+/* returns 1 if the list was one of the table's */
+static int FAST x5_ir_table(uint32_t* regs, int width)
+{
+    uint32_t list = regs[0];
+
+    if (list == X5_IR_LOAD || list == X10_IR_LOAD)
+    {
+        const uint32_t * l = (const uint32_t *) list;
+        int n = 0;
+        x5_ir_row = 0;
+        while (n < 16 && l[2 * n] != 0xFFFFFFFF)
+        {
+            x5_ir_copy[2 * n] = l[2 * n];
+            x5_ir_copy[2 * n + 1] = l[2 * n + 1];
+            if (l[2 * n] == 0xC0F081BC && l[2 * n + 1] == X5_IR_ROW)
+            {
+                /* a point every 64 columns, and one after the last column */
+                x5_ir_row = MAX(X5_IR_ROW, 2 * ((width + 63) / 64 + 1));
+                x5_ir_copy[2 * n + 1] = x5_ir_row;
+            }
+            n++;
+        }
+        if (n >= 16 || !x5_ir_row)
+        {
+            x5_ir_row = 0;
+            return 1;
+        }
+        x5_ir_copy[2 * n] = 0xFFFFFFFF;
+        x5_ir_copy[2 * n + 1] = 0xFFFFFFFF;
+        regs[0] = (uint32_t) x5_ir_copy;
+        return 1;
+    }
+
+    if (list == X5_IR_DONE || list == X10_IR_DONE)
+    {
+        /* Canon's code has the table's address at r4 + 0x34 */
+        const uint32_t * table = (const uint32_t *) MEM(regs[4] + 0x34);
+        if (x5_ir_row)
+        {
+            MEM(0xC0F081A0) = 1;
+            MEM(0xC0F08200) = 0;
+            for (int row = 0; row < 2; row++)
+            {
+                for (int i = 0; i < x5_ir_row; i++)
+                {
+                    int k = (i < X5_IR_ROW) ? i : X5_IR_ROW - 2 + (i & 1);
+                    MEM(0xC0F08204) = table[row * X5_IR_ROW + k];
+                }
+            }
+            x5_ir_row = 0;
+            x5_ir_loads++;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static void FAST x5_engio_hook(uint32_t* regs, uint32_t* stack, uint32_t pc)
 {
+    /* finish a table load even if the mode changed since its start */
+    if (x5_ir_row && (regs[0] == X5_IR_DONE || regs[0] == X10_IR_DONE))
+    {
+        x5_ir_table(regs, 0);
+        return;
+    }
     if (!x5_prepro || crop_preset != CROP_PRESET_1100D_X5_WIDE
         || !x5_mode_wanted())
     {
         return;
     }
+
+    struct x5_timing t;
+    x5_get_timing(&t);
+    int width = MIN(t.width, X5_PREPRO_MAX_W);
+    if (x5_ir_table(regs, width))
+    {
+        return;
+    }
+
     const uint32_t * l = (const uint32_t *) regs[0];
     const uint32_t x5_size = 0x02FD08B7;    /* 766 x 2232, as last line | column */
     int n = 0, found = 0;
@@ -1797,9 +1895,7 @@ static void FAST x5_engio_hook(uint32_t* regs, uint32_t* stack, uint32_t pc)
         return;
     }
 
-    struct x5_timing t;
-    x5_get_timing(&t);
-    uint32_t last_col = MIN(t.width, X5_PREPRO_MAX_W) - 1;
+    uint32_t last_col = width - 1;
     uint32_t size = (x5_size & 0xFFFF0000) | last_col;
     for (int i = 0; i < n; i++)
     {
@@ -2050,7 +2146,7 @@ static void x5_log_poll()
             "%d frames in %d us; ADTG %d, CMOS[3] %x CMOS[4] %x; "
             "timer A writes %d window writes %d foreign %d; evf %x; "
             "raw buffer %x (Canon's %x); VDFrame %d, shutter %d writes, %d -> %d lines; "
-            "prepro %d, %d lists; "
+            "prepro %d, %d lists; IR table %d loads, 81BC %x; "
             "80B0 %x 8188 %x 8194 %x 8198 %x 8548 %x 8518 %x; "
             "HEAD writes %d, 713C %x 7150 %x\n",
             x5_exact, x5_b_writes,
@@ -2058,7 +2154,7 @@ static void x5_log_poll()
             n, dt, x5_adtg_changes, x5_cmos3_seen, x5_cmos4_seen, x5_timer_writes, x5_window_writes, x5_foreign,
             evf, (uint32_t) raw_info.buffer, MEM(MEM(0x4C64)),
             MEM(0xE160 + 0x4C), x5_shutter_writes, x5_shutter_canon, x5_shutter_new,
-            x5_prepro, x5_prepro_lists,
+            x5_prepro, x5_prepro_lists, x5_ir_loads, shamem_read(0xC0F081BC),
             shamem_read(0xC0F080B0), shamem_read(0xC0F08188),
             shamem_read(0xC0F08194), shamem_read(0xC0F08198),
             shamem_read(0xC0F08548), shamem_read(0xC0F08518),
