@@ -36,9 +36,8 @@ int lossless_live_end();
 int lossless_live_window_ok();
 void * lossless_live_shown_buffer();
 /* show our own LiveView-sized image instead of Canon's (NULL: Canon's
- * again); display updates redirected so far */
+ * again) */
 int lossless_live_show(void * buf);
-extern uint32_t lossless_live_show_count;
 /* 1100D: RABBIT mode (precision in bits 8-11, lossless.c) and Huffman
  * tables (96 bytes, or NULL for Canon's) for the next lossless_live_begin */
 extern int lossless_d4_mode;

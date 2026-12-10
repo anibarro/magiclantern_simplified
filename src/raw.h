@@ -163,11 +163,6 @@ int raw_lv_shave_right(int offset);
 /* quick check whether the settings from raw_info are still valid (for lv vsync calls) */
 int raw_lv_settings_still_valid();
 
-/* diagnostics: what raw_lv_settings_still_valid saw when it failed last,
- * and raw.c's last debug messages (raw.c) */
-void raw_lv_get_invalid_size(int * width, int * height);
-const char * raw_get_debug_msg(int i);
-
 /* nonzero when the LiveView raw buffer is too small for the current raw
  * size and allocating a larger one failed: raw_update_params fails until
  * the memory is there (e.g. a recorder holding all of shoot_malloc) */

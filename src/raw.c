@@ -39,28 +39,11 @@
 #undef RAW_DEBUG_TYPE   /* this lets you select the raw type (for PREFERRED_RAW_TYPE) from menu */
 /* see also RAW_ZEBRA_TEST and RAW_SPOTMETER_TEST in zebra.c */
 
-/* the last messages below, so a module can log why raw_update_params
- * failed (raw_get_debug_msg) */
-static const char * raw_dbg_msgs[8];
-static unsigned int raw_dbg_pos = 0;
-#define raw_dbg_keep(fmt) { raw_dbg_msgs[raw_dbg_pos++ % COUNT(raw_dbg_msgs)] = fmt; }
-
 #ifdef RAW_DEBUG
-#define dbg_printf(fmt,...) { raw_dbg_keep(fmt); printf(fmt, ## __VA_ARGS__); }
+#define dbg_printf(fmt,...) { printf(fmt, ## __VA_ARGS__); }
 #else
-#define dbg_printf(fmt,...) { raw_dbg_keep(fmt); qprintf(fmt, ## __VA_ARGS__); }
+#define dbg_printf(fmt,...) { qprintf(fmt, ## __VA_ARGS__); }
 #endif
-
-/* i = 0: the last message (format string, arguments not kept), 1: the
- * one before, ...; NULL past the ones kept */
-const char * raw_get_debug_msg(int i)
-{
-    if (i < 0 || i >= (int) COUNT(raw_dbg_msgs) || (unsigned int) i >= raw_dbg_pos)
-    {
-        return NULL;
-    }
-    return raw_dbg_msgs[(raw_dbg_pos - 1 - i) % COUNT(raw_dbg_msgs)];
-}
 
 /* set when the LiveView raw buffer is too small for the current raw size
  * and allocating a larger one failed (raw_lv_realloc_buffer) */
@@ -2247,28 +2230,14 @@ int _raw_lv_get_iso_post_gain()
 
 #endif // CONFIG_EDMAC_RAW_SLURP
 
-/* the size the last failed call saw (-1: raw off or no size) */
-static int raw_lv_invalid_w = 0, raw_lv_invalid_h = 0;
-
-void raw_lv_get_invalid_size(int * width, int * height)
-{
-    *width = raw_lv_invalid_w;
-    *height = raw_lv_invalid_h;
-}
-
 int raw_lv_settings_still_valid()
 {
     /* should be fast enough for vsync calls */
-    int w = -1, h = -1;
-    if (!lv_raw_enabled) goto invalid;
-    if (!raw_lv_get_resolution(&w, &h)) goto invalid;
-    if (w != raw_info.width || h != raw_info.height) goto invalid;
+    if (!lv_raw_enabled) return 0;
+    int w, h;
+    if (!raw_lv_get_resolution(&w, &h)) return 0;
+    if (w != raw_info.width || h != raw_info.height) return 0;
     return 1;
-
-invalid:
-    raw_lv_invalid_w = w;
-    raw_lv_invalid_h = h;
-    return 0;
 }
 #endif // CONFIG_RAW_LIVEVIEW
 

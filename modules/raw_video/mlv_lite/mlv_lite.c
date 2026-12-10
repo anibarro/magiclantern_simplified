@@ -200,22 +200,8 @@ static struct raw_info live_raw_full;
 static volatile int live_raw_cropped = 0;
 
 /* LIVE_LOSSLESS crop preview: live_preview_task runs while
- * live_raw_cropped; counters for ML/LOGS/MLVLIVE.LOG (T3-M36) */
+ * live_raw_cropped */
 static volatile int live_prev_running = 0;
-static int live_prev_draws = 0, live_prev_skips = 0, live_prev_own = 0;
-static uint32_t live_prev_us_sum = 0, live_prev_us_max = 0;
-/* why the last LIVE_LOSSLESS recording ended, for MLVLIVE.LOG */
-static int live_stop_window = 0, live_frames = 0;
-/* LIVE_LOSSLESS stop causes behind buffer_full: start error, first
- * frame error (err, size, frame number), no free slot, EDMAC busy */
-static int live_begin_err = 0, live_frame_err = 0, live_frame_err_size = 0;
-static int live_frame_err_n = -1, live_no_slot = 0, live_edmac_busy = 0;
-/* T3-M50 diagnostics: the vsync callback while recording (calls, stops
- * for a changed raw size and what it saw, LIVE_LOSSLESS starts tried
- * and refused by start_frame) */
-static int live_vs_rec = 0, live_vs_invalid = 0, live_vs_start = 0, live_vs_noslot = 0;
-static int live_vs_raw_w = 0, live_vs_raw_h = 0, live_vs_inv_w = 0, live_vs_inv_h = 0;
-extern uint32_t lossless_live_diag[9];
 
 /* 1100D, x5 at movie FPS: Canon's colour LiveView while recording, and a
  * clip of picture rows only (T3-M60..T3-M68, doc/1100D/LOSSLESS.md).
@@ -245,10 +231,9 @@ static int live_x5_view_on = 0;
  * at 29.97, 9 broken frames in 5419 with the copy, none in 5442
  * without (T3-M70). */
 static int live_copy_paused = 0;
-static uint32_t live_disp_saved = 0, live_disp_set = 0;
-/* encoded height, recorded height; frames whose header was set, not found */
+static uint32_t live_disp_saved = 0;
+/* encoded height, recorded height */
 static int live_sof_from = 0, live_sof_to = 0;
-static volatile int live_sof_patched = 0, live_sof_missed = 0;
 
 /* Before live_begin, while raw_info is Canon's x5 frame */
 static int live_x5_view_ready()
@@ -2246,8 +2231,6 @@ static volatile int realloc_pending = 0;
 static volatile int preview_drawn = 0;
 static volatile int preview_last_draw = 0;  /* ms clock */
 static int preview_wait_start = 0;      /* ms clock; 0 = not waiting yet */
-static int preview_wait_gd = -1;        /* get_global_draw() at the first check, for the log */
-static int preview_wait_log = 0;        /* after a recording: log the wait */
 extern int get_global_draw_setting();
 
 static REQUIRES(ShootTask)
@@ -2257,10 +2240,6 @@ int wait_for_preview_buffer()
     {
         /* recording is starting, or the memory is already ours */
         return 0;
-    }
-    if (preview_wait_gd < 0)
-    {
-        preview_wait_gd = get_global_draw();
     }
     /* the menu setting, not get_global_draw(): that one can still be 0
      * here, while LiveView comes back after a recording (1100D, T3-M78:
@@ -2358,7 +2337,6 @@ void make_room_for_preview()
         free_buffers();
         preview_drawn = 0;
         preview_wait_start = 0;
-        preview_wait_gd = -1;
         realloc_pending = 1;
     }
     give_semaphore(settings_sem);
@@ -2394,11 +2372,9 @@ unsigned int raw_rec_polling_cbr(unsigned int unused)
     if (current_state != prev_state || buffers_freed_at_stop)
     {
         realloc_pending = 1;
-        preview_wait_log |= buffers_freed_at_stop;
         buffers_freed_at_stop = 0;
         preview_drawn = 0;
         preview_wait_start = 0;
-        preview_wait_gd = -1;
     }
     prev_state = current_state;
 
@@ -2433,22 +2409,6 @@ unsigned int raw_rec_polling_cbr(unsigned int unused)
         }
         give_semaphore(settings_sem);
         gui_uilock(UILOCK_NONE);
-
-        if (cam_1100d && preview_wait_log && RAW_IS_IDLE)
-        {
-            preview_wait_log = 0;
-            FILE * lf = FIO_CreateFileOrAppend("ML/LOGS/MLVLIVE.LOG");
-            if (lf)
-            {
-                my_fprintf(lf, "idle preview after the clip: drawn %d, waited %d ms (with the allocation), global draw %d (setting %d), wanted %d, zoom %d, shoot memory %d KB\n",
-                    preview_drawn,
-                    preview_wait_start ? get_ms_clock() - preview_wait_start : 0,
-                    preview_wait_gd, get_global_draw_setting(),
-                    raw_rec_should_preview(), lv_dispsize,
-                    shoot_mem_suite ? shoot_mem_suite->size / 1024 : 0);
-                FIO_CloseFile(lf);
-            }
-        }
     }
 
     /* update settings when changing video modes (outside menu) */
@@ -3122,7 +3082,6 @@ static int edmac_wait_previous_copy()
 
 static void live_begin();
 static void live_end_raw_info();
-static void live_write_log();
 
 static void compress_task()
 {
@@ -3185,13 +3144,8 @@ static void compress_task()
                 lossless_d4_mode = 0xE08;
                 lossless_live_huffman = NULL;
                 live_state = 0;
-                live_frames = frames;
                 live_end_raw_info();
                 printf("Lossless: %d frames.\n", frames);
-            }
-            if (LIVE_LOSSLESS)
-            {
-                live_write_log();
             }
 
             if (OUTPUT_COMPRESSION == 0)
@@ -3343,7 +3297,6 @@ int start_frame()
     {
         /* EDMAC too slow */
         NotifyBox(2000, "EDMAC timeout.");
-        live_edmac_busy++;
         buffer_full = 1;
         return -1;
     }
@@ -3369,7 +3322,6 @@ int start_frame()
     if (capture_slot < 0)
     {
         /* card too slow */
-        live_no_slot++;
         buffer_full = 1;
         return -1;
     }
@@ -3432,12 +3384,6 @@ void live_finish_slot(int slot, int size, int err)
         {
             /* stalled encoder, JPCORE error or an output too large */
             printf("Lossless error %d (size %d) at frame %d\n", err, size, slots[slot].frame_number);
-            if (live_frame_err_n < 0)
-            {
-                live_frame_err = err;
-                live_frame_err_size = size;
-                live_frame_err_n = slots[slot].frame_number;
-            }
             buffer_full = 1;
         }
         free_slot(slot);
@@ -3482,11 +3428,9 @@ static void live_sof_patch(void * frame, int size)
             }
             p[i + 5] = live_sof_to >> 8;
             p[i + 6] = live_sof_to & 0xFF;
-            live_sof_patched++;
             return;
         }
     }
-    live_sof_missed++;
 }
 
 /* LIVE_LOSSLESS frame callback (lossless.h): called by
@@ -3546,35 +3490,9 @@ void * live_frame_cbr(void * done, int size, int err)
  * about 200 ms per draw (T3-M37) and recordings seemed to stop earlier
  * with it (user, X5-1), so it is the cheapest one: grey, 4 per second.
  * With "Auto" or "Canon", Canon's last frame stays frozen, at no cost. */
-/* for MLVLIVE.LOG (T3-M55, x5 wide: nothing seen while recording): the
- * preview's geometry at its first draw, the mean luma of its own image
- * and of Canon's last buffer at the end */
-static int live_prev_geo[12];
-static int live_prev_luma_own = -1, live_prev_luma_canon = -1;
-
-static int live_prev_mean_luma(void * buf, int size)
-{
-    if (!buf || size <= 0)
-    {
-        return -1;
-    }
-    uint8_t * p = CACHEABLE(buf);
-    uint32_t sum = 0, n = 0;
-    for (int i = 1; i < size; i += 64)
-    {
-        sum += p[i];    /* UYVY: odd bytes are Y */
-        n++;
-    }
-    return n ? (int)(sum / n) : -1;
-}
-
 static void live_preview_task()
 {
     void * prev = NULL;
-    void * canon_last = NULL;
-    int geo_done = 0;
-    memset(live_prev_geo, 0, sizeof(live_prev_geo));
-    live_prev_luma_own = live_prev_luma_canon = -1;
     int same = 0, changed = 0, own_shown = 0;
 
     /* our own image, shown instead of Canon's while Canon keeps updating
@@ -3613,10 +3531,6 @@ static void live_preview_task()
         same = (shown == prev) ? same + 1 : 0;
         changed = (shown != prev) ? changed + 1 : 0;
         prev = shown;
-        if (shown && shown != own_shown_addr)
-        {
-            canon_last = shown;
-        }
 
         void * dst = NULL;
         if (!raw_rec_should_preview())
@@ -3651,7 +3565,6 @@ static void live_preview_task()
 
         if (!dst)
         {
-            live_prev_skips++;
             msleep(50);
             continue;
         }
@@ -3659,43 +3572,21 @@ static void live_preview_task()
         int queued_frames = MOD(writing_queue_tail - writing_queue_head, COUNT(writing_queue));
         int need_for_speed = queued_frames > valid_slot_count / 4;
 
-        uint32_t t0 = (uint32_t) get_us_clock();
         take_semaphore(settings_sem, 0);
         /* the raw copy holds only the recorded area */
         raw_set_preview_rect(0, 0, res_x, res_y, 1);
         raw_force_aspect_ratio(0, 0);
-        if (!geo_done)
-        {
-            geo_done = 1;
-            live_prev_geo[0] = vram_lv.width;
-            live_prev_geo[1] = vram_lv.height;
-            live_prev_geo[2] = vram_lv.pitch;
-            live_prev_geo[3] = RAW2LV_X(0);
-            live_prev_geo[4] = RAW2LV_X(res_x);
-            live_prev_geo[5] = LV2RAW_Y(0);
-            live_prev_geo[6] = LV2RAW_Y(vram_lv.height - 1);
-            live_prev_geo[7] = raw_info.bits_per_pixel;
-            live_prev_geo[8] = (int) raw_info.buffer;
-            live_prev_geo[9] = (int) dst;
-            live_prev_geo[10] = lv_vram->width;
-            live_prev_geo[11] = lv_vram->height;
-        }
         raw_preview_fast_ex((void*)-1, dst, -1, -1,
             RAW_PREVIEW_GRAY_ULTRA_FAST);
         give_semaphore(settings_sem);
         if (dst == own)
         {
-            live_prev_own++;
             /* shown only once it holds a whole image */
             if (!own_shown && lossless_live_show(own_shown_addr) == 0)
             {
                 own_shown = 1;
             }
         }
-        uint32_t dt = (uint32_t) get_us_clock() - t0;
-        live_prev_draws++;
-        live_prev_us_sum += dt;
-        live_prev_us_max = MAX(live_prev_us_max, dt);
 
         msleep(
             (need_for_speed)
@@ -3707,9 +3598,6 @@ static void live_preview_task()
     {
         lossless_live_show(NULL);
     }
-    int vram_size = lv_vram->pitch * lv_vram->height;
-    live_prev_luma_own = live_prev_mean_luma(own, vram_size);
-    live_prev_luma_canon = live_prev_mean_luma(canon_last, vram_size);
     live_prev_running = 0;
 }
 
@@ -3734,8 +3622,7 @@ static void live_begin()
      * encoder writes 764 rows at 10-12 bits) */
     int enc_h = res_y;
     live_sof_from = live_sof_to = 0;
-    live_sof_patched = live_sof_missed = 0;
-    live_disp_saved = live_disp_set = 0;
+    live_disp_saved = 0;
     live_copy_paused = 0;
     live_x5_view_on = live_x5_view_ready() && skip_y <= LIVE_X5_TALL;
     if (live_x5_view_on)
@@ -3756,7 +3643,6 @@ static void live_begin()
         live_x5_view_on = 0;
         live_sof_from = 0;
         printf("Lossless start error %d\n", r);
-        live_begin_err = r;
         lossless_d4_mode = 0xE08;
         lossless_live_huffman = NULL;
         live_state = 0;
@@ -3776,9 +3662,8 @@ static void live_begin()
     if (live_x5_view_on)
     {
         live_disp_saved = LIVE_X5_DISP_SIZE;
-        live_disp_set = (LIVE_X5_DISP_SIZE & 0xFFFF0000) | (uint32_t) (res_x - 1);
         EngDrvOut(0xC0F08510, 0x80000000);
-        EngDrvOut(0xC0F08518, live_disp_set);
+        EngDrvOut(0xC0F08518, (LIVE_X5_DISP_SIZE & 0xFFFF0000) | (uint32_t) (res_x - 1));
         EngDrvOut(0xC0F08510, 1);
         raw_lv_pause_copy(1);
         live_copy_paused = 1;
@@ -3829,52 +3714,6 @@ static void live_end_raw_info()
     raw_set_dirty();
 }
 
-/* LIVE_LOSSLESS, compress_task, at every stop (also when the run never
- * started): preview cost and stop causes, one entry per clip */
-static void live_write_log()
-{
-    FILE * f = FIO_CreateFileOrAppend("ML/LOGS/MLVLIVE.LOG");
-    if (f)
-    {
-        my_fprintf(f, "%s: %d-bit (mode %x), crop %d,%d %dx%d; preview mode %d, task %s; draws %d (own image %d, shown %d times), skipped %d, draw time mean %d us, max %d us\n",
-            raw_movie_filename ? raw_movie_filename : "?",
-            live_bpp(), live_mode(),
-            skip_x, skip_y, res_x, res_y, preview_mode,
-            live_prev_running ? "still running" : "ended",
-            live_prev_draws, live_prev_own, (int) lossless_live_show_count,
-            live_prev_skips,
-            live_prev_draws ? (int)(live_prev_us_sum / live_prev_draws) : 0,
-            (int) live_prev_us_max);
-        /* buffer full: memory full or a lossless error (printf'd);
-         * window lost: Canon wrote its own raw window back */
-        my_fprintf(f, "stop: %d frames, buffer full %d, window lost %d\n",
-            live_frames, buffer_full, live_stop_window);
-        my_fprintf(f, "causes: start error %d, first frame error %d (size %d, frame %d, JPCORE code %x), no free slot %d, EDMAC busy %d\n",
-            live_begin_err, live_frame_err, live_frame_err_size, live_frame_err_n, lossless_live_err_code,
-            live_no_slot, live_edmac_busy);
-        my_fprintf(f, "encoder: frames %d, busy %d, no buffer %d, restart errors %d, restart max %d us, Evf errors %d, stalled %d, RD1 %d\n",
-            lossless_live_diag[0], lossless_live_diag[1], lossless_live_diag[2],
-            lossless_live_diag[3], lossless_live_diag[4], lossless_live_diag[6],
-            lossless_live_diag[7], lossless_live_diag[8]);
-        my_fprintf(f, "preview: vram %dx%d pitch %d (task saw %dx%d), raw x 0..%d -> lv x %d..%d, lv y 0..%d -> raw y %d..%d, raw %d bpp at %x, first draw into %x; mean Y own %d, Canon %d\n",
-            live_prev_geo[0], live_prev_geo[1], live_prev_geo[2],
-            live_prev_geo[10], live_prev_geo[11], res_x,
-            live_prev_geo[3], live_prev_geo[4], live_prev_geo[1] - 1,
-            live_prev_geo[5], live_prev_geo[6], live_prev_geo[7],
-            live_prev_geo[8], live_prev_geo[9],
-            live_prev_luma_own, live_prev_luma_canon);
-        my_fprintf(f, "x5 view: %d, raw copy paused %d, display block %x, rows %d -> %d, headers set %d, not found %d\n",
-            live_x5_view_on, live_copy_paused, live_disp_set,
-            live_sof_from, live_sof_to, live_sof_patched, live_sof_missed);
-        my_fprintf(f, "memory: %d slots (%d usable) of %d KB\n",
-            total_slot_count, valid_slot_count, max_frame_size / 1024);
-        my_fprintf(f, "vsync: %d while recording, %d raw size stops (raw_info %dx%d, registers %dx%d), %d starts tried, %d without a slot\n",
-            live_vs_rec, live_vs_invalid, live_vs_raw_w, live_vs_raw_h,
-            live_vs_inv_w, live_vs_inv_h, live_vs_start, live_vs_noslot);
-        FIO_CloseFile(f);
-    }
-}
-
 static REQUIRES(LiveViewTask)
 unsigned int FAST raw_rec_vsync_cbr(unsigned int unused)
 {
@@ -3895,16 +3734,10 @@ unsigned int FAST raw_rec_vsync_cbr(unsigned int unused)
     /* LIVE_LOSSLESS: once lossless.c has set Canon's raw window, the raw
      * size differs from raw_info on purpose; a LiveView mode change
      * shows as Canon writing its own window back */
-    live_vs_rec++;
     if (LIVE_LOSSLESS && live_state == 2
         ? !lossless_live_window_ok()
         : !raw_lv_settings_still_valid())
     {
-        live_vs_invalid++;
-        live_vs_raw_w = raw_info.width;
-        live_vs_raw_h = raw_info.height;
-        raw_lv_get_invalid_size(&live_vs_inv_w, &live_vs_inv_h);
-        live_stop_window = (live_state == 2);
         raw_recording_state = RAW_FINISHING;
         return 0;
     }
@@ -3917,9 +3750,7 @@ unsigned int FAST raw_rec_vsync_cbr(unsigned int unused)
          * Once running, lossless_live_vsync() above takes the slots. */
         if (live_state == 0)
         {
-            live_vs_start++;
             live_slot = start_frame();
-            live_vs_noslot += (live_slot < 0);
             if (live_slot >= 0)
             {
                 live_state = 1;
@@ -4342,15 +4173,6 @@ void init_vsync_vars()
     live_state = 0;
     live_slot = -1;
     live_frame0_dropped = 0;
-    live_prev_draws = live_prev_skips = live_prev_own = 0;
-    lossless_live_show_count = 0;
-    live_prev_us_sum = live_prev_us_max = 0;
-    live_stop_window = live_frames = 0;
-    live_begin_err = live_frame_err = live_frame_err_size = 0;
-    live_frame_err_n = -1;
-    live_no_slot = live_edmac_busy = 0;
-    live_vs_rec = live_vs_invalid = live_vs_start = live_vs_noslot = 0;
-    live_vs_raw_w = live_vs_raw_h = live_vs_inv_w = live_vs_inv_h = 0;
 }
 
 static REQUIRES(RawRecTask) EXCLUDES(settings_sem)
@@ -4447,24 +4269,6 @@ void raw_video_rec_task(uint32_t card_index)
         if (!raw_ok)
         {
             NotifyBox(5000, "Raw detect error");
-            /* T3-M50: raw.c's last messages, newest first */
-            FILE * lf = FIO_CreateFileOrAppend("ML/LOGS/MLVLIVE.LOG");
-            if (lf)
-            {
-                int iw = 0, ih = 0;
-                raw_lv_get_invalid_size(&iw, &ih);
-                my_fprintf(lf, "raw detect error: raw_info %dx%d, zoom %d, last invalid size %dx%d; raw.c said:\n",
-                    raw_info.width, raw_info.height, lv_dispsize, iw, ih);
-                for (int i = 0; i < 8; i++)
-                {
-                    const char * m = raw_get_debug_msg(i);
-                    if (m)
-                    {
-                        my_fprintf(lf, "  %s%s", m, strchr(m, '\n') ? "" : "\n");
-                    }
-                }
-                FIO_CloseFile(lf);
-            }
             goto cleanup;
         }
 

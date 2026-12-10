@@ -59,6 +59,7 @@ LV_FONT_DECLARE(ml_font_sans_24) // the menu font on low resolution LCDs
 
 // Per menu session frame timing, appended to this file on close, so
 // cam tests need no notes.  Small: one line per time the menu opens.
+// Only with LVGL_UI_STATS=y (Makefile).
 #define STATS_LOG "ML/LOGS/LVGL_UI.LOG"
 
 // Pick list shown when editing an entry with more than two choices,
@@ -164,6 +165,7 @@ static char bench_line[420]; // lvgl_prof_bench(), once, for the next log line
 
 // Frame timing for STATS_LOG
 enum { STATS_FULL, STATS_UPDATE, STATS_ANIM, STATS_KINDS };
+#ifdef LVGL_UI_STATS
 // 32 bit us: fine for menu sessions up to ~71 minutes, and avoids
 // 64 bit division helpers in the module.
 static struct
@@ -186,6 +188,7 @@ static struct
     uint32_t render_us[STATS_KINDS]; // parts of total_us, from lvgl_port
     uint32_t flush_us[STATS_KINDS];
 } stats;
+#endif
 
 static uint32_t now_us(void)
 {
@@ -993,6 +996,7 @@ static int update_rows(struct menu_view_state *state)
     return 0;
 }
 
+#ifdef LVGL_UI_STATS
 static void stats_add(int kind, uint32_t t0_us)
 {
     uint32_t us = now_us() - t0_us;
@@ -1085,13 +1089,18 @@ static void stats_write(uint32_t end_us)
     FIO_WriteFile(f, line, len);
     FIO_CloseFile(f);
 }
+#else
+#define stats_add(kind, t0_us) ((void)(t0_us))
+#endif
 
 static int lvgl_ui_open(void)
 {
     // menu_task context: just note it, redraw() does the work
     take_semaphore(lvgl_ui_sem, 0);
+#ifdef LVGL_UI_STATS
     memset(&stats, 0, sizeof(stats));
     stats.open_us = now_us();
+#endif
     display_wanted = 1;
     next_frame_ms = 0;
     give_semaphore(lvgl_ui_sem);
@@ -1103,16 +1112,20 @@ static void lvgl_ui_close(void)
     take_semaphore(lvgl_ui_sem, 0);
     display_wanted = 0;
     next_frame_ms = 0;
+#ifdef LVGL_UI_STATS
     lvgl_port_heap_usage(&stats.heap_peak, &stats.heap_total);
     stats.buf_addr = lvgl_port_draw_buf_addr();
-    lvgl_port_display_stop();
     int frames = stats.count[STATS_FULL] + stats.count[STATS_UPDATE];
+#endif
+    lvgl_port_display_stop();
     give_semaphore(lvgl_ui_sem);
 
+#ifdef LVGL_UI_STATS
     // file IO after releasing the lock; menu_redraw_task won't touch
     // the stats again until the next open()
     if (frames > 0)
         stats_write(now_us());
+#endif
 }
 
 static int lvgl_ui_redraw(int full_redraw)
@@ -1134,7 +1147,9 @@ static int lvgl_ui_redraw(int full_redraw)
         goto out;
     if (!ui.built)
     {
+#ifdef LVGL_UI_STATS
         uint32_t t_init = now_us();
+#endif
         PROF_START(PROF_PORT_INIT);
         int port_rc = lvgl_port_init();
         PROF_END(PROF_PORT_INIT);
@@ -1143,7 +1158,9 @@ static int lvgl_ui_redraw(int full_redraw)
         PROF_START(PROF_BUILD);
         build_ui(menu_font(&state));
         PROF_END(PROF_BUILD);
+#ifdef LVGL_UI_STATS
         stats.init_us = now_us() - t_init;
+#endif
 #ifdef LVGL_UI_PROFILE
         // before the first full frame: the idle buffer is ours to scribble
         lvgl_prof_bench(bench_line, sizeof(bench_line),
@@ -1153,7 +1170,9 @@ static int lvgl_ui_redraw(int full_redraw)
     lvgl_port_set_double_buffered(state.double_buffered);
     if (lvgl_port_display_start() != 0)
         goto out;
+#ifdef LVGL_UI_STATS
     stats.vram_addr = (uint32_t)(uintptr_t)bmp_vram();
+#endif
     if (full_redraw)
     {
         lvgl_port_invalidate_all();

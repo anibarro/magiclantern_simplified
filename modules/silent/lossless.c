@@ -1073,9 +1073,7 @@ void * lossless_live_shown_buffer()
  * written there just before input 20 is what is shown: ML's display
  * filters do so (src/state-object.c), and so did T3-M26's hold, seen on
  * the LCD.  The hook is chained in front of ML's own (StateTransition at
- * +0x0C) while an image is shown.  Counts the display updates it
- * redirected. */
-uint32_t lossless_live_show_count = 0;
+ * +0x0C) while an image is shown. */
 static void * volatile d4_show_buf = NULL;
 static int (*d4_disp_next)(void *, int, int, int, int) = NULL;
 
@@ -1085,7 +1083,6 @@ static int d4_disp_hook(void * self, int x, int input, int z, int t)
     if (input == 20 && buf)
     {
         MEM(0x2438) = (uint32_t) buf;
-        lossless_live_show_count++;
     }
     return d4_disp_next(self, x, input, z, t);
 }

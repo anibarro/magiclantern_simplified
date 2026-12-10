@@ -203,7 +203,8 @@ lvgl_ui uses it for the help scroll (endless animation while the
 text doesn't fit; between moves LVGL renders nothing) and the
 selection bar sliding between rows (120 ms).
 
-**Stats log.**  lvgl_ui appends one line per menu session to
+**Stats log.**  Built with `LVGL_UI_STATS=y` (or `LVGL_UI_PROFILE=y`),
+lvgl_ui appends one line per menu session to
 `ML/LOGS/LVGL_UI.LOG`: time open, CPU share, and for full redraws,
 update redraws and animation frames the count, average and max time
 and average pixels flushed.  So a cam test needs no notes, and ARM /
@@ -403,8 +404,9 @@ build: module.c checks the build stamp in the `.sym` and loads no
 module if it doesn't match ("Modules not loaded: copy ...").  After a
 core rebuild, always copy both.
 
-Close the ML menu before switching off: the module writes one line
-per menu session to `ML/LOGS/LVGL_UI.LOG` at the close.
+With `LVGL_UI_STATS=y`, close the ML menu before switching off: the
+module writes one line per menu session to `ML/LOGS/LVGL_UI.LOG` at
+the close.  Off by default.
 
 Tested on physical cams (2026-11-30): EOS M, 6D, M50.  Not yet: other
 Digic 4 / 5 cams, low memory cams (1100D: core memory and the module's
