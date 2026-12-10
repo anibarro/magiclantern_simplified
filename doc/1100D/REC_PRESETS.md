@@ -70,12 +70,14 @@ encoder drops the low bits itself), hence "10bit lossless".
 | 1424x948 / 10bit | 10-bit, 1600, 3:2, Real-time, Crop OFF | listed: 147 frames, 5.9 s (M09-1446) | **not listed**: Canon's Evf assert twice (M09-1316, M09-1452) |
 | 1424x800 / 10bit | 10-bit, 1600 (1424), 16:9, Real-time, Crop OFF | listed: 341 frames, no gaps, 35.6 MB/s (M09-1514, user: "works well") | **not listed**: 42.7 MB/s, not tried |
 | 1280x720 / 10bit | 10-bit, 1280, 16:9, Real-time, Crop OFF | listed: 150 frames (M09-1445) | listed: 374 and 85 frames (M09-1450, 1451) |
+| 2536x716 / 10bit lossless | lossless, 2560, 16:9, Framing, Crop "x5 wide" | listed: 364 frames at 38 MB/s; buffer full after 183 at 43 MB/s (M10-1353, 1354) | listed, **not tested** as a mode; short shutters failed before, see below |
 
-Not listed: **x5 wide** (3056x716 at 25, 2536x716 at 29.97).  At 25 fps
-in T3-M71 it recorded 327 frames of garbage (most values below the
-black level, rows uneven; T3-M69's clip was a normal picture); at
-29.97 every start failed on raw.c's black check (2026-12-09).  crop_rec
-still offers it.
+x5 wide was first 3056x716 at 25 fps and not listed: in T3-M71 it
+recorded 327 frames of garbage (most values below the black level, rows
+uneven).  Since T3-M74 it is 2536x716 at 25 fps too.  Its thin horizontal
+lines are gone (T3-M79).  At 29.97 the timing has not changed since every
+start at 3.5 ms failed on raw.c's black check (2026-12-09; 11 ms was good,
+T3-M57..59): listed, but still to be tested there.
 
 ## x5 zoom handling
 
