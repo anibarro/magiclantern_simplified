@@ -40,6 +40,7 @@ extern int liveview_display_idle();
 #define PREVIEW_FRAMING     2
 #define CROP_OFF            0
 #define CROP_X5_FPS         1
+#define CROP_X5_WIDE        2
 
 /* frame rates a mode works at */
 #define AT_25   1
@@ -98,10 +99,16 @@ static const struct rec_mode modes[] =
         AT_25,
         FMT_10BIT, "1600", 3, ASPECT_16_9, PREVIEW_REALTIME, CROP_OFF, 3,
     },
+    {
+        "2536x716 / 10bit lossless",
+        "Wide 1:1 crop (x5). Framing preview; black while recording.",
+        AT_25 | AT_30,
+        FMT_LOSSLESS_8_11, "2560", 6, ASPECT_16_9, PREVIEW_FRAMING, CROP_X5_WIDE, 0,
+    },
 };
 
 /* the order the menu lists them in: by size */
-static const int modes_order[] = { 0, 1, 2, 4, 3 };
+static const int modes_order[] = { 5, 0, 1, 2, 4, 3 };
 
 /* the chosen mode, an index in modes[] */
 static CONFIG_INT("rec1100.mode", rec_mode_id, 0);

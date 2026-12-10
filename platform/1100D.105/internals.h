@@ -75,6 +75,10 @@
 #define CONFIG_CAN_REDIRECT_DISPLAY_BUFFER_EASILY
 #define CONFIG_CAN_REDIRECT_DISPLAY_BUFFER
 
+/** raw preview: pause after each black row. The fast fill of the black bars
+ * probably starves the raw copy's EDMAC in x5 wide (pixels lost) **/
+#define RAW_PREVIEW_BLACK_ROW_DELAY_US 100
+
 /** Therefore, we can implement display filters (features that alter the LiveView image in real-time) **/
 #define CONFIG_DISPLAY_FILTERS
 

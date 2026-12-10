@@ -2230,6 +2230,53 @@ void show_recording_status()
  * state would, and a start after a failed one had 0 frame slots) */
 static volatile int buffers_freed_at_stop = 0;
 
+/* the polling callback has to reallocate the memory suites; cleared when
+ * a recording start did it first (changed with settings_sem taken) */
+static volatile int realloc_pending = 0;
+
+/* ML's idle preview (raw_rec_update_preview) is drawn into the display
+ * filter buffer (tweaks.c, 691 kB).  It comes from shoot memory, and
+ * nothing can be allocated there while realloc_buffers holds all of it.
+ * If we take the memory first, the preview does not come up (1100D, x5
+ * wide: Canon's pink bands after the first clip).  Once it has the
+ * buffer, tweaks.c keeps it as long as we hold the memory.
+ * So wait until the preview was drawn once (it has its buffer then), but
+ * not for long: it may not run at all. */
+#define PREVIEW_BUFFER_WAIT_MS 3000
+static volatile int preview_drawn = 0;
+static volatile int preview_last_draw = 0;  /* ms clock */
+static int preview_wait_start = 0;      /* ms clock; 0 = not waiting yet */
+static int preview_wait_gd = -1;        /* get_global_draw() at the first check, for the log */
+static int preview_wait_log = 0;        /* after a recording: log the wait */
+extern int get_global_draw_setting();
+
+static REQUIRES(ShootTask)
+int wait_for_preview_buffer()
+{
+    if (!RAW_IS_IDLE || shoot_mem_suite || srm_mem_suite)
+    {
+        /* recording is starting, or the memory is already ours */
+        return 0;
+    }
+    if (preview_wait_gd < 0)
+    {
+        preview_wait_gd = get_global_draw();
+    }
+    /* the menu setting, not get_global_draw(): that one can still be 0
+     * here, while LiveView comes back after a recording (1100D, T3-M78:
+     * in 4 of 16 clips), and would skip the wait */
+    if (preview_drawn || !(get_global_draw_setting() & 1)
+        || !(PREVIEW_ML || raw_rec_should_preview()))
+    {
+        return 0;
+    }
+    if (!preview_wait_start)
+    {
+        preview_wait_start = MAX(get_ms_clock(), 1);
+    }
+    return get_ms_clock() - preview_wait_start < PREVIEW_BUFFER_WAIT_MS;
+}
+
 /* raw.c's LiveView raw buffer comes from shoot memory too (fio_malloc),
  * and realloc_buffers takes all of it.  When the raw size grows after
  * that, past Canon's own raw buffer (1100D: crop_rec's x5 wide needs
@@ -2268,6 +2315,56 @@ void make_room_for_raw_buffer()
     gui_uilock(UILOCK_NONE);
 }
 
+/* The idle preview can also become wanted while we hold the memory (the
+ * Preview setting, or crop_rec's x5 wide, changed in LiveView): it has no
+ * buffer then and never draws.  If it was wanted for a second without a
+ * draw, give the memory back; the polling takes it again once the preview
+ * has its buffer.  Once each time it becomes wanted. */
+static REQUIRES(ShootTask) EXCLUDES(settings_sem)
+void make_room_for_preview()
+{
+    static int wanted_since = 0;        /* ms clock; 0 = not wanted */
+    static int tried = 0;
+
+    if (!lv || lv_dispsize == 10 || !raw_rec_should_preview())
+    {
+        wanted_since = 0;
+        tried = 0;
+        return;
+    }
+    if (!RAW_IS_IDLE || gui_menu_shown() || gui_state != GUISTATE_IDLE
+        || !get_global_draw() || get_halfshutter_pressed()
+        || !shoot_mem_suite || realloc_pending)
+    {
+        /* it cannot draw now, or it is being taken care of */
+        wanted_since = 0;
+        return;
+    }
+    int now = get_ms_clock();
+    if (!wanted_since)
+    {
+        wanted_since = MAX(now, 1);
+    }
+    if (tried || now - wanted_since < 1000 || now - preview_last_draw < 1000)
+    {
+        return;
+    }
+    tried = 1;
+
+    gui_uilock(UILOCK_EVERYTHING);
+    take_semaphore(settings_sem, 0);
+    if (RAW_IS_IDLE)
+    {
+        free_buffers();
+        preview_drawn = 0;
+        preview_wait_start = 0;
+        preview_wait_gd = -1;
+        realloc_pending = 1;
+    }
+    give_semaphore(settings_sem);
+    gui_uilock(UILOCK_NONE);
+}
+
 static REQUIRES(ShootTask) EXCLUDES(settings_sem)
 unsigned int raw_rec_polling_cbr(unsigned int unused)
 {
@@ -2281,7 +2378,6 @@ unsigned int raw_rec_polling_cbr(unsigned int unused)
     /* when Canon state changes, their memory layout may change too
      * reallocate the memory when this happens */
     static int prev_state = -1;
-    static int realloc = 0;
     int current_state =
         (raw_video_active   ? 1 : 0) |      /* force realloc when re-enabling */
         (RECORDING_H264     ? 2 : 0) ;      /* this one can be tricky */
@@ -2297,8 +2393,12 @@ unsigned int raw_rec_polling_cbr(unsigned int unused)
 
     if (current_state != prev_state || buffers_freed_at_stop)
     {
-        realloc = 1;
+        realloc_pending = 1;
+        preview_wait_log |= buffers_freed_at_stop;
         buffers_freed_at_stop = 0;
+        preview_drawn = 0;
+        preview_wait_start = 0;
+        preview_wait_gd = -1;
     }
     prev_state = current_state;
 
@@ -2319,14 +2419,36 @@ unsigned int raw_rec_polling_cbr(unsigned int unused)
     }
 
     /* reallocate buffers if needed (only if not recording) */
-    if (realloc && (RAW_IS_IDLE || RAW_IS_PREPARING) && gui_state == GUISTATE_IDLE)
+    if (realloc_pending && (RAW_IS_IDLE || RAW_IS_PREPARING) && gui_state == GUISTATE_IDLE
+        && !wait_for_preview_buffer())
     {
         gui_uilock(UILOCK_EVERYTHING);
         take_semaphore(settings_sem, 0);
-        realloc_buffers();
-        realloc = 0;
+        /* a recording start may have done it while we waited for the
+         * semaphore: its buffers are in use then */
+        if (realloc_pending)
+        {
+            realloc_buffers();
+            realloc_pending = 0;
+        }
         give_semaphore(settings_sem);
         gui_uilock(UILOCK_NONE);
+
+        if (cam_1100d && preview_wait_log && RAW_IS_IDLE)
+        {
+            preview_wait_log = 0;
+            FILE * lf = FIO_CreateFileOrAppend("ML/LOGS/MLVLIVE.LOG");
+            if (lf)
+            {
+                my_fprintf(lf, "idle preview after the clip: drawn %d, waited %d ms (with the allocation), global draw %d (setting %d), wanted %d, zoom %d, shoot memory %d KB\n",
+                    preview_drawn,
+                    preview_wait_start ? get_ms_clock() - preview_wait_start : 0,
+                    preview_wait_gd, get_global_draw_setting(),
+                    raw_rec_should_preview(), lv_dispsize,
+                    shoot_mem_suite ? shoot_mem_suite->size / 1024 : 0);
+                FIO_CloseFile(lf);
+            }
+        }
     }
 
     /* update settings when changing video modes (outside menu) */
@@ -2334,6 +2456,10 @@ unsigned int raw_rec_polling_cbr(unsigned int unused)
     {
         refresh_raw_settings(0);
         make_room_for_raw_buffer();
+        if (cam_1100d)
+        {
+            make_room_for_preview();
+        }
     }
     
     /* update status messages */
@@ -4348,6 +4474,7 @@ void raw_video_rec_task(uint32_t card_index)
             /* freed by the last cleanup and not yet reallocated: without
              * this, 0 frame slots (1100D, T3-M50 to T3-M54) */
             realloc_buffers();
+            realloc_pending = 0;
         }
         update_resolution_params();
         setup_buffers();
@@ -5320,6 +5447,12 @@ static int raw_rec_should_preview(void)
         return 0;
     }
 
+    /* 1100D, crop_rec's x5 wide: Canon's picture is only pink bands */
+    if (cam_1100d && lv_dispsize == 5 && raw_info.width > 2232)
+    {
+        return !long_halfshutter_press;
+    }
+
     if (PREVIEW_AUTO)
     {
         /* half-shutter overrides default choice */
@@ -5417,6 +5550,8 @@ unsigned int raw_rec_update_preview(unsigned int ctx)
     );
 
     preview_dirty = 1;
+    preview_drawn = 1;
+    preview_last_draw = get_ms_clock();
     return 1;
 }
 

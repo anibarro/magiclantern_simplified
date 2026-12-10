@@ -378,6 +378,11 @@ void _shoot_free(void *ptr)
     take_semaphore_nc(free_sem, 0);
 }
 
+int shoot_memory_taken()
+{
+    return shoot_full_suite != 0;
+}
+
 /* just a dummy heuristic for now */
 REQUIRES(mem_sem)
 int _shoot_get_free_space()

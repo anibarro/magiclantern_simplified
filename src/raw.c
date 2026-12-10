@@ -2293,6 +2293,19 @@ invalid:
 #define QG ((int)(q->g_lo | (q->g_hi << 2)))
 #define QH ((int)(q->h))
 
+/* Black rows are filled much faster than picture rows are computed: many
+ * in a row are a burst of memory writes.  1100D, x5 wide: with the preview
+ * on, about 1 raw frame in 4 (one per draw) lost 4-5 runs of 160 pixels
+ * within 2 ms, as when the EDMAC's FIFO overflows; none with it off
+ * (T3-M78).  So spread them out (busy wait: msleep is 10 ms at least). */
+static void raw_preview_black_row_delay()
+{
+#ifdef RAW_PREVIEW_BLACK_ROW_DELAY_US
+    uint32_t t0 = (uint32_t) get_us_clock();
+    while ((uint32_t) get_us_clock() - t0 < RAW_PREVIEW_BLACK_ROW_DELAY_US);
+#endif
+}
+
 static void FAST raw_preview_color_work(void* raw_buffer, void* lv_buffer, int y1, int y2)
 {
     dbg_printf("Raw color preview...\n");
@@ -2366,6 +2379,7 @@ static void FAST raw_preview_color_work(void* raw_buffer, void* lv_buffer, int y
         {
             /* out of range, just fill with black */
             memset(&lv32[LV(0,y)/4], 0, vram_lv.pitch);
+            raw_preview_black_row_delay();
             continue;
         }
 
@@ -2487,6 +2501,7 @@ static void FAST raw_preview_fast_work(void* raw_buffer, void* lv_buffer, int y1
         {
             /* out of range, just fill with black */
             memset(&lv64[LV(0,y)/8], 0, vram_lv.pitch);
+            raw_preview_black_row_delay();
             continue;
         }
 

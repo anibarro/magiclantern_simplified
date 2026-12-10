@@ -153,7 +153,7 @@ static const char crop_choices_help_1100d[] =
 static const char crop_choices_help2_1100d[] =
     "\n"
     "x5 at movie FPS: Canon's x5, 2160x716, at 25 or 29.97 fps\n"
-    "x5 wide: 3056x716 at 25, 2536x716 at 29.97 fps\n";
+    "x5 wide: 2536x716 at 25 and 29.97 fps\n";
 
 
 /* camera-specific parameters */
@@ -1553,8 +1553,16 @@ static int x5_mode_wanted()
  * period sets its width: 2232 columns in 956 clocks (Canon) and 3128 in
  * 1400 (T3-M47) work, so the read is at least as fast as the line
  * through these two points (2.02 columns a clock); the widths below are
- * on or under it.  B is 914 or 915 for all three (766 rows and 148
- * blank lines, as in T3-M47). */
+ * on or under it.
+ *
+ * Wide at 25 fps was 3128 columns (A 1400, B 914: 766 rows and 148
+ * blank lines).  It failed with short exposures (T3-M72; 2026-12-09
+ * evening, M09-2141: 1/8000 brighter than 1/40) whenever the reset line
+ * fell 22..145 lines (1..6.3 ms) after the readout's last row, while x5
+ * at movie FPS (B 1338) exposed right with it 440 lines (13 ms) after
+ * (M09-1705, 84 lines).  Why is not known.  So 25 fps now takes the
+ * 29.97 line period: 2536 columns recorded, B 1096 (330 blank lines,
+ * 12 ms; Canon's own x5 at 30 fps has 350).  29.97 keeps B 914. */
 static void x5_get_timing(struct x5_timing * t)
 {
     /* the 1100D films at 25 (PAL) or 30 fps (NTSC); Canon's 30 is 29.97
@@ -1564,7 +1572,7 @@ static void x5_get_timing(struct x5_timing * t)
         { 956,  X5_W, 3203200, 3, 29970 },
     };
     static const struct x5_timing wide[2] = {
-        { 1400, 3128, 1280000, 1, 25000 },
+        { 1168, 2608, 1280000, 1, 25000 },
         { 1168, 2608, 3203200, 3, 29970 },
     };
     int i = (video_mode_fps == 25) ? 0 : 1;

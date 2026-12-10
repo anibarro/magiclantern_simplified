@@ -21,6 +21,7 @@
 #include "cropmarks.h"
 #include "hdr.h"
 #include "lvinfo.h"
+#include "exmem.h"
 
 #ifdef FEATURE_LCD_SENSOR_SHORTCUTS
 #include "lcdsensor.h"
@@ -3360,8 +3361,14 @@ void display_filter_step(int k)
             {
                 YUV422_LV_BUFFER_DISPLAY_ADDR = (uint32_t) last_canon_buffer;
             }
-            free(display_filter_buffer_unaligned);
-            display_filter_buffer = 0;
+            /* raw video holds all the shoot memory, also when idle: if we
+             * free the buffer now, we cannot get it back, and mlv_lite's
+             * preview would not return after x10 zoom or half-shutter */
+            if (!shoot_memory_taken())
+            {
+                free(display_filter_buffer_unaligned);
+                display_filter_buffer = 0;
+            }
         }
         #endif
         return;

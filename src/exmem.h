@@ -35,6 +35,11 @@ struct memChunk
 struct memSuite *shoot_malloc_suite(size_t size);
 void shoot_free_suite(struct memSuite * hSuite);
 
+/* true while somebody holds all the shoot memory (shoot_malloc_suite(0)):
+ * large blocks freed now cannot be allocated again until it is released
+ * (only a hint, read without locking) */
+int shoot_memory_taken();
+
 /* this returns a memory suite with a single contiguous block, but may fail because of memory fragmentation */
 struct memSuite * shoot_malloc_suite_contig(size_t size);
 
