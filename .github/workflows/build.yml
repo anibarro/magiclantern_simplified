@@ -1,0 +1,98 @@
+# Builds the Magic Lantern zip for the cameras in the matrix on every push
+# and pull request, and keeps it as a workflow artifact (30 days).
+# A release is published only for a tag named 1100D-v*, pushed by hand.
+# No Canon ROM or RAM dumps are used or published here.
+name: Build
+
+on:
+  push:
+    branches: ['**']
+    tags: ['1100D-v*']
+    paths-ignore: ['**.md', 'doc/**']
+  pull_request:
+    paths-ignore: ['**.md', 'doc/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        # platform/ directory names; add more here
+        camera: ['1100D.105']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-arm-none-eabi python3-docutils zip
+          arm-none-eabi-gcc --version | head -1
+
+      - name: Build
+        env:
+          CAMERA: ${{ matrix.camera }}
+        run: |
+          make -C "platform/$CAMERA" -j"$(nproc)" > build.log 2>&1 ||
+              { tail -n 80 build.log; exit 1; }
+
+      - name: Package
+        id: pkg
+        env:
+          CAMERA: ${{ matrix.camera }}
+        run: |
+          short=$(git rev-parse --short HEAD)
+          mkdir -p dist
+          zip_file="dist/magiclantern-$CAMERA-$short.zip"
+          cp "platform/$CAMERA/build/magiclantern.zip" "$zip_file"
+          echo "short=$short" >> "$GITHUB_OUTPUT"
+          {
+            echo "### $CAMERA, \`$short\`"
+            echo ""
+            echo "autoexec.bin: $(stat -c %s "platform/$CAMERA/build/autoexec.bin") bytes"
+            echo ""
+            echo "Modules in the zip:"
+            unzip -Z1 "$zip_file" | grep '\.mo$' | sed 's|.*/||; s|^|- |'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: magiclantern-${{ matrix.camera }}-${{ steps.pkg.outputs.short }}
+          path: |
+            dist/*.zip
+            build.log
+          retention-days: 30
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/1100D-v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: magiclantern-*
+          merge-multiple: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          cat > notes.md <<'NOTES'
+          Automated build. Unzip onto a card that has the ML bootflag set.
+          Experimental: use at your own risk.
+          NOTES
+          gh release create "$GITHUB_REF_NAME" --repo "$REPO" \
+              --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag \
+              dist/*.zip
