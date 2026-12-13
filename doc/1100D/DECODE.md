@@ -53,3 +53,13 @@ Output: 14-bit packed raw, the layout of an uncompressed MLV frame.
 `modules/silent/lossless.c`, `rawdec_1100d`: checks SOF3 size and the
 table, logs to `ML/LOGS/DECODE.LOG` (first 10 frames and any failure),
 gives up until restart after one failure.
+
+lossless.c is compiled into `silent.mo`, `mlv_lite.mo` and `lltest.mo`.
+Modules load in alphabetical order and the first definition of a name
+wins, so MLV Play and silent pictures run **mlv_lite's** copy when it is
+loaded: rebuild and install both after any change (T3-M83 failed on an
+old copy in mlv_lite).
+
+Before the call ML checks the seven locks in Canon's resource table and
+logs "resource taken" instead of waiting.
+
