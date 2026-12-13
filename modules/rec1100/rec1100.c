@@ -1,20 +1,24 @@
-/* rec1100: the 1100D's working RAW video modes, in one menu.
+/* rec1100: the 1100D's RAW video settings, in one menu.
  *
  * PROTOTYPE, LLM-written (Claude).  Design and the evidence for each
- * mode: doc/1100D/REC_PRESETS.md.
+ * combination: doc/1100D/REC_PRESETS.md.
  *
- * Pick a mode and record: the module sets mlv_lite (RAW video), crop_rec
- * (Crop mode, Live full picture) and the FPS override through the calls
- * Lua's menu.set / menu.get use; their own menus stay as they are.
- * Only the modes that
- * work at Canon's current frame rate are listed.
+ * Choose sensor mode ("Normal", 3x3, or "Crop", 1x1), aspect ratio and
+ * format, and record:
+ * the module sets mlv_lite (RAW video), crop_rec (Crop mode, Live picture
+ * aspect) and the FPS override through the calls Lua's menu.set /
+ * menu.get use; their own menus stay as they are.  The menu shows what
+ * will be recorded: size, crop factor and data rate.
  *
- * x5 modes: LiveView goes to x5 by itself (crop_rec applies its mode on
- * the zoom change), x10 is allowed for focusing, the zoom key in x10
- * goes back to x5 (not to 1x), and a recording started in x10 starts in
- * x5 (mlv_lite would go to 1x).
+ * 3x3: the whole sensor, read every third line and column; crop_rec cuts
+ * Canon's raw window to the aspect ratio, so Canon's live view shows the
+ * recorded picture.  1x1: Canon's x5 readout, columns cut by mlv_lite.
+ * LiveView goes to x5 by itself (crop_rec applies its mode on the zoom
+ * change), x10 is allowed for focusing, the zoom key in x10 goes back to
+ * x5 (not to 1x), and a recording started in x10 starts in x5 (mlv_lite
+ * would go to 1x).
  *
- * Only on the 1100D 1.0.5 (the modes are its test results); elsewhere
+ * Only on the 1100D 1.0.5 (the sizes are its test results); elsewhere
  * the module does nothing. */
 
 #include <module.h>
@@ -33,115 +37,113 @@ extern int liveview_display_idle();
 
 /* indexes in mlv_lite's and crop_rec's choice lists (mlv_lite.c,
  * crop_rec.c crop_choices_1100d) */
-#define FMT_10BIT           2       /* "10-bit" (uncompressed) */
-#define FMT_LOSSLESS_8_11   5       /* "11...8-bit lossless": 10-bit on the 1100D (live_bpp) */
 #define ASPECT_16_9         10
-#define ASPECT_3_2          12
-#define PREVIEW_REALTIME    1
+#define ASPECT_1_1          16      /* taller than every frame: the height is the frame's */
+#define PREVIEW_REALTIME    1       /* Canon's live view */
 #define PREVIEW_FRAMING     2
 #define CROP_OFF            0
 #define CROP_X5_FPS         1
 #define CROP_X5_WIDE        2
-#define LIVE_OFF            0       /* "Live full picture" in Crop mode's submenu */
-#define LIVE_ON             1
+#define LIVE_OFF            0       /* "Live picture aspect" in Crop mode's submenu */
 
-/* frame rates a mode works at */
-#define AT_25   1
-#define AT_30   2
+#define SENSOR_3X3          0
+#define SENSOR_1X1          1
 
-struct rec_mode
+/* sensor pixel pitch: 22.2 mm over 4272 columns */
+#define PITCH_NM            5197
+/* diagonal of a 36 x 24 mm frame */
+#define FULL_FRAME_DIAG_UM  43267
+
+/* what the card takes: 38 MB/s recorded without gaps, 43 did not (M10-1353) */
+#define CARD_KB_S           38000
+
+struct format
 {
-    const char *name;       /* the size it records, and the format */
-    const char *help;
-    int works_at;           /* AT_25 | AT_30 */
-    int format;             /* "Data format" index */
-    const char *res;        /* "Resolution" choice, set by name */
-    int res_index;          /* its index in mlv_lite's list */
-    int aspect;             /* "Aspect ratio" index */
-    int preview;            /* "Preview" index */
-    int crop;               /* "Crop mode" index */
-    int fallback;           /* mode to use where this one does not work */
-    int live;               /* "Live full picture" index */
+    int index;          /* "Data format" index */
+    int bpp;
+    int lossless;
+    int bits;           /* per pixel in the file, about: lossless 9.17 at
+                           14-bit, 5.12 at 10-bit, about 6.5 at 12-bit
+                           (T3-M39, offline) */
 };
 
-/* T3-M71 (2026-12-09): 3056x716 (x5 wide) recorded garbage at 25 fps
- * (values below black, rows uneven) and does not start at 29.97: not
- * listed.  1424x800 uncompressed at 25: 341 frames, no gaps (M09-1514);
- * at 29.97 it would need 42.7 MB/s, not tried.  1424x948 uncompressed at 29.97 ended in Canon's Evf assert
- * twice (M09-1316, M09-1452), and lossless clips after it were broken:
- * 25 fps only.
- * 2536x716 (x5 wide) at 29.97: broken picture with short exposures
- * (M10-1536, 1/250), see x5_get_timing in crop_rec.c: 25 fps only. */
-static const struct rec_mode modes[] =
+static const char * const format_names[] =
 {
-    {
-        "2160x716 / 10bit lossless",
-        "1:1 crop (x5), continuous. Canon's colour view. x10 for focusing.",
-        AT_25 | AT_30,
-        FMT_LOSSLESS_8_11, "2240", 5, ASPECT_16_9, PREVIEW_FRAMING, CROP_X5_FPS, 0, LIVE_OFF,
-    },
-    {
-        "1424x950 / 10bit lossless",
-        "Whole picture, continuous. Canon's colour view.",
-        AT_25,
-        FMT_LOSSLESS_8_11, "1600", 3, ASPECT_3_2, PREVIEW_REALTIME, CROP_OFF, 6, LIVE_ON,
-    },
-    {
-        "1424x948 / 10bit",
-        "Whole picture, real-time preview. Clips of a few seconds.",
-        AT_25,
-        FMT_10BIT, "1600", 3, ASPECT_3_2, PREVIEW_REALTIME, CROP_OFF, 3, LIVE_OFF,
-    },
-    {
-        "1280x720 / 10bit",
-        "Real-time colour preview.",
-        AT_25 | AT_30,
-        FMT_10BIT, "1280", 2, ASPECT_16_9, PREVIEW_REALTIME, CROP_OFF, 3, LIVE_OFF,
-    },
-    /* added after the others: rec1100.mode keeps its meaning */
-    {
-        "1424x800 / 10bit",
-        "Whole width, 16:9, real-time preview. 35.6 MB/s.",
-        AT_25,
-        FMT_10BIT, "1600", 3, ASPECT_16_9, PREVIEW_REALTIME, CROP_OFF, 3, LIVE_OFF,
-    },
-    {
-        "2536x716 / 10bit lossless",
-        "Wide 1:1 crop (x5). Framing preview; black while recording.",
-        AT_25,
-        FMT_LOSSLESS_8_11, "2560", 6, ASPECT_16_9, PREVIEW_FRAMING, CROP_X5_WIDE, 0, LIVE_OFF,
-    },
-    /* "Live full picture" is tried at 25 fps only */
-    {
-        "1424x950 / 10bit lossless",
-        "Whole picture, continuous. Framing preview, not real-time.",
-        AT_30,
-        FMT_LOSSLESS_8_11, "1600", 3, ASPECT_3_2, PREVIEW_FRAMING, CROP_OFF, 6, LIVE_OFF,
-    },
+    "14bit lossless", "12bit lossless", "10bit lossless",
+    "14bit uncompressed", "12bit uncompressed", "10bit uncompressed",
 };
 
-/* the order the menu lists them in: by size */
-static const int modes_order[] = { 5, 0, 1, 6, 2, 4, 3 };
+/* the 1100D's "11...8-bit lossless" is always 10-bit (live_bpp) */
+static const struct format formats[COUNT(format_names)] =
+{
+    { 3, 14, 1, 9 }, { 4, 12, 1, 7 }, { 5, 10, 1, 5 },
+    { 0, 14, 0, 14 }, { 1, 12, 0, 12 }, { 2, 10, 0, 10 },
+};
+#define FORMAT_10BIT_LOSSLESS   2
+#define FORMATS_LOSSLESS        3       /* uncompressed: + 3 */
 
-/* the chosen mode, an index in modes[] */
-static CONFIG_INT("rec1100.mode", rec_mode_id, 0);
+struct aspect
+{
+    int live;           /* 3x3: "Live picture aspect" index */
+    int w3, h3;         /* 3x3 size: crop_rec's window (crop_rec.c live1x_cfgs) */
+    int w1;             /* 1x1 width, 716 lines */
+    int crop1;          /* 1x1 "Crop mode" */
+};
 
-/* the list the menu shows: the modes that work at the current rate */
-static const char *rec_choices[COUNT(modes)];
-static int rec_list[COUNT(modes)];
-static int rec_list_len = 0;
-static int rec_list_fps = -1;
-static int rec_mode_pos = 0;        /* the menu's index in rec_list */
+/* the last two are the whole width of an x5 readout, 1x1 only */
+static const char * const aspect_names[] =
+    { "4:3", "3:2", "16:9", "2.39:1", "2.76:1", "Full 3:1", "Wide 3.5:1" };
+#define ASPECT_INDEX_16_9   2
+#define ASPECT_INDEX_FULL   5
+#define ASPECT_INDEX_WIDE   6
+#define ASPECTS_3X3         5
+
+static const struct aspect aspects[COUNT(aspect_names)] =
+{
+    { 2, 1264, 948,  960, CROP_X5_FPS },
+    { 1, 1424, 950, 1072, CROP_X5_FPS },
+    { 3, 1424, 800, 1280, CROP_X5_FPS },
+    { 4, 1424, 596, 1712, CROP_X5_FPS },
+    { 5, 1424, 516, 1976, CROP_X5_FPS },
+    { 0,    0,   0, 2160, CROP_X5_FPS },
+    { 0,    0,   0, 2536, CROP_X5_WIDE },   /* 25 fps only, black screen */
+};
+
+/* what a choice sets and records */
+struct rec_target
+{
+    int format;         /* index in formats[] */
+    int res_index;      /* "Resolution" choice */
+    int res_fine;       /* raw.res_x_fine */
+    int aspect;         /* "Aspect ratio" index */
+    int preview;        /* "Preview" index */
+    int crop;           /* "Crop mode" index */
+    int live;           /* "Live picture aspect" index */
+    int width, height;
+};
+
+/* mlv_lite's widths (resolution_presets_x), the ones used here */
+static const char * const res_names[] =
+    { "640", "960", "1280", "1600", "1920", "2240" };
+static const int res_widths[] = { 640, 960, 1280, 1600, 1920, 2240 };
+
+static CONFIG_INT("rec1100.sensor", rec_sensor, SENSOR_3X3);
+static CONFIG_INT("rec1100.ratio", rec_ratio, 1);
+static CONFIG_INT("rec1100.depth", rec_depth, FORMAT_10BIT_LOSSLESS);
+/* 1x1: ML's framing preview even where Canon's x5 view runs (mlv_lite) */
+static CONFIG_INT("rec1100.framing", rec_framing, 0);
 
 static int rec_cam_ok = 0;
 static volatile int rec_apply_request = 0;
+static volatile int rec_zoom_pending = 0;       /* once the menu is closed */
 static volatile int rec_zoom_request = 0;       /* 0, or 5 */
 static char rec_result[32] = "";
+static int rec_applied_fps = 0;     /* Canon's rate at the last Apply */
 
-/* Canon's frame rate (Setup menu, Video system) */
-static int rec_fps_bit()
+/* Canon's frame rate (Setup menu, Video system), in 1/1000 fps */
+static int rec_fps_x1000()
 {
-    return video_mode_fps == 25 ? AT_25 : video_mode_fps == 30 ? AT_30 : 0;
+    return video_mode_fps == 30 ? 29970 : 25000;
 }
 
 static const char * rec_fps_name()
@@ -149,38 +151,133 @@ static const char * rec_fps_name()
     return video_mode_fps == 25 ? "25 fps" : video_mode_fps == 30 ? "29.97 fps" : "? fps";
 }
 
-static int rec_works_now(int id)
+/* the chosen aspect, as this mode and rate allow it */
+static int rec_ratio_used(int fps)
 {
-    /* rate not known yet (no movie mode property): list everything */
-    int f = rec_fps_bit();
-    return !f || (modes[id].works_at & f);
-}
-
-/* a chosen mode that does not work at this rate becomes its fallback */
-static int rec_usable_id(int id)
-{
-    id = COERCE(id, 0, COUNT(modes) - 1);
-    return rec_works_now(id) ? id : modes[id].fallback;
-}
-
-static void rec_build_list()
-{
-    if (rec_list_fps == video_mode_fps && rec_list_len)
+    int ratio = COERCE(rec_ratio, 0, COUNT(aspects) - 1);
+    if (rec_sensor != SENSOR_1X1)
     {
-        return;
+        return MIN(ratio, ASPECTS_3X3 - 1);
     }
-    rec_list_len = 0;
-    for (int k = 0; k < COUNT(modes_order); k++)
+    /* the x5 wide readout: 25 fps only (M10-1536) */
+    return ratio == ASPECT_INDEX_WIDE && fps == 30 ? ASPECT_INDEX_FULL : ratio;
+}
+
+/* the format used.  Lossless only instead of uncompressed: the x5 wide
+ * readout (not made for it), and 3x3 4:3 and 3:2 at 29.97, which would
+ * need over 45 MB/s (1424x948 ended in Canon's Evf assert, M09-1316) */
+static int rec_format_used(int fps)
+{
+    int f = COERCE(rec_depth, 0, COUNT(formats) - 1);
+    if (!formats[f].lossless)
     {
-        int i = modes_order[k];
-        if (rec_works_now(i))
+        int ratio = rec_ratio_used(fps);
+        if ((rec_sensor == SENSOR_1X1 && ratio == ASPECT_INDEX_WIDE)
+            || (rec_sensor != SENSOR_1X1 && fps == 30 && ratio < ASPECT_INDEX_16_9))
         {
-            rec_list[rec_list_len] = i;
-            rec_choices[rec_list_len] = modes[i].name;
-            rec_list_len++;
+            f -= FORMATS_LOSSLESS;
         }
     }
-    rec_list_fps = video_mode_fps;
+    return f;
+}
+
+static void rec_set_width(struct rec_target * t, int width)
+{
+    t->res_index = 0;
+    for (int i = 1; i < COUNT(res_widths); i++)
+    {
+        if (res_widths[i] <= width)
+        {
+            t->res_index = i;
+        }
+    }
+    t->res_fine = width - res_widths[t->res_index];
+}
+
+/* the height mlv_lite records (calc_res_y): even, and uncompressed frames
+ * a multiple of 16 bytes */
+static int rec_height(int width, const struct format * f, int height)
+{
+    if (f->lossless)
+    {
+        return height & ~1;
+    }
+    switch (width * f->bpp / 8 % 8)
+    {
+        case 0:  return height & ~1;
+        case 4:  return height & ~3;
+        case 2:
+        case 6:  return height & ~7;
+        default: return height & ~15;
+    }
+}
+
+static void rec_get_target(struct rec_target * t, int fps)
+{
+    int ratio = rec_ratio_used(fps);
+    const struct aspect * a = &aspects[ratio];
+
+    t->format = rec_format_used(fps);
+    const struct format * f = &formats[t->format];
+    t->aspect = ASPECT_1_1;
+
+    if (rec_sensor == SENSOR_1X1)
+    {
+        t->width = a->w1;
+        t->height = rec_height(a->w1, f, 716);
+        rec_set_width(t, a->w1);
+        t->preview = PREVIEW_FRAMING;
+        t->crop = a->crop1;
+        t->live = LIVE_OFF;
+        return;
+    }
+
+    t->preview = PREVIEW_REALTIME;
+    t->crop = CROP_OFF;
+    t->live = a->live;
+    t->width = a->w3;
+    t->height = rec_height(a->w3, f, a->h3);
+    rec_set_width(t, 1600);     /* mlv_lite clamps to the frame */
+
+    /* 1424x800 uncompressed at 29.97 would need 42.7 MB/s even at 10-bit:
+     * 1280x720 of Canon's own window, as tested (M09-1450) */
+    if (!f->lossless && fps == 30 && ratio == ASPECT_INDEX_16_9)
+    {
+        t->live = LIVE_OFF;
+        t->aspect = ASPECT_16_9;
+        t->width = 1280;
+        t->height = 720;
+        rec_set_width(t, 1280);
+    }
+}
+
+/* about, in kB/s (1000 bytes) */
+static int rec_data_rate(const struct rec_target * t)
+{
+    int kb_per_frame = t->width * t->height / 100 * formats[t->format].bits / 80;
+    return kb_per_frame * (rec_fps_x1000() / 10) / 100;
+}
+
+static uint32_t rec_isqrt(uint32_t v)
+{
+    uint32_t r = 0;
+    for (uint32_t bit = 1u << 15; bit; bit >>= 1)
+    {
+        if ((r + bit) * (r + bit) <= v)
+        {
+            r += bit;
+        }
+    }
+    return r;
+}
+
+/* against a 36 x 24 mm frame, by the diagonal, x100 */
+static int rec_crop_factor(const struct rec_target * t)
+{
+    int step = rec_sensor == SENSOR_1X1 ? 1 : 3;
+    uint32_t w = t->width  * step * PITCH_NM / 1000;     /* um */
+    uint32_t h = t->height * step * PITCH_NM / 1000;
+    return FULL_FRAME_DIAG_UM * 100 / MAX(rec_isqrt(w * w + h * h), 1);
 }
 
 static int rec_get(const char *menu, const char *entry)
@@ -188,34 +285,22 @@ static int rec_get(const char *menu, const char *entry)
     return menu_get_value_from_script(menu, entry);
 }
 
-/* the mode the current settings match, or -1.  Index reads only (no
- * menu_sem: called from the menu's update).  mlv_lite's fine width step
- * (raw.res_x_fine) has no menu entry of its own and is not seen. */
-static int rec_current_mode()
+/* the current settings are the ones the choice sets at this rate.  Index
+ * reads only (no menu_sem: called from the menu's update) */
+static int rec_matches(int fps)
 {
-    if (rec_get("Movie", "RAW video") != 1 || rec_get("Movie", "FPS override") != 0)
-    {
-        return -1;
-    }
-    int format = rec_get("RAW video", "Data format");
-    int aspect = rec_get("RAW video", "Aspect ratio");
-    int preview = rec_get("RAW video", "Preview");
-    int res = rec_get("RAW video", "Resolution");
-    int crop = rec_get("Movie", "Crop mode");
-    int exact = rec_get("Crop mode", "Exact frame rate");
-    int live = rec_get("Crop mode", "Live full picture");
-
-    for (int i = 0; i < COUNT(modes); i++)
-    {
-        const struct rec_mode *m = &modes[i];
-        if (format == m->format && aspect == m->aspect && preview == m->preview
-            && crop == m->crop && (crop == CROP_OFF || exact == 1)
-            && res == m->res_index && live == m->live)
-        {
-            return i;
-        }
-    }
-    return -1;
+    struct rec_target t;
+    rec_get_target(&t, fps);
+    return rec_get("Movie", "RAW video") == 1
+        && rec_get("Movie", "FPS override") == 0
+        && rec_get("RAW video", "Data format") == formats[t.format].index
+        && rec_get("RAW video", "Aspect ratio") == t.aspect
+        && rec_get("RAW video", "Preview") == t.preview
+        && rec_get("RAW video", "Resolution") == t.res_index
+        && get_config_var("raw.res_x_fine") == t.res_fine
+        && rec_get("Movie", "Crop mode") == t.crop
+        && rec_get("Crop mode", "Live picture aspect") == t.live
+        && (t.crop == CROP_OFF || rec_get("Crop mode", "Exact frame rate") == 1);
 }
 
 /* the x5 guard is on while crop_rec has an x5 mode and RAW video is on */
@@ -228,25 +313,30 @@ static int rec_x5_guard()
 
 /* Runs in rec_task: the script setters take menu_sem, so never from a
  * menu callback.  Returns 0, or the entry that could not be set. */
-static const char * rec_apply(const struct rec_mode *m)
+static const char * rec_apply(const struct rec_target *t)
 {
     if (menu_set_value_from_script("Movie", "RAW video", 1) != 1)
         return "RAW video";
-    if (menu_set_value_from_script("RAW video", "Data format", m->format) != 1)
+    if (menu_set_value_from_script("RAW video", "Data format",
+            formats[t->format].index) != 1)
         return "Data format";
-    if (menu_set_str_value_from_script("RAW video", "Resolution", (char *) m->res, INT_MIN) != 1)
+    if (menu_set_str_value_from_script("RAW video", "Resolution",
+            (char *) res_names[t->res_index], INT_MIN) != 1)
         return "Resolution";
-    if (menu_set_value_from_script("RAW video", "Aspect ratio", m->aspect) != 1)
+    /* mlv_lite's width step has no menu entry; after Resolution, which
+     * clears it */
+    set_config_var("raw.res_x_fine", t->res_fine);
+    if (menu_set_value_from_script("RAW video", "Aspect ratio", t->aspect) != 1)
         return "Aspect ratio";
-    if (menu_set_value_from_script("RAW video", "Preview", m->preview) != 1)
+    if (menu_set_value_from_script("RAW video", "Preview", t->preview) != 1)
         return "Preview";
     if (menu_set_str_value_from_script("Movie", "FPS override", "OFF", INT_MIN) != 1)
         return "FPS override";
-    if (menu_set_value_from_script("Movie", "Crop mode", m->crop) != 1)
+    if (menu_set_value_from_script("Movie", "Crop mode", t->crop) != 1)
         return "Crop mode";
-    if (menu_set_value_from_script("Crop mode", "Live full picture", m->live) != 1)
-        return "Live full picture";
-    if (m->crop != CROP_OFF
+    if (menu_set_value_from_script("Crop mode", "Live picture aspect", t->live) != 1)
+        return "Live picture aspect";
+    if (t->crop != CROP_OFF
         && menu_set_value_from_script("Crop mode", "Exact frame rate", 1) != 1)
         return "Exact frame rate";
     return NULL;
@@ -254,13 +344,13 @@ static const char * rec_apply(const struct rec_mode *m)
 
 /* zoom changes are what make crop_rec apply its mode (PROP_LV_DISPSIZE):
  * an x5 mode chosen while in x5 goes through 1x once */
-static void rec_apply_zoom(const struct rec_mode *m)
+static void rec_apply_zoom(const struct rec_target *t)
 {
     if (!lv || RECORDING)
     {
         return;
     }
-    if (m->crop != CROP_OFF)
+    if (t->crop != CROP_OFF)
     {
         if (lv_dispsize != 1)
         {
@@ -277,16 +367,18 @@ static void rec_apply_zoom(const struct rec_mode *m)
 
 static void rec_do_apply()
 {
-    rec_mode_id = rec_usable_id(rec_mode_id);
-    const struct rec_mode *m = &modes[rec_mode_id];
-    const char *bad = rec_apply(m);
+    struct rec_target t;
+    int fps = video_mode_fps;
+    rec_get_target(&t, fps);
+    const char *bad = rec_apply(&t);
     if (bad)
     {
         snprintf(rec_result, sizeof(rec_result), "%s not set", bad);
         return;
     }
     rec_result[0] = 0;
-    rec_apply_zoom(m);
+    rec_applied_fps = fps;
+    rec_zoom_pending = 1;
 }
 
 static void rec_task()
@@ -297,16 +389,21 @@ static void rec_task()
     {
         msleep(100);
 
-        if (rec_apply_request)
+        /* settings at once, so the menu shows them applied; the zoom
+         * change once the menu is closed */
+        if (rec_apply_request && !RECORDING)
         {
-            /* applied once the menu is closed (the zoom needs it); a
-             * mode changed several times is applied once */
-            if (gui_menu_shown())
-            {
-                continue;
-            }
             rec_apply_request = 0;
             rec_do_apply();
+            continue;
+        }
+
+        if (rec_zoom_pending && !gui_menu_shown())
+        {
+            struct rec_target z;
+            rec_zoom_pending = 0;
+            rec_get_target(&z, video_mode_fps);
+            rec_apply_zoom(&z);
             continue;
         }
 
@@ -316,16 +413,15 @@ static void rec_task()
             continue;
         }
 
-        /* Canon's frame rate changed to one where the active mode does
-         * not work: its fallback, without asking */
+        /* Canon's frame rate changed, and the choice means other
+         * settings at the new one: set them, without asking */
         int t = get_ms_clock();
         if (t - last_check > 1000)
         {
             last_check = t;
-            int cur = rec_current_mode();
-            if (cur >= 0 && !rec_works_now(cur))
+            if (rec_applied_fps && video_mode_fps != rec_applied_fps
+                && rec_matches(rec_applied_fps) && !rec_matches(video_mode_fps))
             {
-                rec_mode_id = cur;
                 rec_do_apply();
                 continue;
             }
@@ -395,49 +491,59 @@ static void rec_preparing_cbr(uint32_t event, void *ctx, mlv_hdr_t *hdr)
     }
 }
 
-/* the menu's position follows the chosen mode */
-static void rec_sync_pos()
+/* a change applies by itself */
+static MENU_SELECT_FUNC(rec_choice_select)
 {
-    rec_build_list();
-    int id = rec_usable_id(rec_mode_id);
-    rec_mode_pos = 0;
-    for (int i = 0; i < rec_list_len; i++)
+    int * value = priv;
+    int count = value == &rec_depth ? COUNT(formats)
+        : value == &rec_ratio
+            ? (rec_sensor == SENSOR_1X1 ? COUNT(aspects) : ASPECTS_3X3)
+            : 2;
+    *value = MOD(MIN(*value, count - 1) + delta, count);
+    /* the full-width aspects are 1x1 only */
+    if (value == &rec_sensor && rec_sensor == SENSOR_3X3)
     {
-        if (rec_list[i] == id)
-        {
-            rec_mode_pos = i;
-        }
+        rec_ratio = MIN(rec_ratio, ASPECTS_3X3 - 1);
+    }
+    rec_apply_request = 1;
+}
+
+static MENU_UPDATE_FUNC(rec_ratio_update)
+{
+    entry->max = (rec_sensor == SENSOR_1X1 ? COUNT(aspects) : ASPECTS_3X3) - 1;
+    if (rec_sensor == SENSOR_1X1 && rec_ratio == ASPECT_INDEX_WIDE)
+    {
+        MENU_SET_WARNING(MENU_WARN_ADVICE, video_mode_fps == 30
+            ? "Wide is 25 fps only: recording Full."
+            : "Black screen while recording. Exposure 1/250 or longer.");
     }
 }
 
-static MENU_SELECT_FUNC(rec_mode_select)
+static MENU_SELECT_FUNC(rec_framing_select)
 {
-    rec_sync_pos();
-    if (rec_list_len == 0)
+    if (rec_sensor == SENSOR_1X1)
     {
-        return;
+        rec_framing = !rec_framing;
     }
-    rec_mode_pos = MOD(rec_mode_pos + delta, rec_list_len);
-    rec_mode_id = rec_list[rec_mode_pos];
-    rec_apply_request = 1;
+}
+
+static MENU_UPDATE_FUNC(rec_framing_update)
+{
+    if (rec_sensor != SENSOR_1X1)
+    {
+        MENU_SET_ENABLED(0);
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "For Crop mode only.");
+    }
+    else if (!rec_framing && aspects[rec_ratio_used(video_mode_fps)].w1 < 1712)
+    {
+        MENU_SET_WARNING(MENU_WARN_ADVICE,
+            "16:9 and squarer always show the framing preview.");
+    }
 }
 
 static MENU_SELECT_FUNC(rec_apply_select)
 {
     rec_apply_request = 1;
-}
-
-static MENU_UPDATE_FUNC(rec_mode_update)
-{
-    rec_sync_pos();
-    entry->max = MAX(rec_list_len - 1, 0);
-    /* the default value was drawn from rec_mode_pos before this sync */
-    if (rec_list_len)
-    {
-        MENU_SET_VALUE("%s", rec_choices[rec_mode_pos]);
-    }
-    MENU_SET_HELP("%s", modes[rec_usable_id(rec_mode_id)].help);
-    MENU_SET_WARNING(MENU_WARN_INFO, "Modes for %s (Canon menu: Video system).", rec_fps_name());
 }
 
 static MENU_UPDATE_FUNC(rec_main_update)
@@ -446,7 +552,43 @@ static MENU_UPDATE_FUNC(rec_main_update)
     {
         return;
     }
-    MENU_SET_VALUE("%s", rec_fps_name());
+    struct rec_target t;
+    rec_get_target(&t, video_mode_fps);
+    MENU_SET_VALUE("%dx%d, %s", t.width, t.height, rec_fps_name());
+}
+
+static MENU_UPDATE_FUNC(rec_format_update)
+{
+    if (rec_format_used(video_mode_fps) != rec_depth)
+    {
+        MENU_SET_WARNING(MENU_WARN_ADVICE,
+            "This size records lossless: see Records below.");
+    }
+}
+
+static MENU_UPDATE_FUNC(rec_size_update)
+{
+    struct rec_target t;
+    rec_get_target(&t, video_mode_fps);
+    MENU_SET_VALUE("%dx%d %s", t.width, t.height, format_names[t.format]);
+}
+
+static MENU_UPDATE_FUNC(rec_crop_update)
+{
+    struct rec_target t;
+    rec_get_target(&t, video_mode_fps);
+    int c = rec_crop_factor(&t);
+    MENU_SET_VALUE("%d.%02dx", c / 100, c % 100);
+}
+
+static MENU_UPDATE_FUNC(rec_rate_update)
+{
+    struct rec_target t;
+    rec_get_target(&t, video_mode_fps);
+    int kb = rec_data_rate(&t);
+    MENU_SET_VALUE("%s%d.%d MB/s%s",
+        formats[t.format].lossless ? "about " : "", kb / 1000, kb % 1000 / 100,
+        kb > CARD_KB_S ? ", short clips" : "");
 }
 
 static MENU_UPDATE_FUNC(rec_apply_update)
@@ -455,9 +597,10 @@ static MENU_UPDATE_FUNC(rec_apply_update)
     {
         MENU_SET_VALUE("%s", rec_result);
     }
-    else if (rec_current_mode() != rec_usable_id(rec_mode_id))
+    else
     {
-        MENU_SET_VALUE("settings changed");
+        MENU_SET_VALUE("%s",
+            rec_matches(video_mode_fps) ? "applied" : "press SET to apply");
     }
 }
 
@@ -467,7 +610,7 @@ static struct menu_entry rec_menu[] =
         .name = "1100D recording",
         .update = rec_main_update,
         .select = menu_open_submenu,
-        .help = "Pick a mode and record. Shows Canon's frame rate.",
+        .help = "Mode, aspect ratio and format; shows what gets recorded.",
         .help2 = "Sets RAW video, Crop mode and FPS override for you.",
         .depends_on = DEP_MOVIE_MODE,
         .submenu_width = 720,
@@ -475,17 +618,63 @@ static struct menu_entry rec_menu[] =
         {
             {
                 .name = "Mode",
-                .priv = &rec_mode_pos,
-                .max = COUNT(modes) - 1,
-                .choices = rec_choices,
-                .select = rec_mode_select,
-                .update = rec_mode_update,
+                .priv = &rec_sensor,
+                .max = 1,
+                .choices = CHOICES("Normal", "Crop"),
+                .select = rec_choice_select,
+                .help = "Normal: whole sensor. Crop: x5 sensor crop, sharper.",
             },
             {
-                .name = "Apply",
+                .name = "Aspect ratio",
+                .priv = &rec_ratio,
+                .max = COUNT(aspects) - 1,
+                .choices = CHOICES("4:3", "3:2", "16:9", "2.39:1", "2.76:1",
+                                   "Full 3:1", "Wide 3.5:1"),
+                .select = rec_choice_select,
+                .update = rec_ratio_update,
+                .help = "Shape of the picture. Full and Wide: all of x5's width.",
+            },
+            {
+                .name = "Format",
+                .priv = &rec_depth,
+                .max = COUNT(formats) - 1,
+                .choices = CHOICES("14bit lossless", "12bit lossless",
+                                   "10bit lossless", "14bit uncompressed",
+                                   "12bit uncompressed", "10bit uncompressed"),
+                .select = rec_choice_select,
+                .update = rec_format_update,
+                .help = "Lossless: smaller files. Uncompressed: larger.",
+            },
+            {
+                .name = "Keep framing preview",
+                .priv = &rec_framing,
+                .max = 1,
+                .select = rec_framing_select,
+                .update = rec_framing_update,
+                .help = "Crop recording: grey preview of the exact frame.",
+                .help2 = "OFF: Canon's colour view, on 2.39:1 and wider only.",
+            },
+            {
+                .name = "Records",
+                .update = rec_size_update,
+                .icon_type = IT_TEXT,
+            },
+            {
+                .name = "Crop factor",
+                .update = rec_crop_update,
+                .icon_type = IT_TEXT,
+            },
+            {
+                .name = "Data rate",
+                .update = rec_rate_update,
+                .icon_type = IT_TEXT,
+            },
+            {
+                .name = "Settings",
                 .select = rec_apply_select,
                 .update = rec_apply_update,
-                .help = "Set the mode again, after a change in RAW video or Crop mode.",
+                .help = "Choices apply by themselves. SET applies them again,",
+                .help2 = "after a change in the RAW video or Crop mode menus.",
             },
             MENU_EOL,
         },
@@ -499,7 +688,6 @@ static unsigned int rec_init()
     {
         return 0;
     }
-    rec_build_list();
     menu_add("Movie", rec_menu, COUNT(rec_menu));
     mlv_rec_register_cbr(MLV_REC_EVENT_PREPARING, rec_preparing_cbr, NULL);
     task_create("rec1100", 0x1e, 0x1000, rec_task, 0);
@@ -521,5 +709,8 @@ MODULE_CBRS_START()
 MODULE_CBRS_END()
 
 MODULE_CONFIGS_START()
-    MODULE_CONFIG(rec_mode_id)
+    MODULE_CONFIG(rec_sensor)
+    MODULE_CONFIG(rec_ratio)
+    MODULE_CONFIG(rec_depth)
+    MODULE_CONFIG(rec_framing)
 MODULE_CONFIGS_END()

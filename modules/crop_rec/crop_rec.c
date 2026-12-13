@@ -1788,49 +1788,64 @@ static int FAST x5_ir_table(uint32_t* regs, int width)
     return 0;
 }
 
-/* 1100D: Canon's 1x LiveView without the black borders of its raw window
- * ("Live full picture").  The window starts after the optical black
- * (68 columns, 16 lines) and ends where Canon's does: 1424 x 950, which
- * mlv_lite records, losslessly too, with nothing to crop afterwards.
+/* 1100D: Canon's 1x LiveView without the black borders of its raw window,
+ * and cut to an aspect ratio ("Live picture aspect").  The full picture
+ * starts after the optical black (68 columns, 16 lines) and ends where
+ * Canon's window does: 1424 x 950.  The other aspects are centred in it.
+ * mlv_lite records the window, losslessly too: nothing to crop afterwards.
  *
  * Cutting the window alone freezes Canon's view (T3-M61): its picture
  * chain holds the frame size in many registers, so they are all replaced
  * as engio_write loads Canon's 1x lists (crop_chain_1100d.h; T3-M92).
- * OPE's margins shrink by what the window lost, so it cuts the same
- * sensor area as before and every scaler and output keeps Canon's value:
- * the screen shows exactly what Canon shows.
- *
- * Not clean yet: with a cut window Canon's statistics (flicker,
- * histogram...; which ones is not known) do not finish, one engine error
- * per frame, and Canon asserts at 32 in a row: the history is cleared
- * every vsync. */
-static const struct crop_cfg live1x_cfg =
-    /* x0  y0    w     d   ml mr  mt mb  out dec stats */
-    {  72, 16, 1424, 951,  3,  5,  6, 2,  214, 4, 1 };
+ * For 1424 x 950 OPE's margins shrink by what the window lost, so it cuts
+ * the same sensor area as before and every output keeps Canon's value.
+ * The cut ones write fewer lines (or, 4:3, shorter lines) to the screen
+ * buffer, centred (live1x_edmac_hook). */
+static const struct crop_cfg live1x_cfgs[] =
+{
+    /* x0   y0     w     d   ml mr  mt mb  out dec stats disp_w */
+    {  72,  16, 1424, 951,  3,  5,  6, 2,  214, 4, 1, 720 },   /* 3:2 */
+    { 152,  16, 1264, 949,  3,  5,  6, 4,  214, 4, 1, 640 },   /* 4:3 */
+    {  72,  90, 1424, 801,  3,  5,  8, 6,  179, 4, 1, 720 },   /* 16:9 */
+    {  72, 192, 1424, 597,  3,  5,  4, 2,  134, 4, 1, 720 },   /* 2.39:1 */
+    {  72, 232, 1424, 517,  3,  5,  4, 2,  116, 4, 1, 720 },   /* 2.76:1 */
+};
+static const char * const live1x_names[] =
+    { "3:2", "4:3", "16:9", "2.39:1", "2.76:1" };
 #define LIVE1X_CANON_A      0x000202FC
 
 /* Its own setting, not a "Crop mode": rec1100 takes every Crop mode for
- * an x5 one and keeps the camera in x5 (T3-M93, T3-M94) */
+ * an x5 one and keeps the camera in x5 (T3-M93, T3-M94).  0: off, else
+ * 1 + index in live1x_cfgs */
 static CONFIG_INT("crop.live_full", live1x_on, 0);
 
 /* Not with RAW video off: Canon's H.264 recording expects its own window */
 static const struct crop_cfg * live1x_wanted(void)
 {
-    if (!is_1100D || !live1x_on || !is_movie_mode()
-        || video_mode_resolution != 1 || !get_config_var("raw.video.enabled"))
+    if (!is_1100D || live1x_on < 1 || live1x_on > COUNT(live1x_cfgs)
+        || !is_movie_mode() || video_mode_resolution != 1
+        || !get_config_var("raw.video.enabled"))
     {
         return NULL;
     }
-    return &live1x_cfg;
+    return &live1x_cfgs[live1x_on - 1];
 }
 
-/* our window, if the camera has it now */
-static const struct crop_cfg * live1x_applied(void)
+/* our window, if the camera has one now */
+static const struct crop_cfg * FAST live1x_applied(void)
 {
-    uint32_t a, b;
-    crop_window(&live1x_cfg, &a, &b);
-    return (shamem_read(0xC0F06084) == a && shamem_read(0xC0F06088) == b)
-        ? &live1x_cfg : NULL;
+    uint32_t now_a = shamem_read(0xC0F06084);
+    uint32_t now_b = shamem_read(0xC0F06088);
+    for (int i = 0; i < COUNT(live1x_cfgs); i++)
+    {
+        uint32_t a, b;
+        crop_window(&live1x_cfgs[i], &a, &b);
+        if (now_a == a && now_b == b)
+        {
+            return &live1x_cfgs[i];
+        }
+    }
+    return NULL;
 }
 
 static int live1x_needs_refresh(void)
@@ -1910,6 +1925,94 @@ static void FAST live1x_check_hook(uint32_t * regs, uint32_t * stack, uint32_t p
         regs[6] = 0;
         regs[9] = 0;
     }
+}
+
+/* Canon's SetEDmac (1100D 1.0.5): channel, address.  Every screen path
+ * points EDMAC 3 at the screen buffer with it: Canon centres its narrow
+ * modes there (their line skip is C0F04318), and ours is centred the same
+ * way in the 720 x 214 picture area.  Hooked here and not in one path:
+ * movie mode's live view is Rec_720p_StartVramPath's (FF4A72F4), not
+ * LVx1's, though the camera logs name LVx1 at its start (T3-M101). */
+#define SET_EDMAC           0xFF1D34CC
+#define SET_EDMAC_INSTR     0xE92D40FE      /* push {r1-r7, lr} */
+
+/* the screen paths' code */
+#define SCREEN_PATHS        0xFF49B000
+#define SCREEN_PATHS_SIZE   0x18000
+
+/* black (chroma is signed) around the picture: Canon no longer writes it */
+static void live1x_blank(uint32_t buf, int x, int y, int w, int h)
+{
+    for (int l = 0; l < 240; l++)
+    {
+        uint8_t * p = UNCACHEABLE(buf + l * 1440);
+        if (l < y || l >= y + h)
+        {
+            memset(p, 0, 1440);
+        }
+        else
+        {
+            memset(p, 0, 2 * x);
+            memset(p + 2 * (x + w), 0, 1440 - 2 * (x + w));
+        }
+    }
+}
+
+/* a few words per bar line: is anything but black there? */
+static int FAST live1x_bars_dirty(uint32_t buf, int x, int y, int w, int h)
+{
+    for (int l = 0; l < 240; l++)
+    {
+        const volatile uint32_t * p =
+            (const volatile uint32_t *) UNCACHEABLE(buf + l * 1440);
+        int bar = l < y || l >= y + h;
+        if (!bar && !x)
+        {
+            continue;
+        }
+        /* a word is two pixels; in a bar line: left and middle, beside
+         * the picture: left and right */
+        uint32_t v = p[0];
+        if (!v)
+        {
+            v = p[bar ? 180 : (x + w) / 2];
+        }
+        if (v)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void FAST live1x_edmac_hook(uint32_t * regs, uint32_t * stack, uint32_t pc)
+{
+    if (regs[0] != 3)
+    {
+        return;
+    }
+
+    uint32_t lr = regs[13];     /* the caller */
+    const struct crop_cfg * c = live1x_applied();
+    uint32_t buf = regs[1];
+    if (lr - SCREEN_PATHS >= SCREEN_PATHS_SIZE || !c || !buf)
+    {
+        return;
+    }
+
+    int w = crop_disp_w(c);
+    int h = c->out_lines;
+    int x = (720 - w) / 2;
+    int y = (214 - h) / 2;
+
+    /* what Canon no longer writes keeps older pictures: black it, checked
+     * on every frame */
+    if (live1x_bars_dirty(buf, x, y, w, h))
+    {
+        live1x_blank(buf, x, y, w, h);
+    }
+
+    regs[1] = buf + y * 1440 + x * 2;
 }
 
 /* Canon's Evf task, every frame */
@@ -2139,6 +2242,8 @@ static void update_patch()
             {
                 patch_hook_function(EVF_CHECK, EVF_CHECK_INSTR,
                     &live1x_check_hook, "crop_rec: show frames of the cut window");
+                patch_hook_function(SET_EDMAC, SET_EDMAC_INSTR,
+                    &live1x_edmac_hook, "crop_rec: centre the cut picture");
             }
             patch_active = 1;
         }
@@ -2160,6 +2265,7 @@ static void update_patch()
             if (is_1100D)
             {
                 unpatch_memory(EVF_CHECK);
+                unpatch_memory(SET_EDMAC);
             }
             patch_active = 0;
             crop_preset = 0;
@@ -2269,12 +2375,13 @@ static struct menu_entry crop_1100d_children[] =
         .help2      = "Changes timer B between frames. OFF: one fixed timer B.",
     },
     {
-        .name       = "Live full picture",
+        .name       = "Live picture aspect",
         .priv       = &live1x_on,
         .update     = live1x_update,
-        .max        = 1,
-        .help       = "1x: record 1424x950 without black borders, live view.",
-        .help2      = "720p movie, RAW video on. Data format: lossless.",
+        .max        = 5,
+        .choices    = CHOICES("OFF", "3:2", "4:3", "16:9", "2.39:1", "2.76:1"),
+        .help       = "1x: record without black borders, cut to this, live view.",
+        .help2      = "720p movie, RAW video on. 3:2 is the whole picture.",
     },
     MENU_EOL,
 };
@@ -2664,7 +2771,8 @@ static LVINFO_UPDATE_FUNC(crop_info)
     const struct crop_cfg * full = is_1100D ? live1x_applied() : NULL;
     if (full && lv_dispsize == 1)
     {
-        STR_APPEND(buffer, "%sfull", buffer[0] ? " " : "");
+        STR_APPEND(buffer, "%s%s", buffer[0] ? " " : "",
+            live1x_names[full - live1x_cfgs]);
     }
 
 warn:

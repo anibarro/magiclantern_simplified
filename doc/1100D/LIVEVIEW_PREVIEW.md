@@ -231,7 +231,7 @@ this (Preview "Real-time", T3-M91).  Live view with a cropped recording
 would need the display path (OPE, C0F11, C0F25 sizes) set up for the
 crop: not done.
 
-Cropped recording with a live view, not tried yet: every size (and
+Cropped recording with a live view (done later, below): every size (and
 scaling) register of the 1x chain set for the crop together, best in
 Canon's mode-entry lists (crop_rec's engio_write hook, as for x5 wide).
 Tried: the raw window alone (frozen, T3-M61), window plus OPE's window
@@ -280,3 +280,31 @@ The chain alone leaves the screen frozen: Canon's WB statistics path
 then releases neither image buffer.  crop_rec tells it at FF0F8A70 that
 there was no error.  T3-M92 measured buffers, so it did not show this.
 
+## Aspect ratios ("Live picture aspect", 2026-12-13)
+
+The same chain replacement with a cut window per aspect
+(`live1x_cfgs` in crop_rec.c), centred in the 1424x950 picture:
+1264x948 (4:3), 1424x950 (3:2), 1424x800, 1424x596, 1424x516.  Run on
+the camera at 25 fps (T3-M99 to T3-M101); not at 29.97.
+
+What the screen needs beyond the full picture:
+
+- **Fewer lines** (16:9 and wider): the outputs write 179, 134 or 116
+  lines of 720 pixels, the same scale as the full picture within 0.3%.
+- **Shorter lines** (4:3): 640 pixels per line.  The screen registers
+  take the width, and EDMAC 3's line skip `C0F04318` = 1440 - 1280, as
+  Canon's own 640-pixel lists do.
+- **Centring**: every screen path points EDMAC 3 at the buffer with
+  Canon's SetEDmac (FF1D34CC; Canon's 640-pixel mode adds 0x50 bytes
+  there).  A hook there, for channel 3 from the screen paths' code, adds
+  the offset to the 720x214 picture area.  A first hook on
+  `LVx1_StartVramPath` (FF49C878) did nothing on the camera (T3-M100):
+  movie mode's live view is `Rec_720p_StartVramPath`'s (FF4A72F4), though
+  the camera logs name the LVx1 path when it starts.  x5 is
+  `LVx5_StartVramPath`'s.  (Callers of SetEDmac, T3-M101.)
+- **Bars**: what Canon no longer writes keeps old pictures (magenta in
+  the T3-M92 dumps), so the same hook checks the bars of every frame and
+  blacks them.
+
+Every register value for the five windows was computed with the
+camera's header on the PC: no invalid scaler, no upscaling.

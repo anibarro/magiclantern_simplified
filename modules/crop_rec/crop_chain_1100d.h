@@ -3,7 +3,7 @@
  *
  * Every size in Canon's lists follows from the raw window (W columns,
  * D + 1 lines), OPE's margins and the number of lines on screen.  The
- * scalers are ratios out / in = num / den, written as
+ * scalers are ratios out / in = num / den (both up to 255), written as
  * (256 / num) << 16 | num << 8 | den (V of the small output: no top
  * field).  The formulas give Canon's own values for 1x (1496 x 968) and,
  * for the display and small outputs, for x5 (checked on a PC). */
@@ -18,7 +18,15 @@ struct crop_cfg
     int out_lines;      /* lines written to the LiveView buffer */
     int dec;            /* vertical decimation after the scaler */
     int stats;          /* 1: also the statistics block (0x8B50) */
+    int disp_w;         /* pixels per line written to the LiveView buffer,
+                           0 = all 720; narrower needs the buffer offset
+                           Canon's own narrow modes use (crop_rec) */
 };
+
+static inline int crop_disp_w(const struct crop_cfg * c)
+{
+    return c->disp_w ? c->disp_w : 720;
+}
 
 /* 0 if the ratio does not fit */
 static inline uint32_t crop_scaler(int out, int in)
@@ -57,6 +65,8 @@ static const uint32_t crop_canon[][2] =
     { 0xC0F11310, 0x03570000 }, { 0xC0F11588, 0x00000003 },
     { 0xC0F11590, 0x00D502CF }, { 0xC0F11450, 0x00D502CF },
     { 0xC0F04310, 0x00D505A0 },
+    /* bytes to skip after each line: 1440 - the line (value 0 in 1x) */
+    { 0xC0F04318, 0x00000000 },
     { 0xC0F11348, 0x0010103B }, { 0xC0F11388, 0x0000103B },
     { 0xC0F11354, 0x00FF0588 }, { 0xC0F11394, 0x03AF0587 },
 };
@@ -78,6 +88,7 @@ static inline uint32_t crop_value(const struct crop_cfg * c, int i)
     int wo = c->w - c->ml - c->mr;              /* OPE's output */
     int ho = lines - c->mt - c->mb;
     int r = c->out_lines * c->dec;              /* before decimation */
+    int dw = crop_disp_w(c);
     uint32_t a, b;
     crop_window(c, &a, &b);
 
@@ -104,14 +115,15 @@ static inline uint32_t crop_value(const struct crop_cfg * c, int i)
         case 0xC0F2500C:
         case 0xC0F25054: return wo - 1;
         case 0xC0F112D4: return CROP_HL(ho - 1, wo);
-        case 0xC0F112C8: return crop_scaler(720, wo);
-        case 0xC0F11314: return CROP_HL(ho - 1, 719);
+        case 0xC0F112C8: return crop_scaler(dw, wo);
+        case 0xC0F11314: return CROP_HL(ho - 1, dw - 1);
         case 0xC0F11308: return crop_scaler(r, ho);
         case 0xC0F11310: return CROP_HL(r - 1, 0);
         case 0xC0F11588: return c->dec - 1;
         case 0xC0F11590:
-        case 0xC0F11450: return CROP_HL(c->out_lines - 1, 719);
-        case 0xC0F04310: return CROP_HL(c->out_lines - 1, 1440);
+        case 0xC0F11450: return CROP_HL(c->out_lines - 1, dw - 1);
+        case 0xC0F04310: return CROP_HL(c->out_lines - 1, 2 * dw);
+        case 0xC0F04318: return 1440 - 2 * dw;
         case 0xC0F11348: return crop_scaler(384, wo);
         case 0xC0F11388: return crop_scaler(256, ho) & 0xFFFF;
         case 0xC0F11354: return CROP_HL(255, wo);

@@ -20,63 +20,91 @@ What the user asked for:
 
 ## The module: `modules/rec1100/`
 
-LLM-written (Claude), builds without warnings, every import in
-`platform/1100D.105/build/t3_105.sym`.  First version run in T3-M71;
-this menu not run yet.  Only active on the 1100D 1.0.5 (`is_camera`).
-
-Movie menu:
+LLM-written (Claude), only active on the 1100D 1.0.5 (`is_camera`).
+The first version listed whole modes by size; on 2026-12-13 the user
+asked for an aspect ratio and a mode (3x3 / 1x1) setting instead, with
+the resolution, crop factor and data rate shown, and a cropped live
+view per aspect in 3x3.  After T3-M99: every bit depth and both
+compressions, full-width 1x1 aspects, and text-only info rows.
 
 ```
-1100D recording              25 fps
-   Mode     2160x716 / 10bit lossless
-   Apply
+1100D recording          1424x950, 25 fps
+   Mode           Normal (3x3) | Crop (1x1)
+   Aspect ratio   4:3 | 3:2 | 16:9 | 2.39:1 | 2.76:1 | (1x1) Full 3:1 | Wide 3.5:1
+   Format         14 / 12 / 10-bit, lossless or uncompressed
+   Records        1424x950 10bit lossless      (text)
+   Crop factor    1.62x                        (text)
+   Data rate      about 21.1 MB/s              (text)
+   Settings       applied
 ```
 
-- The **1100D recording** line shows Canon's frame rate (Setup >
-  Video system: PAL 25 fps, NTSC 29.97 fps).  It only opens the
-  submenu; the rate is changed in Canon's menu.
-- **Mode** lists only the modes that work at that rate.  A change is
-  applied when the menu closes (changed several times: applied once).
-- **Apply** sets the chosen mode again; it reads "settings changed"
-  when RAW video or Crop mode no longer match it.
-- If Canon's rate changes to one where the active mode does not work,
-  the module switches to that mode's fallback by itself (1424x948 or
-  1424x800 uncompressed -> 1280x720 uncompressed).
+A choice applies by itself (the x5 zoom once the menu is closed);
+"Settings" reads "press SET to apply" after a change in the RAW video or
+Crop mode menus.  Saved as `rec1100.sensor`, `rec1100.ratio`,
+`rec1100.depth`.
+
+| aspect | 3x3 | crop | 1x1 | crop |
+|---|---|---|---|---|
+| 4:3 | 1264x948 | 1.75x | 960x716 | 6.95x |
+| 3:2 | 1424x950 | 1.62x | 1072x716 | 6.45x |
+| 16:9 | 1424x800 | 1.70x | 1280x716 | 5.67x |
+| 2.39:1 | 1424x596 | 1.79x | 1712x716 | 4.48x |
+| 2.76:1 | 1424x516 | 1.83x | 1976x716 | 3.96x |
+| Full 3:1 | | | 2160x716 | 3.65x |
+| Wide 3.5:1 | | | 2536x716 | 3.15x |
+
+Crop factor: diagonal of a 36x24 mm frame over the diagonal of the
+sensor area recorded (pixel pitch 22.2 mm / 4272).  Data rate:
+uncompressed exactly; lossless "about", at 9 / 7 / 5 bits per pixel for
+14 / 12 / 10-bit.
+
+What each choice sets:
+
+| | 3x3 | 1x1 |
+|---|---|---|
+| RAW video > Data format | 10-bit lossless or 10-bit | 10-bit lossless |
+| RAW video > Resolution | "1600" (clamped to the window) | the width: preset + `raw.res_x_fine` |
+| RAW video > Aspect ratio | 1:1 (taller than every window) | 1:1 (all 716 lines) |
+| RAW video > Preview | Real-time (Canon's live view) | Framing |
+| Movie > Crop mode | OFF | x5 at movie FPS, Exact frame rate ON |
+| Crop mode > Live picture aspect | the aspect | OFF |
+| Movie > FPS override | OFF | OFF |
+
+- **3x3**: crop_rec cuts Canon's raw window ("Live picture aspect",
+  doc/1100D/LIVEVIEW_PREVIEW.md), so Canon's live view shows exactly the
+  recorded picture, for both formats.
+- **1x1**: Canon's x5 readout, columns cut by mlv_lite; lossless only.
+- **29.97 fps** (NTSC): uncompressed 3x3 4:3 and 3:2 record lossless
+  (over 45 MB/s; 1424x948 uncompressed ended in Canon's Evf assert,
+  M09-1316); uncompressed 3x3 16:9 records 1280x720 of Canon's own
+  window.  Wide records Full.  The cut windows have not run at 29.97.
+- **Wide 3.5:1**: x5 wide crop mode, lossless only, black screen while
+  recording, exposures of 1/250 or longer (M10-1536).
+- **Narrow 1x1**: under 1712 columns (16:9 and squarer) mlv_lite shows
+  its framing preview while recording instead of Canon's x5 view (frozen
+  at 960 and 1280, T3-M99, T3-M100).  "Keep framing preview" (saved as
+  `rec1100.framing`) does so at any width.
 
 How it sets the other modules: the calls Lua's `menu.set` / `menu.get`
 use (`menu_set_value_from_script`, `menu_set_str_value_from_script`,
-`menu_get_value_from_script`, exported by the core).  The setters take
-`menu_sem` (FPS override has a select function and is cycled), so they
-run in the module's own task, after the menu closes.
-
-| entry set | how |
-|---|---|
-| Movie > RAW video | 1 |
-| RAW video > Data format, Aspect ratio, Preview | index |
-| RAW video > Resolution | by name ("1280", "1600", "2240"); mlv_lite clamps to the frame (1424 in 1x, 2160 in x5) |
-| Movie > FPS override | "OFF" |
-| Movie > Crop mode | index (1100D list: OFF, x5 at movie FPS, x5 wide) |
-| Crop mode > Exact frame rate | 1 in the x5 mode |
+`menu_get_value_from_script`, exported by the core), and
+`set_config_var` for `raw.res_x_fine`, which has no menu entry.  The
+setters take `menu_sem` (FPS override has a select function and is
+cycled), so they run in the module's own task, after the menu closes.
 
 "11...8-bit lossless" is always 10-bit on the 1100D (`live_bpp`: the
 encoder drops the low bits itself), hence "10bit lossless".
 
-## The modes
+## Results behind the sizes
 
-| mode | sets | 25 fps | 29.97 fps |
-|---|---|---|---|
-| 2160x716 / 10bit lossless | lossless, 2240, 16:9, Framing, Crop "x5 at movie FPS", Exact ON | listed: continuous (T3-M69, M09-1448) | listed: continuous (T3-M69, T3-M70) |
-| 1424x950 / 10bit lossless | lossless, 1600, 3:2, Framing, Crop OFF | listed: good (M09-1447) | listed: good (M09-1313..1315) |
-| 1424x948 / 10bit | 10-bit, 1600, 3:2, Real-time, Crop OFF | listed: 147 frames, 5.9 s (M09-1446) | **not listed**: Canon's Evf assert twice (M09-1316, M09-1452) |
-| 1424x800 / 10bit | 10-bit, 1600 (1424), 16:9, Real-time, Crop OFF | listed: 341 frames, no gaps, 35.6 MB/s (M09-1514, user: "works well") | **not listed**: 42.7 MB/s, not tried |
-| 1280x720 / 10bit | 10-bit, 1280, 16:9, Real-time, Crop OFF | listed: 150 frames (M09-1445) | listed: 374 and 85 frames (M09-1450, 1451) |
-| 2536x716 / 10bit lossless | lossless, 2560, 16:9, Framing, Crop "x5 wide" | listed: 364 frames at 38 MB/s; buffer full after 183 at 43 MB/s (M10-1353, 1354) | **not listed**: picture broken at 1/250 (M10-1536, T3-M81) |
-
-x5 wide was first 3056x716 at 25 fps and not listed: in T3-M71 it
-recorded 327 frames of garbage (most values below the black level, rows
-uneven).  Since T3-M74 it is 2536x716 at 25 fps too.  Its thin horizontal
-lines are gone (T3-M79).  At 29.97 it has only 148 blank lines and breaks
-with exposures shorter than those (T3-M81): 25 fps only.
+| size, format | 25 fps | 29.97 fps |
+|---|---|---|
+| 2160x716 lossless (x5) | continuous (T3-M69, M09-1448) | continuous (T3-M69, T3-M70) |
+| 1424x950 lossless, live view (full window) | continuous, live view good (T3-M97, M13-1430/1431) | not run |
+| 1424x948 uncompressed | 147 frames, 5.9 s (M09-1446) | Canon's Evf assert twice (M09-1316, M09-1452) |
+| 1424x800 uncompressed (mlv_lite's crop) | 341 frames, no gaps, 35.6 MB/s (M09-1514) | not run (42.7 MB/s) |
+| 1280x720 uncompressed | 150 frames (M09-1445) | 374 and 85 frames (M09-1450, 1451) |
+| 2536x716 lossless (x5 wide) | 364 frames at 38 MB/s; buffer full after 183 at 43 MB/s (M10-1353, 1354) | picture broken at 1/250 (M10-1536, T3-M81) |
 
 ## x5 zoom handling
 
@@ -125,4 +153,4 @@ them (M09-1510, 1511), as were 14-bit and 12-bit lossless 1424x950 at
   Which readout setting goes wrong at short exposures is not known;
   the shutter threshold lies between 3.5 and 11 ms.
 - mlv_lite's fine width step (`raw.res_x_fine`) has no menu entry; the
-  module cannot reset or see it.
+  module sets and reads it as a config variable.

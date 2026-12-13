@@ -1022,10 +1022,10 @@ int raw_update_params_work()
         skip_top = zoom ? 46 : 16;
         skip_left = zoom ? 72 : 68;
         skip_bottom = zoom ? 2 : 0;
-        /* crop_rec's "Live full picture": Canon's 1x window starting
-         * after its black borders, nothing to skip */
-        if (!zoom && shamem_read(0xC0F06084) == 0x00120320
-            && shamem_read(0xC0F06088) == 0x03C905E8)
+        /* a 1x window starting past Canon's black borders (crop_rec's
+         * "Live picture aspect"): nothing to skip */
+        uint32_t window = zoom ? 0 : shamem_read(0xC0F06084);
+        if ((window >> 16) >= 0x12 && (window & 0xFFFF) >= 0x320)
         {
             skip_top = 0;
             skip_left = 0;
