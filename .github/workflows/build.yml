@@ -79,6 +79,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      # for the notes; before the download, a checkout empties the folder
+      - uses: actions/checkout@v5
+
       - uses: actions/download-artifact@v7
         with:
           pattern: magiclantern-*
@@ -89,10 +92,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
-          cat > notes.md <<'NOTES'
-          Automated build. Unzip onto a card that has the ML bootflag set.
-          Experimental: use at your own risk.
-          NOTES
           gh release create "$GITHUB_REF_NAME" --repo "$REPO" \
-              --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag \
+              --title "Magic Lantern for Canon 1100D ${GITHUB_REF_NAME#1100D-}" \
+              --notes-file doc/1100D/RELEASE_NOTES.md --verify-tag \
               dist/*.zip
