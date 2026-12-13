@@ -1819,12 +1819,21 @@ static const char * const live1x_names[] =
  * 1 + index in live1x_cfgs */
 static CONFIG_INT("crop.live_full", live1x_on, 0);
 
+/* At 29.97 the cut windows do not record on the 1100D: 3:2 and 4:3 show
+ * a wrapped, pink picture, and recording 16:9 crashed the camera
+ * (T3-M102).  Cause not known. */
+static int live1x_refused(void)
+{
+    return video_mode_fps == 30;
+}
+
 /* Not with RAW video off: Canon's H.264 recording expects its own window */
 static const struct crop_cfg * live1x_wanted(void)
 {
     if (!is_1100D || live1x_on < 1 || live1x_on > COUNT(live1x_cfgs)
         || !is_movie_mode() || video_mode_resolution != 1
-        || !get_config_var("raw.video.enabled"))
+        || !get_config_var("raw.video.enabled")
+        || live1x_refused())
     {
         return NULL;
     }
@@ -2358,6 +2367,10 @@ static MENU_UPDATE_FUNC(live1x_update)
     else if (!get_config_var("raw.video.enabled"))
     {
         MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Turn RAW video on: H.264 needs Canon's window.");
+    }
+    else if (live1x_refused())
+    {
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "25 fps only.");
     }
     else if (lv_dispsize != 1)
     {

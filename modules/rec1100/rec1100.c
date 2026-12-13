@@ -12,7 +12,8 @@
  *
  * 3x3: the whole sensor, read every third line and column; crop_rec cuts
  * Canon's raw window to the aspect ratio, so Canon's live view shows the
- * recorded picture.  1x1: Canon's x5 readout, columns cut by mlv_lite.
+ * recorded picture (not at 29.97: framing preview).  1x1: Canon's x5
+ * readout, columns cut by mlv_lite.
  * LiveView goes to x5 by itself (crop_rec applies its mode on the zoom
  * change), x10 is allowed for focusing, the zoom key in x10 goes back to
  * x5 (not to 1x), and a recording started in x10 starts in x5 (mlv_lite
@@ -37,7 +38,11 @@ extern int liveview_display_idle();
 
 /* indexes in mlv_lite's and crop_rec's choice lists (mlv_lite.c,
  * crop_rec.c crop_choices_1100d) */
+#define ASPECT_2_67_1       3
+#define ASPECT_2_39_1       5
 #define ASPECT_16_9         10
+#define ASPECT_3_2          12
+#define ASPECT_4_3          13
 #define ASPECT_1_1          16      /* taller than every frame: the height is the frame's */
 #define PREVIEW_REALTIME    1       /* Canon's live view */
 #define PREVIEW_FRAMING     2
@@ -138,7 +143,6 @@ static volatile int rec_apply_request = 0;
 static volatile int rec_zoom_pending = 0;       /* once the menu is closed */
 static volatile int rec_zoom_request = 0;       /* 0, or 5 */
 static char rec_result[32] = "";
-static int rec_applied_fps = 0;     /* Canon's rate at the last Apply */
 
 /* Canon's frame rate (Setup menu, Video system), in 1/1000 fps */
 static int rec_fps_x1000()
@@ -238,6 +242,23 @@ static void rec_get_target(struct rec_target * t, int fps)
     t->width = a->w3;
     t->height = rec_height(a->w3, f, a->h3);
     rec_set_width(t, 1600);     /* mlv_lite clamps to the frame */
+
+    /* crop_rec refuses its cut windows at 29.97 (T3-M102): mlv_lite cuts
+     * Canon's whole window instead, with its framing preview.  It has no
+     * 2.76:1; 2.67:1 is the nearest */
+    if (fps == 30)
+    {
+        static const int aspect30[ASPECTS_3X3] =
+            { ASPECT_4_3, ASPECT_3_2, ASPECT_16_9, ASPECT_2_39_1, ASPECT_2_67_1 };
+        t->live = LIVE_OFF;
+        t->preview = PREVIEW_FRAMING;
+        t->aspect = aspect30[ratio];
+        rec_set_width(t, a->w3);
+        if (ratio == ASPECTS_3X3 - 1)
+        {
+            t->height = rec_height(a->w3, f, a->w3 * 3 / 8 + 1);
+        }
+    }
 
     /* 1424x800 uncompressed at 29.97 would need 42.7 MB/s even at 10-bit:
      * 1280x720 of Canon's own window, as tested (M09-1450) */
@@ -377,7 +398,6 @@ static void rec_do_apply()
         return;
     }
     rec_result[0] = 0;
-    rec_applied_fps = fps;
     rec_zoom_pending = 1;
 }
 
@@ -385,6 +405,7 @@ static void rec_task()
 {
     int one_x_since = 0;
     int last_check = 0;
+    int seen_fps = 0;       /* Canon's frame rate, last looked at */
     TASK_LOOP
     {
         msleep(100);
@@ -413,17 +434,23 @@ static void rec_task()
             continue;
         }
 
-        /* Canon's frame rate changed, and the choice means other
-         * settings at the new one: set them, without asking */
+        /* the settings saved are the other frame rate's (Canon's video
+         * system changed, maybe with a power cycle in between), and the
+         * choice means other ones at this rate: set them, without
+         * asking.  Full-size uncompressed at 29.97 crashed Canon's Evf */
         int t = get_ms_clock();
         if (t - last_check > 1000)
         {
             last_check = t;
-            if (rec_applied_fps && video_mode_fps != rec_applied_fps
-                && rec_matches(rec_applied_fps) && !rec_matches(video_mode_fps))
+            int fps = video_mode_fps;
+            if (fps != seen_fps)
             {
-                rec_do_apply();
-                continue;
+                seen_fps = fps;
+                if (!rec_matches(fps) && rec_matches(fps == 30 ? 25 : 30))
+                {
+                    rec_do_apply();
+                    continue;
+                }
             }
         }
 
@@ -511,6 +538,11 @@ static MENU_SELECT_FUNC(rec_choice_select)
 static MENU_UPDATE_FUNC(rec_ratio_update)
 {
     entry->max = (rec_sensor == SENSOR_1X1 ? COUNT(aspects) : ASPECTS_3X3) - 1;
+    if (rec_sensor != SENSOR_1X1 && video_mode_fps == 30)
+    {
+        MENU_SET_WARNING(MENU_WARN_ADVICE,
+            "29.97 fps: grey framing preview, no live view.");
+    }
     if (rec_sensor == SENSOR_1X1 && rec_ratio == ASPECT_INDEX_WIDE)
     {
         MENU_SET_WARNING(MENU_WARN_ADVICE, video_mode_fps == 30
@@ -562,7 +594,7 @@ static MENU_UPDATE_FUNC(rec_format_update)
     if (rec_format_used(video_mode_fps) != rec_depth)
     {
         MENU_SET_WARNING(MENU_WARN_ADVICE,
-            "This size records lossless: see Records below.");
+            "This size records lossless: see Recorded as.");
     }
 }
 
@@ -570,7 +602,15 @@ static MENU_UPDATE_FUNC(rec_size_update)
 {
     struct rec_target t;
     rec_get_target(&t, video_mode_fps);
-    MENU_SET_VALUE("%dx%d %s", t.width, t.height, format_names[t.format]);
+    MENU_SET_VALUE("%dx%d", t.width, t.height);
+}
+
+/* its own row: size and format in one do not fit the value column */
+static MENU_UPDATE_FUNC(rec_as_update)
+{
+    struct rec_target t;
+    rec_get_target(&t, video_mode_fps);
+    MENU_SET_VALUE("%s", format_names[t.format]);
 }
 
 static MENU_UPDATE_FUNC(rec_crop_update)
@@ -587,8 +627,8 @@ static MENU_UPDATE_FUNC(rec_rate_update)
     rec_get_target(&t, video_mode_fps);
     int kb = rec_data_rate(&t);
     MENU_SET_VALUE("%s%d.%d MB/s%s",
-        formats[t.format].lossless ? "about " : "", kb / 1000, kb % 1000 / 100,
-        kb > CARD_KB_S ? ", short clips" : "");
+        formats[t.format].lossless ? "~" : "", kb / 1000, kb % 1000 / 100,
+        kb > CARD_KB_S ? ", short" : "");
 }
 
 static MENU_UPDATE_FUNC(rec_apply_update)
@@ -657,6 +697,11 @@ static struct menu_entry rec_menu[] =
             {
                 .name = "Records",
                 .update = rec_size_update,
+                .icon_type = IT_TEXT,
+            },
+            {
+                .name = "Recorded as",
+                .update = rec_as_update,
                 .icon_type = IT_TEXT,
             },
             {

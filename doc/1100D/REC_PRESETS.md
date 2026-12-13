@@ -60,9 +60,9 @@ uncompressed exactly; lossless "about", at 9 / 7 / 5 bits per pixel for
 
 What each choice sets:
 
-| | 3x3 | 1x1 |
+| | Normal (3x3) | Crop (1x1) |
 |---|---|---|
-| RAW video > Data format | 10-bit lossless or 10-bit | 10-bit lossless |
+| RAW video > Data format | the chosen one | the chosen one |
 | RAW video > Resolution | "1600" (clamped to the window) | the width: preset + `raw.res_x_fine` |
 | RAW video > Aspect ratio | 1:1 (taller than every window) | 1:1 (all 716 lines) |
 | RAW video > Preview | Real-time (Canon's live view) | Framing |
@@ -72,12 +72,21 @@ What each choice sets:
 
 - **3x3**: crop_rec cuts Canon's raw window ("Live picture aspect",
   doc/1100D/LIVEVIEW_PREVIEW.md), so Canon's live view shows exactly the
-  recorded picture, for both formats.
-- **1x1**: Canon's x5 readout, columns cut by mlv_lite; lossless only.
-- **29.97 fps** (NTSC): uncompressed 3x3 4:3 and 3:2 record lossless
-  (over 45 MB/s; 1424x948 uncompressed ended in Canon's Evf assert,
-  M09-1316); uncompressed 3x3 16:9 records 1280x720 of Canon's own
-  window.  Wide records Full.  The cut windows have not run at 29.97.
+  recorded picture, lossless and uncompressed.
+- **1x1**: Canon's x5 readout, columns cut by mlv_lite.
+- **29.97 fps** (NTSC): 3x3 is not cut in the raw window, so no live
+  view while recording: the 3:2 and 4:3 cut windows show a wrapped
+  picture there and recording a 16:9 one crashed once (T3-M102, cause
+  not known), so crop_rec refuses them.  mlv_lite cuts Canon's whole
+  window instead, with its framing preview, grey and moving (3:2
+  clean, T3-M103).  Some recordings stop at once: no picture reaches
+  the encoder; switch off, battery out if need be (T3-M102, M103;
+  cause not known).
+  There is no 2.76:1 among mlv_lite's ratios: it records 2.67:1.
+  Uncompressed 3x3 4:3 and 3:2 record lossless (over 45 MB/s;
+  1424x948 uncompressed ended in Canon's Evf assert, M09-1316); uncompressed 3x3 16:9 records 1280x720 of Canon's own
+  window.  Wide records Full.  When the video system changes, also
+  across a restart, the module applies the choice again.
 - **Wide 3.5:1**: x5 wide crop mode, lossless only, black screen while
   recording, exposures of 1/250 or longer (M10-1536).
 - **Narrow 1x1**: under 1712 columns (16:9 and squarer) mlv_lite shows
