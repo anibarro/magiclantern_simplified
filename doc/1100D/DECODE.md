@@ -11,9 +11,10 @@ JPCORE and the read EDMAC, waits for the write to finish (1 s timeout),
 stops, unlocks and returns 0 or the error flags.  No caller found in
 ROM1: apparently unused by this camera's firmware.
 
-args: `{ memSuite * src; void * dst; void * stream; uint8_t index; }`
-(src read by the EDMAC; stream = same data, written to C0E00024 for
-JPCORE; index = table entry, 0 = full raw).
+args: `{ memSuite * src; void * dst; uint32_t size; uint8_t index; }`
+(src read by the EDMAC; size of the compressed data, written to
+C0E00024 for JPCORE (Canon's log beside another caller, FF305784:
+"DEC add:0x%lX size:%ld"); index = table entry, 0 = full raw).
 
 Table at RAM 0x766D4, 20 bytes per entry, filled by `sdsActivate`
 (FF0946F0..) through FF2F9E54 from FF209314's lists: +0 main list, +4
@@ -41,7 +42,10 @@ Output: 14-bit packed raw, the layout of an uncompressed MLV frame.
 
 ## Guesses, to be shown by the camera test
 
-- args.stream is what JPCORE parses (header, Huffman tables).
+- Which JPCORE setup the path needs: the data's size, and C0E00008 = 2
+  as in Canon's other user of this mode (FF302498, which gives no size).
+  T3-M85 tries the combinations; C0E00008 goes in through a copy of the
+  start list.
 - Nothing in playback holds the lock list (a held resource would block
   in LockEngineResources: a hang; in LiveView the encoder test T3-M16
   hung that way).
