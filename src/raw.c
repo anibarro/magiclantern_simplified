@@ -1022,6 +1022,14 @@ int raw_update_params_work()
         skip_top = zoom ? 46 : 16;
         skip_left = zoom ? 72 : 68;
         skip_bottom = zoom ? 2 : 0;
+        /* crop_rec's "Live full picture": Canon's 1x window starting
+         * after its black borders, nothing to skip */
+        if (!zoom && shamem_read(0xC0F06084) == 0x00120320
+            && shamem_read(0xC0F06088) == 0x03C905E8)
+        {
+            skip_top = 0;
+            skip_left = 0;
+        }
         #endif
 
         #ifdef CONFIG_1300D
@@ -1956,6 +1964,18 @@ static int autodetect_black_level(int* black_mean, int* black_stdev_x100)
     int stdev1 = 0;
     int mean2 = 0;
     int stdev2 = 0;
+
+#ifdef CONFIG_1100D
+    /* a window without black borders (see raw_update_params_work): use
+     * Canon's black level, 2047.9 as measured with borders (T3-M92).
+     * The noise figure is typical, for the dynamic range only */
+    if (!raw_info.active_area.x1 && !raw_info.active_area.y1)
+    {
+        *black_mean = BLACK_LEVEL;
+        *black_stdev_x100 = 800;
+        return BLACK_LEVEL;
+    }
+#endif
 
 //    bmp_printf(FONT_MED, 30, 210, "a_b_l: %d, %d, %d, %d",
 //               raw_info.active_area.x1,

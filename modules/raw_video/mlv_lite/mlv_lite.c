@@ -246,6 +246,27 @@ static int live_x5_view_ready()
         && shamem_read(0xC0F08518) == LIVE_X5_DISP_SIZE;
 }
 
+/* 1100D, 1x with lossless and Preview "Real-time": Canon's colour LiveView
+ * while recording (T3-M90, doc/1100D/LIVEVIEW_PREVIEW.md):
+ * - Canon's 1x display stays live only with its whole raw window (a window
+ *   cut alone freezes it, T3-M61), so the whole LiveView raw frame is
+ *   recorded: 1496x966 with its black borders, or the frame crop_rec's
+ *   "Live full picture" has cut, with every Canon size following it;
+ * - while the encoder takes the stream Canon's picture is magenta, the
+ *   display being off by one Bayer position.  C0F0810C (PROC24_ISEL) =
+ *   0xC gives true colour back and leaves the recorded frame as it is.
+ *   Canon's LiveView value is 0xE; 0xC is in none of its lists, so why it
+ *   works is not known. */
+#define LIVE_1X_ISEL_REG    0xC0F0810C
+#define LIVE_1X_ISEL_CANON  0xE
+#define LIVE_1X_ISEL_VIEW   0xC
+static volatile int live_1x_view_on = 0;
+
+static int live_1x_view_wanted()
+{
+    return cam_1100d && LIVE_LOSSLESS && lv_dispsize == 1 && PREVIEW_CANON;
+}
+
 /* container BPP (variable for uncompressed, always 14 for lossless JPEG) */
 static const int bpp_container[] = { 14, 12, 10, 14, 14, 14, 14, 14, 14 };
 
@@ -782,6 +803,15 @@ void update_cropping_offsets()
 
     if (LIVE_LOSSLESS)
     {
+        if (live_1x_view_wanted())
+        {
+            /* the whole frame */
+            skip_x = 0;
+            skip_y = 0;
+            refresh_cropmarks();
+            return;
+        }
+
         /* centred in the picture area (see update_resolution_params),
          * even offsets (Bayer); fixed while recording (Canon's raw
          * window is set once per clip): no panning */
@@ -877,6 +907,15 @@ void update_resolution_params()
          * picture area can be used */
         res_x &= ~7;
         res_y = calc_res_y(res_x, max_res_y, num, den, squeeze_factor);
+    }
+
+    if (live_1x_view_wanted())
+    {
+        /* resolution and aspect ratio settings do not apply */
+        max_res_x = raw_info.width;
+        max_res_y = raw_info.height & ~1;
+        res_x = max_res_x;
+        res_y = max_res_y;
     }
 
     if (!OUTPUT_COMPRESSION)
@@ -1296,7 +1335,11 @@ static MENU_UPDATE_FUNC(resolution_update)
         selected_x = raw_info.pitch * 8 / BPP;
     }
     
-    if (selected_x > max_res_x)
+    if (live_1x_view_wanted())
+    {
+        MENU_SET_HELP("Real-time preview: whole frame, optical black included.");
+    }
+    else if (selected_x > max_res_x)
     {
         MENU_SET_HELP("%d is not possible in current video mode (max %d).", selected_x, max_res_x);
     }
@@ -1367,7 +1410,11 @@ static MENU_UPDATE_FUNC(aspect_ratio_update)
     int den = aspect_ratio_presets_den[aspect_ratio_index];
     int selected_y = calc_res_y(res_x, max_res_y, num, den, squeeze_factor);
     
-    if (selected_y > max_res_y + 2)
+    if (live_1x_view_wanted())
+    {
+        MENU_SET_HELP("Not used: Real-time preview records the whole frame.");
+    }
+    else if (selected_y > max_res_y + 2)
     {
         char* ratio = guess_aspect_ratio(res_x, res_y * squeeze_factor);
         MENU_SET_VALUE(ratio);
@@ -3129,7 +3176,13 @@ static void compress_task()
             if (live_state)
             {
                 /* the frame in progress, if any, is dropped */
+                int view_1x = live_1x_view_on;
+                live_1x_view_on = 0;
                 int frames = lossless_live_end();
+                if (view_1x)
+                {
+                    EngDrvOut(LIVE_1X_ISEL_REG, LIVE_1X_ISEL_CANON);
+                }
                 if (live_disp_saved)
                 {
                     /* Canon's display block back, in Canon's order */
@@ -3640,6 +3693,14 @@ static void live_begin()
     int r = lossless_live_begin(skip_x, skip_y, res_x, enc_h, out_ptr, max_frame_size - 0x1000,
         fullsize_buffers[1], live_frame_cbr);
     lossless_live_win_lines = 0;
+    live_1x_view_on = 0;
+    if (r >= 0 && live_1x_view_wanted() && skip_x == 0 && skip_y == 0
+        && res_x == raw_info.width && res_y == (raw_info.height & ~1)
+        && shamem_read(LIVE_1X_ISEL_REG) == LIVE_1X_ISEL_CANON)
+    {
+        /* written at every vsync from now on (raw_rec_vsync_cbr) */
+        live_1x_view_on = 1;
+    }
     if (r < 0)
     {
         live_x5_view_on = 0;
@@ -3723,6 +3784,11 @@ unsigned int FAST raw_rec_vsync_cbr(unsigned int unused)
      * before any return, or a running encoder would stall */
     lossless_live_vsync();
 
+    if (live_1x_view_on && lv_dispsize == 1)
+    {
+        EngDrvOut(LIVE_1X_ISEL_REG, LIVE_1X_ISEL_VIEW);
+    }
+
     if (!raw_video_enabled) return 0;
     if (!compress_mq) return 0;
     if (!is_movie_mode()) return 0;
@@ -3739,6 +3805,11 @@ unsigned int FAST raw_rec_vsync_cbr(unsigned int unused)
     if (LIVE_LOSSLESS && live_state == 2
         ? !lossless_live_window_ok()
         : !raw_lv_settings_still_valid())
+    {
+        raw_recording_state = RAW_FINISHING;
+        return 0;
+    }
+    if (live_1x_view_on && lv_dispsize != 1)
     {
         raw_recording_state = RAW_FINISHING;
         return 0;

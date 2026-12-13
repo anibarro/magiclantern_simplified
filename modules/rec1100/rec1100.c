@@ -4,8 +4,9 @@
  * mode: doc/1100D/REC_PRESETS.md.
  *
  * Pick a mode and record: the module sets mlv_lite (RAW video), crop_rec
- * (Crop mode) and the FPS override through the calls Lua's menu.set /
- * menu.get use; their own menus stay as they are.  Only the modes that
+ * (Crop mode, Live full picture) and the FPS override through the calls
+ * Lua's menu.set / menu.get use; their own menus stay as they are.
+ * Only the modes that
  * work at Canon's current frame rate are listed.
  *
  * x5 modes: LiveView goes to x5 by itself (crop_rec applies its mode on
@@ -41,6 +42,8 @@ extern int liveview_display_idle();
 #define CROP_OFF            0
 #define CROP_X5_FPS         1
 #define CROP_X5_WIDE        2
+#define LIVE_OFF            0       /* "Live full picture" in Crop mode's submenu */
+#define LIVE_ON             1
 
 /* frame rates a mode works at */
 #define AT_25   1
@@ -58,6 +61,7 @@ struct rec_mode
     int preview;            /* "Preview" index */
     int crop;               /* "Crop mode" index */
     int fallback;           /* mode to use where this one does not work */
+    int live;               /* "Live full picture" index */
 };
 
 /* T3-M71 (2026-12-09): 3056x716 (x5 wide) recorded garbage at 25 fps
@@ -74,43 +78,50 @@ static const struct rec_mode modes[] =
         "2160x716 / 10bit lossless",
         "1:1 crop (x5), continuous. Canon's colour view. x10 for focusing.",
         AT_25 | AT_30,
-        FMT_LOSSLESS_8_11, "2240", 5, ASPECT_16_9, PREVIEW_FRAMING, CROP_X5_FPS, 0,
+        FMT_LOSSLESS_8_11, "2240", 5, ASPECT_16_9, PREVIEW_FRAMING, CROP_X5_FPS, 0, LIVE_OFF,
     },
     {
         "1424x950 / 10bit lossless",
-        "Whole picture, continuous. Framing preview, not real-time.",
-        AT_25 | AT_30,
-        FMT_LOSSLESS_8_11, "1600", 3, ASPECT_3_2, PREVIEW_FRAMING, CROP_OFF, 1,
+        "Whole picture, continuous. Canon's colour view.",
+        AT_25,
+        FMT_LOSSLESS_8_11, "1600", 3, ASPECT_3_2, PREVIEW_REALTIME, CROP_OFF, 6, LIVE_ON,
     },
     {
         "1424x948 / 10bit",
         "Whole picture, real-time preview. Clips of a few seconds.",
         AT_25,
-        FMT_10BIT, "1600", 3, ASPECT_3_2, PREVIEW_REALTIME, CROP_OFF, 3,
+        FMT_10BIT, "1600", 3, ASPECT_3_2, PREVIEW_REALTIME, CROP_OFF, 3, LIVE_OFF,
     },
     {
         "1280x720 / 10bit",
         "Real-time colour preview.",
         AT_25 | AT_30,
-        FMT_10BIT, "1280", 2, ASPECT_16_9, PREVIEW_REALTIME, CROP_OFF, 3,
+        FMT_10BIT, "1280", 2, ASPECT_16_9, PREVIEW_REALTIME, CROP_OFF, 3, LIVE_OFF,
     },
     /* added after the others: rec1100.mode keeps its meaning */
     {
         "1424x800 / 10bit",
         "Whole width, 16:9, real-time preview. 35.6 MB/s.",
         AT_25,
-        FMT_10BIT, "1600", 3, ASPECT_16_9, PREVIEW_REALTIME, CROP_OFF, 3,
+        FMT_10BIT, "1600", 3, ASPECT_16_9, PREVIEW_REALTIME, CROP_OFF, 3, LIVE_OFF,
     },
     {
         "2536x716 / 10bit lossless",
         "Wide 1:1 crop (x5). Framing preview; black while recording.",
         AT_25,
-        FMT_LOSSLESS_8_11, "2560", 6, ASPECT_16_9, PREVIEW_FRAMING, CROP_X5_WIDE, 0,
+        FMT_LOSSLESS_8_11, "2560", 6, ASPECT_16_9, PREVIEW_FRAMING, CROP_X5_WIDE, 0, LIVE_OFF,
+    },
+    /* "Live full picture" is tried at 25 fps only */
+    {
+        "1424x950 / 10bit lossless",
+        "Whole picture, continuous. Framing preview, not real-time.",
+        AT_30,
+        FMT_LOSSLESS_8_11, "1600", 3, ASPECT_3_2, PREVIEW_FRAMING, CROP_OFF, 6, LIVE_OFF,
     },
 };
 
 /* the order the menu lists them in: by size */
-static const int modes_order[] = { 5, 0, 1, 2, 4, 3 };
+static const int modes_order[] = { 5, 0, 1, 6, 2, 4, 3 };
 
 /* the chosen mode, an index in modes[] */
 static CONFIG_INT("rec1100.mode", rec_mode_id, 0);
@@ -192,13 +203,14 @@ static int rec_current_mode()
     int res = rec_get("RAW video", "Resolution");
     int crop = rec_get("Movie", "Crop mode");
     int exact = rec_get("Crop mode", "Exact frame rate");
+    int live = rec_get("Crop mode", "Live full picture");
 
     for (int i = 0; i < COUNT(modes); i++)
     {
         const struct rec_mode *m = &modes[i];
         if (format == m->format && aspect == m->aspect && preview == m->preview
             && crop == m->crop && (crop == CROP_OFF || exact == 1)
-            && res == m->res_index)
+            && res == m->res_index && live == m->live)
         {
             return i;
         }
@@ -232,6 +244,8 @@ static const char * rec_apply(const struct rec_mode *m)
         return "FPS override";
     if (menu_set_value_from_script("Movie", "Crop mode", m->crop) != 1)
         return "Crop mode";
+    if (menu_set_value_from_script("Crop mode", "Live full picture", m->live) != 1)
+        return "Live full picture";
     if (m->crop != CROP_OFF
         && menu_set_value_from_script("Crop mode", "Exact frame rate", 1) != 1)
         return "Exact frame rate";

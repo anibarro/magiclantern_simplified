@@ -11,6 +11,7 @@
 #include <raw.h>
 #include <fps.h>
 #include <shoot.h>
+#include "crop_chain_1100d.h"
 
 #undef CROP_DEBUG
 
@@ -1787,8 +1788,175 @@ static int FAST x5_ir_table(uint32_t* regs, int width)
     return 0;
 }
 
+/* 1100D: Canon's 1x LiveView without the black borders of its raw window
+ * ("Live full picture").  The window starts after the optical black
+ * (68 columns, 16 lines) and ends where Canon's does: 1424 x 950, which
+ * mlv_lite records, losslessly too, with nothing to crop afterwards.
+ *
+ * Cutting the window alone freezes Canon's view (T3-M61): its picture
+ * chain holds the frame size in many registers, so they are all replaced
+ * as engio_write loads Canon's 1x lists (crop_chain_1100d.h; T3-M92).
+ * OPE's margins shrink by what the window lost, so it cuts the same
+ * sensor area as before and every scaler and output keeps Canon's value:
+ * the screen shows exactly what Canon shows.
+ *
+ * Not clean yet: with a cut window Canon's statistics (flicker,
+ * histogram...; which ones is not known) do not finish, one engine error
+ * per frame, and Canon asserts at 32 in a row: the history is cleared
+ * every vsync. */
+static const struct crop_cfg live1x_cfg =
+    /* x0  y0    w     d   ml mr  mt mb  out dec stats */
+    {  72, 16, 1424, 951,  3,  5,  6, 2,  214, 4, 1 };
+#define LIVE1X_CANON_A      0x000202FC
+
+/* Its own setting, not a "Crop mode": rec1100 takes every Crop mode for
+ * an x5 one and keeps the camera in x5 (T3-M93, T3-M94) */
+static CONFIG_INT("crop.live_full", live1x_on, 0);
+
+/* Not with RAW video off: Canon's H.264 recording expects its own window */
+static const struct crop_cfg * live1x_wanted(void)
+{
+    if (!is_1100D || !live1x_on || !is_movie_mode()
+        || video_mode_resolution != 1 || !get_config_var("raw.video.enabled"))
+    {
+        return NULL;
+    }
+    return &live1x_cfg;
+}
+
+/* our window, if the camera has it now */
+static const struct crop_cfg * live1x_applied(void)
+{
+    uint32_t a, b;
+    crop_window(&live1x_cfg, &a, &b);
+    return (shamem_read(0xC0F06084) == a && shamem_read(0xC0F06088) == b)
+        ? &live1x_cfg : NULL;
+}
+
+static int live1x_needs_refresh(void)
+{
+    return is_1100D && lv_dispsize == 1 && live1x_wanted() != live1x_applied();
+}
+
+static void FAST live1x_engio_hook(uint32_t * regs)
+{
+    /* up to 110 pairs in Canon's largest list; a few lists in flight */
+    static uint32_t copy[4][2 * 128 + 2];
+    static int next = 0;
+
+    const struct crop_cfg * c = live1x_wanted();
+    const uint32_t * l = (const uint32_t *) regs[0];
+    if (!c || !l)
+    {
+        return;
+    }
+
+    /* only Canon's 1x lists: other modes share some of the values */
+    int n = 0, ours = 0;
+    while (n < 128 && l[2 * n] != 0xFFFFFFFF)
+    {
+        uint32_t reg = l[2 * n];
+        uint32_t val = l[2 * n + 1];
+        ours |= (reg == 0xC0F080B0 && val == 0x03C705D7)        /* PREPRO */
+             || (reg == 0xC0F0D014 && val == 0x03C705D8)        /* display */
+             || (reg == 0xC0F11354 && val == 0x00FF0588)        /* 384x256 */
+             || (reg == 0xC0F06084 && val == LIVE1X_CANON_A);   /* window */
+        n++;
+    }
+    if (!ours || n >= 128)
+    {
+        return;
+    }
+
+    uint32_t * out = copy[next++ & 3];
+    for (int k = 0; k < n; k++)
+    {
+        out[2 * k] = l[2 * k];
+        out[2 * k + 1] = l[2 * k + 1];
+        for (int i = 0; i < CROP_REGS; i++)
+        {
+            if (l[2 * k] == crop_canon[i][0] && l[2 * k + 1] == crop_canon[i][1])
+            {
+                out[2 * k + 1] = crop_value(c, i);
+                break;
+            }
+        }
+    }
+    out[2 * n] = 0xFFFFFFFF;
+    out[2 * n + 1] = 0xFFFFFFFF;
+    regs[0] = (uint32_t) out;
+}
+
+/* With the cut window, Canon's white balance statistics path never
+ * reports done (PathWatch bit 0x20; while recording also others and a few
+ * sensor "head errors").  evfReadOutDoneInterrupt (FF0F89E8) then skips
+ * the buffer releases (FF26BF30, FF26C160), so nothing new reaches the
+ * screen: LiveView stayed black or frozen (T3-M96), while the buffers
+ * being written were whole (T3-M92).  At 1100D 1.0.5 FF0F8A70, after the
+ * path check (which has already stopped the late paths), r0 is its result
+ * and sb the head error / missed deadline flag: with our window, the
+ * interrupt is told there was no error.  Canon's statistics of such a
+ * frame are lost.
+ * No second hook near FF3A9394: it shares mlv_lite's cache line at
+ * FF373384, which then could not be patched (T3-M97). */
+#define EVF_CHECK           0xFF0F8A70
+#define EVF_CHECK_INSTR     0xE2000001      /* and r0, r0, #1 */
+
+static void FAST live1x_check_hook(uint32_t * regs, uint32_t * stack, uint32_t pc)
+{
+    if (live1x_applied())
+    {
+        regs[0] = 0;
+        regs[6] = 0;
+        regs[9] = 0;
+    }
+}
+
+/* Canon's Evf task, every frame */
+static void live1x_vsync(void)
+{
+    /* At a zoom change the chain is half ours and Canon counts the errors;
+     * it asserts at 32 in a row (T3-M94): clear the history for a while
+     * after the window stops being ours */
+    static int hold = 0;
+    if (live1x_applied())
+    {
+        hold = 100;
+    }
+    else if (hold)
+    {
+        hold--;
+    }
+    else
+    {
+        return;
+    }
+
+    /* the error history shifted by evfReadOutDoneInterrupt (lossless.c,
+     * d4_evf_clear) */
+    uint32_t base = MEM(0x505C);
+    if (base && MEM(base + 0x1408) == 0xFF0F79A4)
+    {
+        uint32_t ctx = MEM(base + 0x140C);
+        if (ctx)
+        {
+            MEM(ctx + 0x28) = 0;
+        }
+    }
+}
+
 static void FAST x5_engio_hook(uint32_t* regs, uint32_t* stack, uint32_t pc)
 {
+    /* changes Canon's 1x lists only; a table load in progress is x5's */
+    if (is_1100D && !x5_ir_row)
+    {
+        uint32_t list = regs[0];
+        live1x_engio_hook(regs);
+        if (regs[0] != list)
+        {
+            return;
+        }
+    }
     /* finish a table load even if the mode changed since its start */
     if (x5_ir_row && (regs[0] == X5_IR_DONE || regs[0] == X10_IR_DONE))
     {
@@ -1850,6 +2018,10 @@ static unsigned int x5_vsync_cbr(unsigned int unused)
     if (!is_1100D)
     {
         return 0;
+    }
+    if (lv)
+    {
+        live1x_vsync();
     }
     if (!lv || lv_dispsize < 5 || !x5_mode_wanted())
     {
@@ -1942,7 +2114,7 @@ static int patch_active = 0;
 
 static void update_patch()
 {
-    if (CROP_PRESET_MENU)
+    if (CROP_PRESET_MENU || (is_1100D && live1x_on))
     {
         /* update preset */
         crop_preset = CROP_PRESET_MENU;
@@ -1963,6 +2135,11 @@ static void update_patch()
                     is_1100D ? &x5_engio_hook : &engio_write_hook,
                     is_1100D ? "crop_rec: x5 PREPRO size hook" : "crop_rec: video timers hook");
             }
+            if (is_1100D)
+            {
+                patch_hook_function(EVF_CHECK, EVF_CHECK_INSTR,
+                    &live1x_check_hook, "crop_rec: show frames of the cut window");
+            }
             patch_active = 1;
         }
     }
@@ -1979,6 +2156,10 @@ static void update_patch()
             if (ENGIO_WRITE)
             {
                 unpatch_memory(ENGIO_WRITE);
+            }
+            if (is_1100D)
+            {
+                unpatch_memory(EVF_CHECK);
             }
             patch_active = 0;
             crop_preset = 0;
@@ -2058,6 +2239,26 @@ static MENU_UPDATE_FUNC(target_yres_update)
     MENU_SET_RINFO("from %d", max_resolutions[crop_preset][get_video_mode_index()]);
 }
 
+static MENU_UPDATE_FUNC(live1x_update)
+{
+    if (!live1x_on)
+    {
+        return;
+    }
+    if (!is_movie_mode() || video_mode_resolution != 1)
+    {
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Needs movie mode, Canon's 720p size.");
+    }
+    else if (!get_config_var("raw.video.enabled"))
+    {
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Turn RAW video on: H.264 needs Canon's window.");
+    }
+    else if (lv_dispsize != 1)
+    {
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "For zoom 1x only (turn Crop mode off).");
+    }
+}
+
 static struct menu_entry crop_1100d_children[] =
 {
     {
@@ -2066,6 +2267,14 @@ static struct menu_entry crop_1100d_children[] =
         .max        = 1,
         .help       = "x5 modes: 25 / 29.97 fps exactly, for sound sync.",
         .help2      = "Changes timer B between frames. OFF: one fixed timer B.",
+    },
+    {
+        .name       = "Live full picture",
+        .priv       = &live1x_on,
+        .update     = live1x_update,
+        .max        = 1,
+        .help       = "1x: record 1424x950 without black borders, live view.",
+        .help2      = "720p movie, RAW video on. Data format: lossless.",
     },
     MENU_EOL,
 };
@@ -2173,6 +2382,11 @@ static int crop_rec_needs_lv_refresh()
         return 0;
     }
 
+    if (live1x_needs_refresh())
+    {
+        return 1;
+    }
+
     if (CROP_PRESET_MENU)
     {
         if (is_supported_mode())
@@ -2185,7 +2399,9 @@ static int crop_rec_needs_lv_refresh()
     }
     else /* crop disabled */
     {
-        if (patch_active)
+        /* 1100D: hooks installed for "Live full picture" only (crop_preset
+         * 0) need no zoom toggle, which may leave LiveView in x5 */
+        if (patch_active && !(is_1100D && (live1x_on || !crop_preset)))
         {
             return 1;
         }
@@ -2272,6 +2488,16 @@ static void set_zoom(int zoom)
 }
 
 
+/* Make Canon load its 1x lists again, through the hook.  Pausing LiveView
+ * does (T3-M92); the zoom toggle used for other presets did not work
+ * here: the second change was ignored and LiveView stayed in x5 (T3-M93) */
+static void live1x_restart(void)
+{
+    PauseLiveView();
+    ResumeLiveView();
+    msleep(1500);
+}
+
 /* when closing ML menu, check whether we need to refresh the LiveView */
 static unsigned int crop_rec_polling_cbr(unsigned int unused)
 {
@@ -2291,6 +2517,27 @@ static unsigned int crop_rec_polling_cbr(unsigned int unused)
         /* don't change while recording raw, but after recording stops
          * (H.264 should tolerate this pretty well, except maybe 50D) */
         return CBR_RET_CONTINUE;
+    }
+
+    static const struct crop_cfg * last_want = NULL;
+    static int last_zoom = 0;
+    const struct crop_cfg * want = live1x_wanted();
+    if (is_1100D && (live1x_on || live1x_applied())
+        && (lv_dirty || want != last_want || lv_dispsize != last_zoom))
+    {
+        last_want = want;
+        last_zoom = lv_dispsize;
+        /* hooks in place (or removed) before Canon loads its lists */
+        update_patch();
+        if (live1x_needs_refresh())
+        {
+            msleep(500);
+            if (live1x_needs_refresh() && !gui_menu_shown())
+            {
+                live1x_restart();
+            }
+        }
+        lv_dirty = 0;
     }
 
     if (lv_dirty)
@@ -2412,6 +2659,12 @@ static LVINFO_UPDATE_FUNC(crop_info)
                 raw_capture_info.binning_y + raw_capture_info.skipping_y
             );
         }
+    }
+
+    const struct crop_cfg * full = is_1100D ? live1x_applied() : NULL;
+    if (full && lv_dispsize == 1)
+    {
+        STR_APPEND(buffer, "%sfull", buffer[0] ? " " : "");
     }
 
 warn:
@@ -2616,6 +2869,11 @@ static unsigned int crop_rec_init()
         crop_rec_menu[0].children   = crop_1100d_children;
     }
     menu_add("Movie", crop_rec_menu, COUNT(crop_rec_menu));
+    if (is_1100D)
+    {
+        /* a saved value from a longer list of choices */
+        crop_preset_index = COERCE(crop_preset_index, 0, COUNT(crop_presets_1100d) - 1);
+    }
     lvinfo_add_items (info_items, COUNT(info_items));
 
     return 0;
@@ -2634,6 +2892,7 @@ MODULE_INFO_END()
 MODULE_CONFIGS_START()
     MODULE_CONFIG(crop_preset_index)
     MODULE_CONFIG(shutter_range)
+    MODULE_CONFIG(live1x_on)
 MODULE_CONFIGS_END()
 
 MODULE_CBRS_START()
