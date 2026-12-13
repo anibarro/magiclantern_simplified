@@ -66,7 +66,8 @@ LV_FONT_DECLARE(ml_font_sans_24) // the menu font on low resolution LCDs
 // like classic's pickbox.  Classic shows up to 11 around the current
 // one; with 22 px lines, 10 fit between the tab bar and the help bar.
 #define PICK_ARRAY   10
-#define PICK_W       260
+#define PICK_W       260         // at least; wider for long choices
+#define PICK_W_MAX   (720 - 16)
 
 // Heights from the font, see layout_init()
 static struct
@@ -838,6 +839,23 @@ static void update_pick(struct menu_view_state *state,
         first = MIN(first, n - geo.pick_max);
     }
     int shown = MIN(n, geo.pick_max);
+
+    // as wide as the longest choice, so none is cut with "..."
+    const lv_font_t *font = lv_obj_get_style_text_font(
+        lv_obj_get_child(ui.pick_items[0], 0), LV_PART_MAIN);
+    int32_t w = PICK_W;
+    for (int i = 0; i < n; i++)
+    {
+        char text[MENU_MAX_VALUE_LEN];
+        lv_point_t size;
+        menu_get_choice_string(entry, i, text, sizeof(text));
+        lv_text_get_size(&size, text, font, 0, 0, LV_COORD_MAX,
+                         LV_TEXT_FLAG_NONE);
+        w = MAX(w, size.x + 36); // label: 34 narrower than the list
+    }
+    w = MIN(w, PICK_W_MAX);
+    set_width_if_changed(ui.pick, w);
+
     for (int i = 0; i < geo.pick_max; i++)
     {
         lv_obj_t *item = ui.pick_items[i];
@@ -850,6 +868,8 @@ static void update_pick(struct menu_view_state *state,
         set_bg_if_changed(item, sel ? THEME_ACCENT : THEME_PANEL);
         lv_obj_t *label = lv_obj_get_child(item, 0);
         set_text_colour_if_changed(label, sel ? THEME_TEXT : THEME_TEXT_DIM);
+        set_width_if_changed(item, w - 10);
+        set_width_if_changed(label, w - 34);
         set_text_if_changed(label, text);
     }
 
@@ -859,7 +879,7 @@ static void update_pick(struct menu_view_state *state,
     int32_t y = row_y + (geo.row_h - 4 - geo.pick_item_h) / 2 - 5 - (selected - first) * geo.pick_item_h;
     y = MAX(y, geo.topbar_h + 2);
     y = MIN(y, 480 - geo.bottombar_h - 2 - h);
-    int32_t x = 720 - 8 - PICK_W;
+    int32_t x = 720 - 8 - w;
     set_x_if_changed(ui.pick, x);
     set_y_if_changed(ui.pick, y);
     set_height_if_changed(ui.pick, h);
