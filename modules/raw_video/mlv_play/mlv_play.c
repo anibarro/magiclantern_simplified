@@ -1445,12 +1445,97 @@ static void check_dup_frame(frame_buf_t *buffer)
     }
 }
 
+/* Without raw_twk, the raw preview (raw.c) only draws 14-bit data, so
+ * uncompressed 10/12-bit clips played black (1100D).  Repack them to 14-bit,
+ * values shifted up (black and white levels scale the same way).  ML's
+ * layout in both: a big-endian bit stream in little-endian 16-bit words.
+ * From the 1300D port (github.com/shadowlab/magiclantern_1300D, PR 1). */
+static void *mlv_play_conv_buf = NULL;
+static uint32_t mlv_play_conv_size = 0;
+
+static void mlv_play_repack_14bit(const uint16_t *src, uint16_t *dst, uint32_t pixels, uint32_t bpp)
+{
+    uint32_t in_acc = 0, in_bits = 0;
+    uint32_t out_acc = 0, out_bits = 0;
+    const uint32_t mask = (1 << bpp) - 1;
+    const uint32_t shift = 14 - bpp;
+
+    for (uint32_t i = 0; i < pixels; i++)
+    {
+        while (in_bits < bpp)
+        {
+            in_acc = (in_acc << 16) | *src++;
+            in_bits += 16;
+        }
+        in_bits -= bpp;
+        uint32_t value = ((in_acc >> in_bits) & mask) << shift;
+
+        out_acc = (out_acc << 14) | value;
+        out_bits += 14;
+        while (out_bits >= 16)
+        {
+            out_bits -= 16;
+            *dst++ = (out_acc >> out_bits) & 0xFFFF;
+        }
+    }
+
+    if (out_bits)
+    {
+        *dst = (out_acc << (16 - out_bits)) & 0xFFFF;
+    }
+}
+
+/* returns the 14-bit copy of a 10/12-bit frame, or NULL (no memory) */
+static void *mlv_play_to_14bit(frame_buf_t *buffer)
+{
+    uint32_t pixels = buffer->xRes * buffer->yRes;
+    uint32_t size = pixels * 14 / 8 + 0x1000;
+
+    if (size > mlv_play_conv_size)
+    {
+        if (mlv_play_conv_buf)
+        {
+            fio_free(mlv_play_conv_buf);
+        }
+        mlv_play_conv_buf = fio_malloc(size);
+        mlv_play_conv_size = mlv_play_conv_buf ? size : 0;
+    }
+
+    if (!mlv_play_conv_buf)
+    {
+        return NULL;
+    }
+
+    mlv_play_repack_14bit(buffer->frameBufferAligned, mlv_play_conv_buf, pixels, buffer->bitDepth);
+    return mlv_play_conv_buf;
+}
+
 static void mlv_play_render_frame(frame_buf_t *buffer)
 {
     raw_info.buffer = buffer->frameBufferAligned;
     raw_info.bits_per_pixel = buffer->bitDepth;
     raw_info.black_level = buffer->blackLevel;
     raw_info.white_level = buffer->whiteLevel;
+
+    int repacked = 0;
+    if (!raw_twk_available() && (buffer->bitDepth == 10 || buffer->bitDepth == 12))
+    {
+        void *conv = mlv_play_to_14bit(buffer);
+        if (conv)
+        {
+            raw_info.buffer = conv;
+            raw_info.bits_per_pixel = 14;
+            raw_info.black_level = buffer->blackLevel << (14 - buffer->bitDepth);
+            raw_info.white_level = buffer->whiteLevel << (14 - buffer->bitDepth);
+            repacked = 1;
+        }
+        else
+        {
+            bmp_printf(FONT_MED, 20, 300, "(no memory to show %d-bit)", buffer->bitDepth);
+        }
+    }
+
+    /* also sets the pitch, from bits_per_pixel */
     raw_set_geometry(buffer->xRes, buffer->yRes, 0, 0, 0, 0);
 
     /* fixme: read aspect ratio from metadata */
@@ -1464,7 +1549,8 @@ static void mlv_play_render_frame(frame_buf_t *buffer)
     {
         raw_preview_fast_ex((void*)-1,(void*)-1,-1,-1,mlv_play_quality);
 
-        if (!mlv_play_paused)
+        /* it reads the frame as stored, so not after a repack */
+        if (!mlv_play_paused && !repacked)
         {
             check_dup_frame(buffer);
         }
@@ -1578,6 +1664,13 @@ static void mlv_play_render_task(uint32_t priv)
     if(buffer_paused)
     {
         msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer_paused);
+    }
+    
+    if (mlv_play_conv_buf)
+    {
+        fio_free(mlv_play_conv_buf);
+        mlv_play_conv_buf = NULL;
+        mlv_play_conv_size = 0;
     }
     
     mlv_play_rendering = 0;
