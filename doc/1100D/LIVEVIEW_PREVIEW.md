@@ -337,3 +337,9 @@ T3-M102's second round (no frames, then a crash on a 16:9 cut) fits the
 start with no picture into the encoder (T3-M103), seen since on the
 uncut window; a 16:9 cut has not been recorded at 29.97 otherwise.
 crop_rec now refuses only windows over 802 lines at 29.97 (T3-M104).
+
+**T3-M104: wrong.**  With the 802-line 16:9 window allowed at 29.97 the
+camera crashed every time, before recording.  The time between frames
+does not explain that (T3-M102 had shown the same window idle and fine,
+reached from another one without a restart).  Cause not known; crop_rec
+refuses all cut windows at 29.97 again.
