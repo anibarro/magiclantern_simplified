@@ -216,3 +216,18 @@ Older plan:
   more, so the one-column shift enters at or before OPE.
 - T3-M89 sweeps every register of the 1x path lists with the encoder
   running and idle.
+
+## Solved for 1x: PROC24_ISEL = 0xC (T3-M90)
+
+While the encoder takes PREPRO's stream Canon's 1x picture is magenta
+(off by one Bayer position).  `C0F0810C` (PROC24_ISEL) = 0xC, held
+while encoding, gives true colour, live, and the compressed frame stays
+as without it.  Canon writes 3, 6, 7 and 0xE to it (LiveView 0xE),
+never 0xC: **why 0xC works is not known**.
+
+The display is live only with Canon's whole raw window (any crop
+freezes it, T3-M61), so mlv_lite records the whole 1496x966 frame for
+this (Preview "Real-time", T3-M91).  Live view with a cropped recording
+would need the display path (OPE, C0F11, C0F25 sizes) set up for the
+crop: not done.
+
