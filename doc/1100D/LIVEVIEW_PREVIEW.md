@@ -308,3 +308,32 @@ What the screen needs beyond the full picture:
 
 Every register value for the five windows was computed with the
 camera's header on the PC: no invalid scaler, no upscaling.
+
+## The cut windows at 29.97 (offline, 2026-12-13)
+
+A 29.97 frame is 1112 lines of 30 us (timer B, A 960), a 25 fps frame
+1280 lines of 31.25 us.  What a window leaves until the next one starts:
+
+| window lines | 29.97 | 25 | at 29.97 |
+|---|---|---|---|
+| 968, Canon's own | 4.3 ms | 9.8 ms | works |
+| 952, 950 (3:2, 4:3 cuts) | 4.8 ms | 10.3 ms | pink, wrapped |
+| 802 and less (16:9 and wider) | 9.3 ms or more | 14.9 ms | idle picture fine |
+
+- M13-1747 (3:2): each frame starts about 104 lines, 3 ms, late.
+- M13-1823 (3:2 cut, 25 fps, recording): the vsync callback, which runs
+  at the end of Canon's evfReadOutDoneInterrupt, comes alternately about
+  2.5 ms late (38.7 / 41.2 ms).  With no cut window it is steady.
+- The handler (FF0F89E8) checks the image paths without waiting
+  (FF26B23C, FF3A937C), stops the late ones (FF27315C), and only then
+  sets up the next frame (FF26B290).
+
+So, probably: with a cut window Canon's work between two frames is longer
+than 4.8 ms, and fits in 9.3 ms.  **Not measured.**  What takes the time
+is not known.  Canon's own window has less blanking than the 3:2 cut and
+works, so the time goes into what the cut adds, not into the frame.
+
+T3-M102's second round (no frames, then a crash on a 16:9 cut) fits the
+start with no picture into the encoder (T3-M103), seen since on the
+uncut window; a 16:9 cut has not been recorded at 29.97 otherwise.
+crop_rec now refuses only windows over 802 lines at 29.97 (T3-M104).
