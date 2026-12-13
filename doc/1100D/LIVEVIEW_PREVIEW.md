@@ -272,3 +272,11 @@ T3-M92: with these set at LiveView start, a cropped window (down to
 records the exact crop.  Open: an engine error per frame from the
 statistics paths (tests/T3-M92.md), and the unwritten lines below the
 picture.
+
+## Showing the cut window (T3-M96, T3-M97)
+
+The chain alone leaves the screen frozen: Canon's WB statistics path
+(PathWatch 0x20) never ends on a cut window, `evfReadOutDoneInterrupt`
+then releases neither image buffer.  crop_rec tells it at FF0F8A70 that
+there was no error.  T3-M92 measured buffers, so it did not show this.
+
