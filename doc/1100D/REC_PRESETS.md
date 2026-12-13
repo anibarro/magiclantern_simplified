@@ -76,7 +76,7 @@ What each choice sets:
 - **1x1**: Canon's x5 readout, columns cut by mlv_lite.
 - **29.97 fps** (NTSC): 3x3 is not cut in the raw window, so no live
   view while recording: the 3:2 and 4:3 cut windows show a wrapped
-  picture there and recording a 16:9 one crashed once (T3-M102, cause
+  picture there and the 16:9 one crashes (T3-M102, M104, cause
   not known), so crop_rec refuses them.  mlv_lite cuts Canon's whole
   window instead, with its framing preview, grey and moving (3:2
   clean, T3-M103).  Some recordings stop at once: no picture reaches
