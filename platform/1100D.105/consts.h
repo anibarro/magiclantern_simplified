@@ -130,6 +130,7 @@
 #define MIN_MSLEEP 10
 
 #define INFO_BTN_NAME "DISP"
+#define ARROW_MODE_TOGGLE_KEY "DISP"
 #define Q_BTN_NAME "[Q]"
 
 #define DISPLAY_STATEOBJ (*(struct state_object **)0x2428)

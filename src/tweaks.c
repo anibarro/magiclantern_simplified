@@ -1439,6 +1439,19 @@ int handle_arrow_keys(struct event * event)
     }
     #endif
 
+    #ifdef CONFIG_1100D
+    /* DISP: the firmware has a switch sending PRESS_DISP / UNPRESS_DISP and
+     * one sending BGMT_INFO (press only).  Which one this button is was
+     * not recorded; on camera a press toggles once.  Canon gets the key
+     * too. */
+    if (event->param == BGMT_UNPRESS_DISP ||
+        (event->param == BGMT_INFO && !IS_FAKE(event)))
+    {
+        arrow_key_mode_toggle();
+        return 1;
+    }
+    #endif
+
     #ifdef CONFIG_60D
     static int metering_btn_pressed;
     if (BGMT_METERING_LV)
