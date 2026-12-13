@@ -246,6 +246,7 @@ struct menu_entry
 #define IT_PERCENT_OFF 12
 #define IT_PERCENT_LOG 13
 #define IT_PERCENT_LOG_OFF 14
+#define IT_TEXT 15      /* a line of text, not an option: the cursor skips it */
 
 #define IT_SIZE IT_DICE
 
