@@ -1435,12 +1435,186 @@ static void DecodeLossless_ReadCBR(int *done)
 {
 }
 
+/* 1100D 1.0.5 (doc/1100D/DECODE.md): Canon's RawDecodePath, FF2F9F74, one
+ * blocking call: it locks its resources, decodes a lossless JPEG stream to
+ * 14-bit packed raw, unlocks and returns 0, or JPCORE's error, or gives up
+ * after 1 s.  It takes its register lists from a table that Canon fills at
+ * startup (sdsActivate); the main list has one fixed frame size (4832 x 3228,
+ * written in three vertical slices), so it gets a copy with ours.  It also
+ * needs C0E00008 = 2, which it does not write itself (error 4 without), so
+ * the start list gets a copy too.
+ * Don't read JPCORE's registers after the call: the camera hangs. */
+#define RAWDEC_1100D_FN     0xFF2F9F74
+#define RAWDEC_1100D_TABLE  0x766D4     /* entry 0: list, start, -, stop, lock */
+#define RAWDEC_1100D_LIST   0xFF5BCCE8
+#define RAWDEC_1100D_START  0xFF5BCDF8
+
+struct rawdec_1100d_args
+{
+    struct memSuite * src;  /* read by the EDMAC */
+    void * dst;
+    uint32_t size;          /* of the compressed data, for JPCORE (C0E00024) */
+    uint8_t index;          /* table entry: 0 = full raw */
+};
+
+static uint32_t rawdec_list[2 * 64];
+static uint32_t rawdec_start[2 * 8];
+
+/* copy a register list; returns the number of words, or -1 if too long */
+static int rawdec_copy_list(uint32_t * dst, int max, uint32_t rom_list)
+{
+    const uint32_t * rom = (const uint32_t *) rom_list;
+    int n = 0;
+    for (; rom[n] != 0xFFFFFFFF; n += 2)
+    {
+        /* room for one more pair and the end mark */
+        if (n + 6 > max)
+        {
+            return -1;
+        }
+        dst[n] = rom[n];
+        dst[n+1] = rom[n+1];
+    }
+    dst[n] = dst[n+1] = 0xFFFFFFFF;
+    return n;
+}
+
+/* bytes up to and including the end of image marker, 0 if not found.
+ * Word reads: the buffer is uncached. */
+static int rawdec_jpeg_size(const uint8_t * stream, int max)
+{
+    const uint32_t * words = (const uint32_t *) stream;
+    if ((uint32_t) stream & 3)
+    {
+        return 0;
+    }
+    for (int i = 0; i < max / 4; i++)
+    {
+        uint32_t x = ~words[i];
+        if ((x - 0x01010101) & ~x & 0x80808080)     /* a byte is 0xFF */
+        {
+            for (int j = i * 4; j < i * 4 + 4 && j + 1 < max; j++)
+            {
+                if (stream[j] == 0xFF && stream[j+1] == 0xD9)
+                {
+                    return j + 2;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int rawdec_1100d(struct memSuite * src, void * dst, int width, int height)
+{
+    /* the frame header (SOF3) must have the size the registers get, or the
+     * path waits for data that never comes */
+    uint8_t * stream = GetMemoryAddressOfMemoryChunk(GetFirstChunkFromSuite(src));
+    int sof_w = 0, sof_h = 0;
+    for (int i = 0; i < 512; i++)
+    {
+        if (stream[i] == 0xFF && stream[i+1] == 0xC3)
+        {
+            sof_h = (stream[i+5] << 8) | stream[i+6];
+            sof_w = ((stream[i+7] << 8) | stream[i+8]) * stream[i+9];
+            break;
+        }
+    }
+
+    /* 14-bit packed lines, an even number of bytes */
+    int pitch = width * 14 / 8;
+    if (sof_w != width || sof_h != height || (width % 8) || width > 4832 || height > 3228)
+    {
+        printf("rawdec: %dx%d, stream %dx%d\n", width, height, sof_w, sof_h);
+        return -1;
+    }
+
+    int data_size = rawdec_jpeg_size(stream, GetSizeOfMemorySuite(src));
+    if (!data_size)
+    {
+        printf("rawdec: no end of image\n");
+        return -1;
+    }
+
+    uint32_t list = MEM(RAWDEC_1100D_TABLE);
+    uint32_t start = MEM(RAWDEC_1100D_TABLE + 4);
+    uint32_t lock = MEM(RAWDEC_1100D_TABLE + 0x10);
+    if (list != RAWDEC_1100D_LIST || start != RAWDEC_1100D_START || !lock)
+    {
+        printf("rawdec: unexpected table\n");
+        return -1;
+    }
+
+    int n = rawdec_copy_list(rawdec_list, COUNT(rawdec_list), list);
+    int m = rawdec_copy_list(rawdec_start, COUNT(rawdec_start), start);
+    if (n < 0 || m < 0)
+    {
+        return -1;
+    }
+
+    for (int i = 0; i < n; i += 2)
+    {
+        uint32_t reg = rawdec_list[i];
+        if (reg == 0xC0F13068) rawdec_list[i+1] = ((height - 1) << 16) | (width - 1);
+        /* write EDMAC 3: one slice, the whole frame */
+        if (reg == 0xC0F0430C) rawdec_list[i+1] = 0;
+        if (reg == 0xC0F04310) rawdec_list[i+1] = ((height - 1) << 16) | pitch;
+        if (reg >= 0xC0F04314 && reg <= 0xC0F04328) rawdec_list[i+1] = 0;
+    }
+
+    /* written after JPCORE's reset and before its start */
+    rawdec_start[m] = 0xC0E00008;
+    rawdec_start[m+1] = 2;
+    rawdec_start[m+2] = rawdec_start[m+3] = 0xFFFFFFFF;
+
+    /* LockEngineResources would wait forever for a resource someone else
+     * holds; the lock list is FF5BCCCC */
+    static const uint32_t res[] = {
+        0x10002, 0x3, 0x30005, 0x20000, 0x5001b, 0xa0000, 0x90000
+    };
+    for (int i = 0; i < COUNT(res); i++)
+    {
+        if (lossless_d4_res_locked(res[i]) == 1)
+        {
+            printf("rawdec: resource %x taken\n", res[i]);
+            return -1;
+        }
+    }
+
+    struct rawdec_1100d_args args = {
+        .src   = src,
+        .dst   = dst,
+        .size  = data_size,
+        .index = 0,
+    };
+    int (*decode)(struct rawdec_1100d_args *) = (void *) RAWDEC_1100D_FN;
+
+    MEM(RAWDEC_1100D_TABLE) = (uint32_t) rawdec_list;
+    MEM(RAWDEC_1100D_TABLE + 4) = (uint32_t) rawdec_start;
+    int err = decode(&args);
+    MEM(RAWDEC_1100D_TABLE) = list;
+    MEM(RAWDEC_1100D_TABLE + 4) = start;
+
+    if (err)
+    {
+        printf("rawdec: error %x\n", err);
+        return -1;
+    }
+    return 0;
+}
+
 int lossless_decompress_raw(
     struct memSuite * src, void * dst,
     int width, int height,
     int output_bpp
 )
 {
+    if (is_camera("1100D", "1.0.5"))
+    {
+        /* 14-bit output only */
+        return (output_bpp == 14) ? rawdec_1100d(src, dst, width, height) : -1;
+    }
+
     if (!decompress_sem)
     {
         return -1;
