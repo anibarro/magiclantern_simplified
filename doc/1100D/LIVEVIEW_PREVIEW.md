@@ -267,3 +267,8 @@ PC check `1100D_extras\T3-M92\src\cc.c`.
 Not covered: the other small output (C0F2A, C0F26), the optical black a
 cropped window loses (black level: unknown effect).
 
+T3-M92: with these set at LiveView start, a cropped window (down to
+1280 x 720, centred) keeps a live view, idle and while compressing, and
+records the exact crop.  Open: an engine error per frame from the
+statistics paths (tests/T3-M92.md), and the unwritten lines below the
+picture.
