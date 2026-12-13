@@ -231,3 +231,10 @@ this (Preview "Real-time", T3-M91).  Live view with a cropped recording
 would need the display path (OPE, C0F11, C0F25 sizes) set up for the
 crop: not done.
 
+Cropped recording with a live view, not tried yet: every size (and
+scaling) register of the 1x chain set for the crop together, best in
+Canon's mode-entry lists (crop_rec's engio_write hook, as for x5 wide).
+Tried: the raw window alone (frozen, T3-M61), window plus OPE's window
+for 1424x950 (every other frame, T3-M63).  Canon's mode tables hold
+other input sizes (919x623, 1887x719, 1951x1047), none 1280x720.
+
