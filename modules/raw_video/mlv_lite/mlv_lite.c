@@ -225,6 +225,10 @@ extern uint32_t lossless_live_diag[9];
  * crop_rec's taller stream is recognised by its HEAD3 / HEAD4 timers
  * (C0F0713C / C0F07150: Canon's x5 0x2DC / 0x2FE, + LIVE_X5_TALL). */
 #define LIVE_X5_TALL        48
+/* narrower lines froze Canon's x5 screen: 960 (T3-M99), 1280 too (T3-M100);
+ * 1712, 1976 and 2160 run.  Narrower recordings show ML's framing preview,
+ * as does any with rec1100's "Keep framing preview". */
+#define LIVE_X5_VIEW_MIN    1712
 #define LIVE_X5_DISP_SIZE   0x02FD08B7      /* Canon's x5 display block: 766 x 2232 */
 static int live_x5_view_on = 0;
 /* ML's LV raw copy is paused while recording with the x5 view
@@ -2248,10 +2252,23 @@ void show_recording_status()
                                 STR_APPEND(msg,", %dms idle", idle_time[i]);
                             }
                         }
-                        bmp_printf(FONT(FONT_SMALL, COLOR_WHITE, COLOR_BG_DARK),
-                                   rl_x + rl_icon_width + 5,
-                                   rl_y + 5 + font_med.height + font_small.height * i,
-                                   "%s  ", msg);
+                        if (cam_1100d)
+                        {
+                            /* 320 x 240 screen: the small font cannot
+                             * be read there */
+                            bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG_DARK)
+                                    | FONT_ALIGN_RIGHT | FONT_ALIGN_FILL
+                                    | FONT_TEXT_WIDTH(240),
+                                715, rl_y + 5 + font_med.height * (i + 1),
+                                "%s", msg);
+                        }
+                        else
+                        {
+                            bmp_printf(FONT(FONT_SMALL, COLOR_WHITE, COLOR_BG_DARK),
+                                       rl_x + rl_icon_width + 5,
+                                       rl_y + 5 + font_med.height + font_small.height * i,
+                                       "%s  ", msg);
+                        }
                     }
                 }
             }
@@ -3679,7 +3696,8 @@ static void live_begin()
     live_sof_from = live_sof_to = 0;
     live_disp_saved = 0;
     live_copy_paused = 0;
-    live_x5_view_on = live_x5_view_ready() && skip_y <= LIVE_X5_TALL;
+    live_x5_view_on = live_x5_view_ready() && skip_y <= LIVE_X5_TALL
+        && res_x >= LIVE_X5_VIEW_MIN && !get_config_var("rec1100.framing");
     if (live_x5_view_on)
     {
         uint32_t a = shamem_read(0xC0F06084);
