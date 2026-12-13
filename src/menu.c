@@ -4681,6 +4681,7 @@ void menu_entry_move(
     
     // Deslect the current one
     entry->selected = 0;
+    struct menu_entry * start = entry;
 
     do
     {
@@ -4703,7 +4704,8 @@ void menu_entry_move(
             }
         }
     }
-    while (!is_visible(entry) && menu_has_visible_items(menu)); /* skip hidden items */
+    while ((!is_visible(entry) || (entry->icon_type == IT_TEXT && entry != start))
+           && menu_has_visible_items(menu)); /* skip hidden items and text */
 
     // Select the new one, which might be the same as the old one
     entry->selected = 1;

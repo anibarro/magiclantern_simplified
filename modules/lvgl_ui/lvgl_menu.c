@@ -948,6 +948,8 @@ static int update_rows(struct menu_view_state *state)
         // transparent mode: only the selected entry, at its place
         struct menu_row *row = &ui.rows[row_i++];
         set_hidden(row->obj, lv && !e->selected);
+        int text_row = e->icon_type == IT_TEXT;     // not an option
+        set_hidden(row->indicator, text_row);
         set_bg_if_changed(row->indicator, indicator_colour(&info));
         set_text_if_changed(row->name, info.name);
 
@@ -955,9 +957,9 @@ static int update_rows(struct menu_view_state *state)
         // In edit mode the value of the selected entry is what changes
         // with the arrow keys; mark it with the accent colour.
         uint32_t text_colour = THEME_TEXT;
-        if (info.warning_level == MENU_WARN_NOT_WORKING)
+        if (info.warning_level == MENU_WARN_NOT_WORKING || text_row)
             text_colour = THEME_TEXT_DIM;
-        uint32_t value_colour = text_colour;
+        uint32_t value_colour = text_row ? THEME_TEXT : text_colour;
         if (e->selected && state->edit_mode)
             value_colour = THEME_ACCENT;
         set_text_colour_if_changed(row->name, text_colour);
