@@ -13,7 +13,7 @@ Status: todo / doing / offline done (waits for a camera test) / done (camera-con
 | T2b | Silent pictures save on the 1100D | parked | basics first.  SRM gives no buffer (T3-M06); shoot memory fallback captures a frame but the DNG save fails and the preview is often noise (T3-M07).  Work in `1100D_extras\T3-M08\silent-wip.patch` (fallback, exmem fix, diagnostic logs); T3-M08 not run |
 | T3 | Debug tools back: `SHOW_GUI_EVENTS`, `SHOW_FREE_MEMORY`, `CONFIG_TSKMON`, `SHOW_TASKS`, `SHOW_CPU_USAGE` | done | T3-M09: all work; task list font unreadable at the LCD's 320x240 (T11) |
 | T4 | Remaining size-only features: `STICKY_HALFSHUTTER`, `JUNKIE_MENU`, `FLEXINFO`, shutter count, CMOS temperature, image buffer / EDMAC info | done | T3-M09: info bars, shutter count, temperature, image buffers OK; sticky half-shutter not tried |
-| T5 | `ARROW_SHORTCUTS` with the DISP key | todo | key codes via T3 |
+| T5 | `ARROW_SHORTCUTS` with the DISP key | doing | tests/T3-M88.md; which code DISP sends is read from its debug log |
 | T6 | `REC_NOTIFY_BEEP` (has `CONFIG_BEEP`) | todo | |
 | T7 | `mlv_lite` raw video in the zip | done | T3-M10: 720p 1424x480 25 fps and x5 1920x748 clips, no gaps; `mlv_snd` audio blocks are silent (T12); card ~20 MB/s at 48 MHz, 36 MB/s at 96 MHz; x5 strip at the top = raw rows 16-45, skip_top 46: T3-M13 x5 clip 1280x718, no strip |
 | T8 | `CONFIG_EXPSIM` (ExpSim from ML) | todo | RE |
