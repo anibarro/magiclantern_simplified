@@ -3550,6 +3550,13 @@ void * live_frame_cbr(void * done, int size, int err)
     return live_slot >= 0 ? slots[live_slot].ptr + VIDF_HDR_SIZE : NULL;
 }
 
+/* 1100D: Canon's three LiveView buffers (consts.h YUV422_LV_BUFFER_1..3) */
+static const uint32_t lv_buffers_1100d[] = { 0x41ae8e50, 0x412c8e50, 0x416d8e50 };
+
+/* src/tweaks.c: ML's display filter, its output buffer (NULL: none).
+ * Weak: cameras without display filters do not export it */
+extern WEAK_FUNC(ret_0) void display_filter_get_buffers(uint32_t ** src_buf, uint32_t ** dst_buf);
+
 /* LIVE_LOSSLESS crop preview.  While Canon's raw window is ours,
  * Canon's display shows the same buffer all the time (T3-M34) and
  * never switches to a display filter's; the display filter cannot run
@@ -3576,6 +3583,14 @@ static void live_preview_task()
         ? CACHEABLE(fullsize_buffers[0]) : NULL;
     /* the display gets the uncached address, as Canon gives its own */
     void * own_shown_addr = own ? UNCACHEABLE(own) : NULL;
+
+    /* 1100D, 1x crop: Canon's view stands still, and the screen stays on
+     * whatever it showed then.  With the framing preview at idle that is
+     * the display filter's buffer (ML switches the address back to
+     * Canon's after Canon has stopped following it), else one of Canon's
+     * three: the picture goes into all of them, and the display is never
+     * redirected */
+    int still = cam_1100d && lv_dispsize == 1;
 
     /* x5 wide (crop_rec): Canon's display cannot show the wider lines
      * (pink stripes, T3-M48), and drawing a preview costs the encoder
@@ -3614,6 +3629,10 @@ static void live_preview_task()
                 own_shown = 0;
             }
         }
+        else if (still)
+        {
+            dst = shown ? CACHEABLE(shown) : NULL;
+        }
         else if (shown && same >= 3 && shown != own_shown_addr)
         {
             /* Canon's display frozen (1x crop): draw into it.  Ours is
@@ -3651,6 +3670,34 @@ static void live_preview_task()
         raw_preview_fast_ex((void*)-1, dst, -1, -1,
             RAW_PREVIEW_GRAY_ULTRA_FAST);
         give_semaphore(settings_sem);
+        if (still)
+        {
+            /* kept while mlv_lite holds the shoot memory */
+            uint32_t * filter_src = NULL;
+            uint32_t * filter_dst = NULL;
+            display_filter_get_buffers(&filter_src, &filter_dst);
+
+            /* the filter's buffer only once the encoder is running, so
+             * that a recording starts without this write.  (Some starts
+             * get no picture into the encoder either way, T3-M103) */
+            if (lossless_live_diag[0] < 5)
+            {
+                filter_dst = NULL;
+            }
+
+            /* one after another, not in one burst of memory writes */
+            for (int i = 0; i <= COUNT(lv_buffers_1100d); i++)
+            {
+                void * other = i < COUNT(lv_buffers_1100d)
+                    ? (void *) lv_buffers_1100d[i] : (void *) filter_dst;
+                if (other && CACHEABLE(other) != CACHEABLE(dst))
+                {
+                    memcpy(UNCACHEABLE(other), dst,
+                        lv_vram->pitch * lv_vram->height);
+                    msleep(20);
+                }
+            }
+        }
         if (dst == own)
         {
             /* shown only once it holds a whole image */
