@@ -238,3 +238,32 @@ Tried: the raw window alone (frozen, T3-M61), window plus OPE's window
 for 1424x950 (every other frame, T3-M63).  Canon's mode tables hold
 other input sizes (919x623, 1887x719, 1951x1047), none 1280x720.
 
+## The 1x chain's sizes (ROM, T3-M92)
+
+Raw window: C0F06084 = line | column / 2, C0F06088 = first + D | first +
+W / 2 (Canon: lines 2..969, 1496 columns, D = 967).  From W, D, OPE's
+margins (Canon: left 75, right 5, top 22, bottom 2) and the lines written
+to the LiveView buffer (L = 214, decimation k = 4), with OPE's output
+wo = W - ml - mr, ho = D + 1 - mt - mb:
+
+| block | registers | value |
+|---|---|---|
+| PREPRO | 80B0, 8548, 8B64 | D \| W-1 |
+| PREPRO | 8184; 8188, 8194, 8198 | D; W-1 |
+| statistics (8B50) | 8B68, 8B6C; EDMAC 04910 | W-6 \| 74; D-3 \| 20; D \| 8 |
+| OPE | D014, D018, D040, D044 | D \| W; W+81; mt \| 81+ml; mt+ho \| 81+ml+wo |
+| C0F25 | 2500C, 25054 | wo-1 |
+| display, H | 112D4, 112C8 | ho-1 \| wo; scaler 720 / wo |
+| display, V | 11314, 11308, 11310, 11588 | ho-1 \| 719; scaler L*k / ho; L*k-1 \| 0; k-1 |
+| output | 11590, 11450, 04310 | L-1 \| 719; L-1 \| 1440 |
+| small output (384 x 256) | 11348, 11388, 11354, 11394 | scaler 384 / wo; scaler 256 / ho (no top field); 255 \| wo; ho-1 \| wo-1 |
+
+(`a | b` = a << 16 | b.)  Scaler: out / in = num / den, num and den up
+to 255, written (256 / num) << 16 | num << 8 | den.  The formulas give
+Canon's values for 1x, and for x5's display and small outputs
+(872 x 575 in, 856 x 572 out of OPE): `modules/lltest/crop_chain.h`,
+PC check `1100D_extras\T3-M92\src\cc.c`.
+
+Not covered: the other small output (C0F2A, C0F26), the optical black a
+cropped window loses (black level: unknown effect).
+
