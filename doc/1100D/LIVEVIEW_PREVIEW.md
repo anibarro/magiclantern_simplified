@@ -205,3 +205,14 @@ Older plan:
    during continuous compression, read the monitor and test a selector
    setting at a time, logging whether the LiveView buffer is pink
    (T3-M27 test) and whether the compressed frames stay valid.
+
+## 1x colour: the display's crop window (ROM, 2026-12-13)
+
+- C0F11240-264, in every mode whose C0F110C4 is 0xA (x5, FF6395B8,
+  FF6722E4): 24C input size, 250 offset (line, column; 20004 in the
+  filter modes, C0F11248 = 3), 254 output size; started by 240 = 0,
+  244 = 1.  T3-M65 selected 0xA in 1x without setting this block up.
+- The stream after OPE (route 0x14, T3-M44) is not a Bayer mosaic any
+  more, so the one-column shift enters at or before OPE.
+- T3-M89 sweeps every register of the 1x path lists with the encoder
+  running and idle.
