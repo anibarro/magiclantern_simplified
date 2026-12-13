@@ -67,3 +67,12 @@ old copy in mlv_lite).
 Before the call ML checks the seven locks in Canon's resource table and
 logs "resource taken" instead of waiting.
 
+## Seen on the camera
+
+- T3-M84, T3-M85: the path runs and returns cleanly; JPCORE gives error 4
+  after 1-2 ms, with the data's address or its size as the third argument.
+- After the call no JPCORE register may be read (Canon has switched it
+  off): the camera hangs (T3-M85).
+- The decoder's own messages (classes 0x16) are in Canon's DebugMsg
+  buffer once `dm_set_store_level(0x16, 0)` is set; `call("dumpf")` saves
+  it to the card.
