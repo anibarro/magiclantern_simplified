@@ -87,7 +87,8 @@ struct mlpe_state
     uint32_t *rd2;
     int rd2_from_file;
     /* geometry */
-    int w, h, direct;       /* clip; direct = engine reads the 14-bit frame in place */
+    int w, h, direct;       /* clip; direct = bit depth the engine reads the frame in place at (0: padded 14-bit copy) */
+    uint32_t bad_direct;    /* MLP4g: bit depths whose in-place mode failed (bit n = n bpp) */
     int strips, bands;
     int in_w, in_h, in_pitch;
     uint8_t *in;
@@ -224,6 +225,12 @@ static void mlpe_shutdown(void)
  * direct: no input buffer, Rd1 reads the 14-bit frame (pitch w * 14 / 8) in place */
 static int mlpe_setup_geometry(int w, int h, int direct)
 {
+    /* MLP4g: input bit depth; the unpack block mode C0F08074 uses the same codes as
+     * raw_twk's DSUNPACK/PACK16 modes (10: 0x000, 12: 0x010, 14: 0x020, 16: 0x120);
+     * the photo recipe has 0x020 (14-bit), Canon's small develop recipe 0x120 (16-bit). */
+    int bpp = direct ? direct : 14;
+    int unpack_mode = bpp == 10 ? 0x000 : bpp == 12 ? 0x010 : bpp == 16 ? 0x120 : 0x020;
+    int XA = 360 * bpp / 8, XB = 336 * bpp / 8, STEP = 288 * bpp / 8;
     if (mlpe.w == w && mlpe.h == h && mlpe.direct == direct && mlpe.out) return 1;
     mlpe_free_geometry();
 
@@ -235,7 +242,7 @@ static int mlpe_setup_geometry(int w, int h, int direct)
     int in_w = MAX(w, 288 * strips + 48);
     in_w = (in_w + 31) & ~31;
     int in_h = MAX(h + 1, MLPE_TILE_OUT_ROWS * bands + (MLPE_TILE_IN_ROWS - MLPE_TILE_OUT_ROWS)) + 2;
-    int pitch = direct ? w * 14 / 8 : in_w * 14 / 8;
+    int pitch = direct ? w * bpp / 8 : in_w * 14 / 8;
 
     mlpe.in  = direct ? NULL : fio_malloc(pitch * in_h);
     mlpe.out_w = 288 * strips;
@@ -267,11 +274,14 @@ static int mlpe_setup_geometry(int w, int h, int direct)
     mlpe_list_set(l8, 0xC0F04F10, xn);
     /* Rd1 (EDMAC 0x1A) */
     mlpe_list_set(l8, 0xC0F26A0C, MLPE_HL(yn, xn));
-    mlpe_list_set(l8, 0xC0F26A18, pitch - MLPE_TILE_IN_XB);
-    mlpe_list_set(l8, 0xC0F26A1C, MLPE_STRIP_STEP - MLPE_TILE_IN_XA - (MLPE_TILE_IN_ROWS - 1) * pitch);
-    mlpe_list_set(l8, 0xC0F26A20, pitch - MLPE_TILE_IN_XA);
-    mlpe_list_set(l8, 0xC0F26A24, MLPE_STRIP_STEP - MLPE_TILE_IN_XA - (MLPE_TILE_IN_ROWS - 1) * pitch);
-    mlpe_list_set(l8, 0xC0F26A28, -(MLPE_TILE_IN_ROWS - MLPE_TILE_OUT_ROWS - 1) * pitch - MLPE_TILE_IN_XB - MLPE_STRIP_STEP * xn);
+    mlpe_list_set(l8, 0xC0F08074, unpack_mode);
+    mlpe_list_set(l8, 0xC0F26A10, MLPE_HL(MLPE_TILE_IN_ROWS - 1, XB));
+    mlpe_list_set(l8, 0xC0F26A14, MLPE_HL(MLPE_TILE_IN_ROWS - 1, XA));
+    mlpe_list_set(l8, 0xC0F26A18, pitch - XB);
+    mlpe_list_set(l8, 0xC0F26A1C, STEP - XA - (MLPE_TILE_IN_ROWS - 1) * pitch);
+    mlpe_list_set(l8, 0xC0F26A20, pitch - XA);
+    mlpe_list_set(l8, 0xC0F26A24, STEP - XA - (MLPE_TILE_IN_ROWS - 1) * pitch);
+    mlpe_list_set(l8, 0xC0F26A28, -(MLPE_TILE_IN_ROWS - MLPE_TILE_OUT_ROWS - 1) * pitch - XB - STEP * xn);
     /* Wr1 (EDMAC 0x14) */
     mlpe_list_set(l8, 0xC0F2640C, MLPE_HL(yn, xn));
     mlpe_list_set(l8, 0xC0F26418, out_pitch - MLPE_TILE_OUT_X);
@@ -460,15 +470,18 @@ static int mlpe_run_job(void)
 static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int white)
 {
     if (!mlpe_init()) return 0;
-    if (bpp != 12 && bpp != 14 && bpp != 16) return 0;
+    if (bpp != 10 && bpp != 12 && bpp != 14 && bpp != 16) return 0;
     if (w % 8) return 0;
     /* levels on the 14-bit scale */
-    int black14 = bpp == 16 ? black >> 2 : bpp == 12 ? black << 2 : black;
-    int white14 = bpp == 16 ? white >> 2 : bpp == 12 ? white << 2 : white;
+    int black14 = bpp == 16 ? black >> 2 : bpp == 12 ? black << 2 : bpp == 10 ? black << 4 : black;
+    int white14 = bpp == 16 ? white >> 2 : bpp == 12 ? white << 2 : bpp == 10 ? white << 4 : white;
     const uint16_t *lut = (bpp == 16) ? mlpe_get_lut(black14, white14) : NULL;
     mlpe.gain_x100 = mlpe_needs_gain(black14, white14) ? (MLPE_REF_WHITE - black14) * 100 / (white14 - black14) : 100;
     mlpe.gain_applied = (lut != NULL);
-    int direct = (bpp == 14);
+    /* MLP4g: every bit depth in place (no CPU copy), unless it needs the level LUT
+     * or its in-place mode failed before; then the padded 14-bit copy (12/16 only) */
+    int direct = (!lut && !(mlpe.bad_direct & (1 << bpp))) ? bpp : 0;
+    if (!direct && bpp == 10) return 0;
     if (!mlpe_setup_geometry(w, h, direct)) return 0;
 
     uint64_t t0 = get_us_clock();
@@ -477,9 +490,9 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
         /* 14-bit: no copy. Rd1 starts at row 1 (the engine wants a green/blue row first)
          * and column 8 (keeps the address 4-byte aligned: 14 + odd row pitch).
          * It reads past the right edge and the last row; those output pixels are not shown. */
-        int row = w * 14 / 8;
+        int row = w * bpp / 8;
         mlpe.args[MLPE_A_RD1_ADDR] = (uint32_t) UNCACHEABLE(frame);
-        mlpe.args[MLPE_A_RD1_OFF]  = row + ((row & 3) ? 14 : 0);
+        mlpe.args[MLPE_A_RD1_OFF]  = row + ((row & 3) ? bpp : 0);   /* + 8 px keeps 4-byte alignment */
     }
     else if (!mlpe_fill_input(frame, w, h, bpp, lut))
     {
@@ -492,7 +505,16 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
     mlpe.last_ok = ok;
     if (!ok)
     {
-        mlpe_disable("engine job timed out");
+        if (direct && direct != 14)
+        {
+            /* this in-place mode does not work: use the copy path for this bit depth from now on */
+            mlpe.bad_direct |= 1 << direct;
+            mlpe_free_geometry();
+        }
+        else
+        {
+            mlpe_disable("engine job timed out");
+        }
     }
     return ok;
 }

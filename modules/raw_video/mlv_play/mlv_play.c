@@ -220,8 +220,8 @@ static void mlp_stats_log(char *filename)
     {
         uint32_t en = mlp_stats.eng_n;
         len = snprintf(line, sizeof(line),
-            "  MLP4 engine: %s%s, gain %d.%02d%s, rd2 %s, %d strips x %d bands, in %dx%d, out %dx%d | %d fr: pack %d.%d ms, job %d.%d ms avg %d max, blit %d.%d ms\n",
-            mlpe.ok < 0 ? "OFF: " : en ? (mlpe.direct ? "on (14-bit in place)" : "on (repacked)") : "not used", mlpe.ok < 0 ? mlpe.why : "",
+            "  MLP4 engine: %s%s (bpp %d, failed modes %x), gain %d.%02d%s, rd2 %s, %d strips x %d bands, in %dx%d, out %dx%d | %d fr: pack %d.%d ms, job %d.%d ms avg %d max, blit %d.%d ms\n",
+            mlpe.ok < 0 ? "OFF: " : en ? (mlpe.direct ? "on (in place)" : "on (repacked)") : "not used", mlpe.ok < 0 ? mlpe.why : "", mlpe.direct, mlpe.bad_direct,
             mlpe.gain_x100 / 100, mlpe.gain_x100 % 100, mlpe.gain_x100 != 100 ? (mlpe.gain_applied ? " applied" : " NOT applied") : "",
             mlpe.rd2_from_file ? "PH_RD2.BIN" : "zeros",
             mlpe.strips, mlpe.bands, mlpe.in_w, mlpe.in_h, mlpe.out_w, mlpe.out_h, en,
@@ -3094,7 +3094,10 @@ static void mlv_play_enter_playback()
     /* render task is slave and controlled via these variables */
     mlv_play_render_abort = 0;
     mlv_play_rendering = 1;
-    task_create("mlv_play_render", 0x1d, 0x4000, mlv_play_render_task, NULL);
+    /* MLP4g: render below the reader (0x1e). The reader only needs the CPU to start each card read
+     * (then DMA runs), so it starts the next read before a frame is rendered: reading and
+     * rendering overlap instead of taking turns. */
+    task_create("mlv_play_render", 0x1f, 0x4000, mlv_play_render_task, NULL);
     task_create("mlv_play_osd_task", 0x15, 0x4000, mlv_play_osd_task, 0);
     
     mlv_play_zoom = 0;
