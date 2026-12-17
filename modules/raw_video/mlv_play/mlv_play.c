@@ -494,9 +494,31 @@ static void mlv_play_delete_request()
     mlv_play_show_dlg(0, "Stopping...");
 }
 
+/* MLP9: player files that belong to a clip (frame index, thumbnail) live in
+ * ML/DATA/<dir>/, named by a hash of the clip's path, not next to the clips */
+static void mlp_meta_path(char *out, int len, const char *clip, const char *dir, const char *ext)
+{
+    static int dirs_made = 0;
+    if (!dirs_made)
+    {
+        FIO_CreateDirectory("ML/DATA");
+        FIO_CreateDirectory("ML/DATA/MLPIDX");
+        FIO_CreateDirectory("ML/DATA/MLPTHUMB");
+        dirs_made = 1;
+    }
+    snprintf(out, len, "ML/DATA/%s/%08X.%s", dir, mlpe_fnv(clip, strlen(clip)), ext);
+}
+
 /* returns 1 on success, 0 on failure */
 static int mlv_play_delete_work(char *filename)
 {
+    {
+        char meta[64];
+        mlp_meta_path(meta, sizeof(meta), filename, "MLPIDX", "IDX");
+        FIO_RemoveFile(meta);
+        mlp_meta_path(meta, sizeof(meta), filename, "MLPTHUMB", "THM");
+        FIO_RemoveFile(meta);
+    }
     uint32_t size = 0;
     uint32_t state = 0;
     uint32_t seq_number = 0;
@@ -1153,10 +1175,15 @@ static mlv_xref_hdr_t *mlv_play_load_index(char *base_filename)
     char filename[128];
     FILE *in_file = NULL;
 
-    strncpy(filename, base_filename, sizeof(filename));
-    strcpy(&filename[strlen(filename) - 3], "IDX");
-    
+    /* MLP9: ML/DATA/MLPIDX first; an old index next to the clip is still used */
+    mlp_meta_path(filename, sizeof(filename), base_filename, "MLPIDX", "IDX");
     in_file = FIO_OpenFile(filename, O_RDONLY | O_SYNC);
+    if (!in_file)
+    {
+        strncpy(filename, base_filename, sizeof(filename));
+        strcpy(&filename[strlen(filename) - 3], "IDX");
+        in_file = FIO_OpenFile(filename, O_RDONLY | O_SYNC);
+    }
     
     if (!in_file)
     {
@@ -1211,8 +1238,8 @@ static void mlv_play_save_index(char *base_filename, mlv_file_hdr_t *ref_file_hd
     char filename[128];
     FILE *out_file = NULL;
 
-    strncpy(filename, base_filename, sizeof(filename));
-    strcpy(&filename[strlen(filename) - 3], "IDX");
+    /* MLP9: not next to the clips */
+    mlp_meta_path(filename, sizeof(filename), base_filename, "MLPIDX", "IDX");
     
     out_file = FIO_CreateFile(filename);
     
@@ -2026,25 +2053,28 @@ static void mlv_play_render_frame(frame_buf_t *buffer, int count)
 /* MLP8: clip info text; only drawn while paused (it cost frames while playing) */
 static void mlp_draw_info(frame_buf_t *buffer)
 {
-    int lines = mlv_play_stats ? 3 : 2;
-    bmp_fill(COLOR_BG, 0, 0, 720, lines * font_med.height);
-    bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BG), 0, 0, buffer->messages.topLeft);
-    bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BG) | FONT_ALIGN_RIGHT, os.x_max, 0, buffer->messages.topRight);
-    bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BG), 0, font_med.height, buffer->messages.botLeft);
-    bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BG) | FONT_ALIGN_RIGHT, os.x_max, font_med.height, buffer->messages.botRight);
+    /* MLP9: a panel at the top: clip name large, date right; format and lens below in grey */
+    int h1 = fontspec_height(FONT_LARGE), h2 = fontspec_height(FONT_MED);
+    int ph = 10 + h1 + 4 + h2 + 10 + (mlv_play_stats ? h2 + 4 : 0);
+    bmp_fill(COLOR_BG, 0, 0, 720, ph);
+    bmp_fill(COLOR_ORANGE, 0, ph - 2, 720, 2);
+    bmp_printf(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BG), 16, 8, "%s", buffer->messages.topLeft);
+    bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG) | FONT_ALIGN_RIGHT, 704, 8 + (h1 - h2) / 2, "%s", buffer->messages.topRight);
+    bmp_printf(FONT(FONT_MED, COLOR_GRAY(75), COLOR_BG), 16, 10 + h1 + 4, "%s", buffer->messages.botLeft);
+    bmp_printf(FONT(FONT_MED, COLOR_GRAY(75), COLOR_BG) | FONT_ALIGN_RIGHT, 704, 10 + h1 + 4, "%s", buffer->messages.botRight);
     if (mlv_play_stats)
     {
         char stats[96];
         mlp_stats_line(stats, sizeof(stats));
-        bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BG), 0, 2 * font_med.height, "%s", stats);
+        bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(60), COLOR_BG), 16, 10 + h1 + 4 + h2 + 6, "%s", stats);
     }
-    mlpu_info_shown = 1;
+    mlpu_info_shown = ph;
 }
 
 static void mlp_clear_info(void)
 {
     if (!mlpu_info_shown) return;
-    bmp_fill(COLOR_EMPTY, 0, 0, 720, 3 * font_med.height);
+    bmp_fill(COLOR_EMPTY, 0, 0, 720, mlpu_info_shown);
     mlpu_info_shown = 0;
 }
 
@@ -2913,6 +2943,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 /* fill strings to display */
                 snprintf(buffer->messages.topLeft, SCREEN_MSG_LEN, "");
                 snprintf(buffer->messages.topRight, SCREEN_MSG_LEN, "");
+                snprintf(buffer->messages.botRight, SCREEN_MSG_LEN, "");
 
                 if(lens_block.timestamp)
                 {
@@ -2927,16 +2958,26 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                         focusMode = "MF";
                     }
                     
-                    snprintf(buffer->messages.topRight, SCREEN_MSG_LEN, "%s, %dmm, %s, %s", lens_block.lensName, lens_block.focalLength, lens_block.stabilizerMode?"IS":"no IS", focusMode);
+                    /* MLP9: shorter, for the new info panel */
+                    snprintf(buffer->messages.botRight, SCREEN_MSG_LEN, "%s   %dmm   %s", lens_block.lensName, lens_block.focalLength, focusMode);
                 }
                     
                 if(rtci_block.timestamp)
                 {
-                    snprintf(buffer->messages.topLeft, SCREEN_MSG_LEN, "%02d.%02d.%04d %02d:%02d:%02d", rtci_block.tm_mday, rtci_block.tm_mon + 1, 1900 + rtci_block.tm_year, rtci_block.tm_hour, rtci_block.tm_min, rtci_block.tm_sec);
+                    snprintf(buffer->messages.topRight, SCREEN_MSG_LEN, "%02d.%02d.%04d  %02d:%02d", rtci_block.tm_mday, rtci_block.tm_mon + 1, 1900 + rtci_block.tm_year, rtci_block.tm_hour, rtci_block.tm_min);
                 }
                 
-                snprintf(buffer->messages.botLeft, SCREEN_MSG_LEN, "%s: %dx%d %dbpp%s", filename, rawi_block.xRes, rawi_block.yRes, rawi_block.raw_info.bits_per_pixel, (main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)?" LJ92":"");
-                snprintf(buffer->messages.botRight, SCREEN_MSG_LEN, "%d/%d", vidf_block.frameNumber + 1, frame_count);
+                {
+                    /* MLP9 info panel: name / date, then format / lens */
+                    const char *base = strrchr(filename, '/');
+                    snprintf(buffer->messages.topLeft, SCREEN_MSG_LEN, "%s", base ? base + 1 : filename);
+                    char *dot = strrchr(buffer->messages.topLeft, '.');
+                    if (dot) *dot = 0;
+                    uint32_t fps100 = main_header.sourceFpsDenom ? (uint32_t)((uint64_t) main_header.sourceFpsNom * 100 / main_header.sourceFpsDenom) : 0;
+                    snprintf(buffer->messages.botLeft, SCREEN_MSG_LEN, "%dx%d   %d-bit%s   %d.%02d fps", rawi_block.xRes, rawi_block.yRes,
+                             rawi_block.raw_info.bits_per_pixel, (main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) ? " lossless" : "",
+                             fps100 / 100, fps100 % 100);
+                }
                 
                 
                 if (mlv_play_exact_fps)

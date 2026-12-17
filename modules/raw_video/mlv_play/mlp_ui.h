@@ -231,10 +231,10 @@ static int mlpu_confirm(struct msg_queue *queue, const char *title, const char *
 #define MLPU_TL_X1    624
 #define MLPU_BTN_Y    (MLPU_BAR_Y + 36)
 #define MLPU_BTN_H    (MLPU_BAR_H - 38)
-#define MLPU_BTN_N    7     /* MLP8c: Grid hidden until it works (MLP8b hung in the grid) */
+#define MLPU_BTN_N    8
 #define MLPU_BTN_W    (720 / MLPU_BTN_N)
 
-enum { MLPU_B_PREV, MLPU_B_PAUSE, MLPU_B_NEXT, MLPU_B_COLOR, MLPU_B_ALL, MLPU_B_DEL, MLPU_B_EXIT, MLPU_B_GRID };
+enum { MLPU_B_PREV, MLPU_B_PAUSE, MLPU_B_NEXT, MLPU_B_COLOR, MLPU_B_ALL, MLPU_B_DEL, MLPU_B_GRID, MLPU_B_EXIT };
 
 static int mlpu_bar_shown = 0;
 static int mlpu_bar_sel = MLPU_B_PAUSE;
@@ -254,6 +254,19 @@ static void mlpu_btn_label(int b, const char **name, char *sub, int sub_len)
         case MLPU_B_GRID:  *name = "Grid"; break;
         default:           *name = "Exit"; break;
     }
+}
+
+/* MLP9: Prev/Next only when there is a clip before/after this one */
+static int mlpu_btn_enabled(int b)
+{
+    if (b != MLPU_B_PREV && b != MLPU_B_NEXT) return 1;
+    int pos = -1;
+    for (uint32_t i = 0; i < mlv_playlist_entries; i++)
+    {
+        if (!strcmp(mlv_playlist[i].fullPath, mlv_play_current_filename)) { pos = i; break; }
+    }
+    if (pos < 0) return 0;
+    return b == MLPU_B_PREV ? pos > 0 : pos + 1 < (int) mlv_playlist_entries;
 }
 
 static void mlpu_bar_draw_timeline(void)
@@ -283,7 +296,7 @@ static void mlpu_bar_draw(void)
         mlpu_btn_label(b, &name, sub, sizeof(sub));
         int x = b * MLPU_BTN_W;
         int bg = (b == mlpu_bar_sel) ? COLOR_BLUE : COLOR_BG;
-        int fg = (b == MLPU_B_DEL) ? COLOR_RED : COLOR_WHITE;
+        int fg = !mlpu_btn_enabled(b) ? COLOR_GRAY(35) : (b == MLPU_B_DEL) ? COLOR_RED : COLOR_WHITE;
         if (b == mlpu_bar_sel) bmp_fill(COLOR_BLUE, x + 2, MLPU_BTN_Y, MLPU_BTN_W - 4, MLPU_BTN_H);
         bmp_printf(FONT(FONT_MED, fg, bg) | FONT_ALIGN_CENTER, x + MLPU_BTN_W / 2, MLPU_BTN_Y + (sub[0] ? 2 : 10), "%s", name);
         if (sub[0])
@@ -310,6 +323,7 @@ static void mlv_play_delete_confirmed(void);
 
 static void mlpu_bar_act(int b)
 {
+    if (!mlpu_btn_enabled(b)) return;
     switch (b)
     {
         case MLPU_B_PREV:  mlv_play_prev(); break;
@@ -472,7 +486,7 @@ static void mlpu_osd_task(void *priv)
                     break;
                 case MODULE_KEY_INFO:
                     mlv_play_info = mlv_play_info ? 0 : 2;
-                    if (!mlv_play_info) { bmp_fill(COLOR_EMPTY, 0, 0, 720, 3 * font_med.height); mlpu_info_shown = 0; }
+                    if (!mlv_play_info) { if (mlpu_info_shown) bmp_fill(COLOR_EMPTY, 0, 0, 720, mlpu_info_shown); mlpu_info_shown = 0; }
                     break;
             }
         }
@@ -502,118 +516,59 @@ static void mlpu_osd_task(void *priv)
 
 /* ---------------------------------------------------------------- grid view */
 
-#define MLPU_TW     224     /* thumbnail size (multiple of 16 for the resizer) */
+/* MLP9: thumbnails are made by a background task, on the CPU straight from the
+ * raw frame (one 2x2 Bayer quad per thumbnail pixel; LJ92 clips through Canon's
+ * decoder as in playback). No engine and no resizer: MLP8 hung in the grid. The
+ * grid itself only draws and reads keys, so it never waits for a thumbnail.
+ * Thumbnails are cached in ML/DATA/MLPTHUMB/<hash of the clip path>.THM. */
+
+#define MLPU_TW     224     /* thumbnail size */
 #define MLPU_TH     128
 #define MLPU_HDR_H  40
 #define MLPU_GX(c)  (12 + (c) * (MLPU_TW + 12))
 #define MLPU_GY(r)  (MLPU_HDR_H + 14 + (r) * (MLPU_TH + 14))
+#define MLPU_THM_MAGIC 0x324D4854   /* "THM2" */
 
 struct mlpu_thumb
 {
     char path[MAX_PATH];
-    int state;              /* 0: nothing yet, 1: info, 2: picture, -1: no picture */
+    uint32_t file_size, timestamp;  /* from the playlist, to check the cache */
+    volatile int info;              /* 0: not read, 1: length/size known */
+    volatile int pic;               /* 0: not yet, 1: picture, -1: none possible */
+    int drawn;                      /* what the grid shows: (info << 1) | (pic != 0) */
     uint32_t frames, fps1000;
     uint64_t bytes;
-    void *raw;
-    uint8_t *img;           /* MLPU_TW x MLPU_TH UYVY, uncached */
+    uint8_t *img;                   /* MLPU_TW x MLPU_TH UYVY */
 };
 
-static struct mlpu_thumb *mlpu_thumbs = 0;
-static int mlpu_thumbs_n = 0, mlpu_thumbs_alloc = 0;
+struct mlpu_thm_hdr
+{
+    uint32_t magic, file_size, timestamp, frames, fps1000, bytes_lo, bytes_hi, w, h;
+};
 
-/* working buffers for one frame */
+static struct mlpu_thumb *mlpu_th = 0;      /* one per playlist entry while the grid is open */
+static int mlpu_th_n = 0;
+static volatile int mlpu_th_top = 0;        /* first visible entry (task works from here) */
+static volatile int mlpu_th_quit = 0;
+static volatile int mlpu_th_running = 0;
+static volatile uint32_t mlpu_th_done = 0;  /* bumps when a thumbnail is ready */
+static struct semaphore *mlpu_th_lock = 0;  /* held by the task while it uses an entry */
+
+/* frame buffers of the task */
 static void *mlpu_fbuf = 0, *mlpu_cbuf = 0;
 static uint32_t mlpu_fbuf_size = 0, mlpu_cbuf_size = 0;
 static struct memSuite *mlpu_csuite = 0;
+static uint8_t mlpu_gamma[1024];
 
-static void mlpu_grid_free_work(void)
+static void mlpu_log(const char *fmt, ...)
 {
-    if (mlpu_csuite) { DeleteMemorySuite(mlpu_csuite); mlpu_csuite = 0; }
-    if (mlpu_cbuf) { fio_free(mlpu_cbuf); mlpu_cbuf = 0; mlpu_cbuf_size = 0; }
-    if (mlpu_fbuf) { fio_free(mlpu_fbuf); mlpu_fbuf = 0; mlpu_fbuf_size = 0; }
-}
-
-static void mlpu_thumbs_free(void)
-{
-    for (int i = 0; i < mlpu_thumbs_n; i++)
-    {
-        if (mlpu_thumbs[i].raw) fio_free(mlpu_thumbs[i].raw);
-    }
-    if (mlpu_thumbs) free(mlpu_thumbs);
-    mlpu_thumbs = 0;
-    mlpu_thumbs_n = mlpu_thumbs_alloc = 0;
-    mlpu_grid_free_work();
-}
-
-static struct mlpu_thumb *mlpu_thumb_get(const char *path)
-{
-    for (int i = 0; i < mlpu_thumbs_n; i++)
-    {
-        if (!strcmp(mlpu_thumbs[i].path, path)) return &mlpu_thumbs[i];
-    }
-    if (mlpu_thumbs_n == mlpu_thumbs_alloc)
-    {
-        int n = mlpu_thumbs_alloc ? mlpu_thumbs_alloc * 2 : 64;
-        struct mlpu_thumb *t = malloc(n * sizeof(*t));
-        if (!t) return 0;
-        if (mlpu_thumbs) { memcpy(t, mlpu_thumbs, mlpu_thumbs_n * sizeof(*t)); free(mlpu_thumbs); }
-        mlpu_thumbs = t;
-        mlpu_thumbs_alloc = n;
-    }
-    struct mlpu_thumb *t = &mlpu_thumbs[mlpu_thumbs_n++];
-    memset(t, 0, sizeof(*t));
-    snprintf(t->path, sizeof(t->path), "%s", path);
-    return t;
-}
-
-static void mlpu_thumb_forget(const char *path)
-{
-    for (int i = 0; i < mlpu_thumbs_n; i++)
-    {
-        if (!strcmp(mlpu_thumbs[i].path, path))
-        {
-            if (mlpu_thumbs[i].raw) fio_free(mlpu_thumbs[i].raw);
-            memmove(&mlpu_thumbs[i], &mlpu_thumbs[i + 1], (mlpu_thumbs_n - i - 1) * sizeof(mlpu_thumbs[0]));
-            mlpu_thumbs_n--;
-            return;
-        }
-    }
-}
-
-/* chunk i of a clip: .MLV, .M00, .M01 ... */
-static void mlpu_chunk_name(char *out, int len, const char *path, int i)
-{
-    snprintf(out, len, "%s", path);
-    if (i == 0) return;
-    int l = strlen(out);
-    if (l < 3) return;
-    snprintf(out + l - 2, 3, "%02d", i - 1);
-}
-
-/* length and size: MLVI header of every chunk (a few small reads) */
-static void mlpu_thumb_info(struct mlpu_thumb *t)
-{
-    if (t->state) return;
-    t->state = 1;
-    int l = strlen(t->path);
-    if (l < 4 || strcmp(t->path + l - 3, "MLV")) return;
-    char name[MAX_PATH];
-    for (int i = 0; i < 100; i++)
-    {
-        mlpu_chunk_name(name, sizeof(name), t->path, i);
-        uint32_t size = 0;
-        if (FIO_GetFileSize(name, &size)) break;
-        t->bytes += size;
-        FILE *f = FIO_OpenFile(name, O_RDONLY | O_SYNC);
-        if (!f) break;
-        mlv_file_hdr_t h;
-        if (FIO_ReadFile(f, &h, sizeof(h)) == sizeof(h) && !memcmp(h.fileMagic, "MLVI", 4))
-        {
-            t->frames += h.videoFrameCount;
-            if (i == 0 && h.sourceFpsDenom) t->fps1000 = (uint32_t)((uint64_t) h.sourceFpsNom * 1000 / h.sourceFpsDenom);
-        }
-        FIO_CloseFile(f);
-    }
+    char line[200];
+    va_list ap;
+    va_start(ap, fmt);
+    int len = vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    FILE *f = FIO_CreateFileOrAppend("ML/LOGS/MLP.LOG");
+    if (f) { FIO_WriteFile(f, line, MIN(len, (int) sizeof(line) - 1)); FIO_CloseFile(f); }
 }
 
 static void *mlpu_need(void **buf, uint32_t *have, uint32_t size)
@@ -627,165 +582,353 @@ static void *mlpu_need(void **buf, uint32_t *have, uint32_t size)
 
 #define MLPU_ALIGN(p) ((void *)(((uintptr_t)(p) + 0xFFF) & ~0xFFF))
 
-/* MLP8b: one log line per thumbnail, written to MLP.LOG when the grid closes */
-static char mlpu_glog[3072];
-static int mlpu_glog_len = 0;
-
-static void mlpu_glog_add(const char *name, const char *step, int w, int h, int bpp, int lj92, int r, uint32_t us)
+static void mlpu_task_free_buffers(void)
 {
-    if (mlpu_glog_len > (int) sizeof(mlpu_glog) - 160) return;
-    mlpu_glog_len += snprintf(mlpu_glog + mlpu_glog_len, sizeof(mlpu_glog) - mlpu_glog_len,
-        "  MLP8 thumb %s: %s | %dx%d %d-bit%s r=%d | %d ms | engine ok %d job %d ms valid %dx%d out %dx%d | rsz ok %d n %d err %d\n",
-        name, step, w, h, bpp, lj92 ? " LJ92" : "", r, us / 1000, mlpe.ok, mlpe.t_job / 1000, mlpe.valid_w, mlpe.valid_h,
-        mlpe.out_w, mlpe.out_h, mlpr.ok, mlpr.n, mlpr.errors);
+    if (mlpu_csuite) { DeleteMemorySuite(mlpu_csuite); mlpu_csuite = 0; }
+    if (mlpu_cbuf) { fio_free(mlpu_cbuf); mlpu_cbuf = 0; mlpu_cbuf_size = 0; }
+    if (mlpu_fbuf) { fio_free(mlpu_fbuf); mlpu_fbuf = 0; mlpu_fbuf_size = 0; }
 }
 
-static void mlpu_glog_write(void)
+/* chunk i of a clip: .MLV, .M00, .M01 ... */
+static void mlpu_chunk_name(char *out, int len, const char *path, int i)
 {
-    if (!mlpu_glog_len) return;
-    FILE *f = FIO_CreateFileOrAppend("ML/LOGS/MLP.LOG");
-    if (f)
+    snprintf(out, len, "%s", path);
+    if (i == 0) return;
+    int l = strlen(out);
+    if (l < 3) return;
+    snprintf(out + l - 2, 3, "%02d", i - 1);
+}
+
+static int mlpu_is_mlv(const char *path)
+{
+    int l = strlen(path);
+    return l >= 4 && !strcmp(path + l - 3, "MLV");
+}
+
+/* length and size: MLVI header of every chunk (a few small reads) */
+static void mlpu_read_info(struct mlpu_thumb *t)
+{
+    t->frames = 0; t->fps1000 = 0; t->bytes = 0;
+    if (!mlpu_is_mlv(t->path)) { t->bytes = t->file_size; return; }
+    char name[MAX_PATH];
+    void *hb = fio_malloc(sizeof(mlv_file_hdr_t) + 64);
+    if (!hb) return;
+    for (int i = 0; i < 100 && !mlpu_th_quit; i++)
     {
-        FIO_WriteFile(f, "MLP8 grid\n", 10);
-        FIO_WriteFile(f, mlpu_glog, mlpu_glog_len);
+        mlpu_chunk_name(name, sizeof(name), t->path, i);
+        uint32_t size = 0;
+        if (FIO_GetFileSize(name, &size)) break;
+        t->bytes += size;
+        FILE *f = FIO_OpenFile(name, O_RDONLY | O_SYNC);
+        if (!f) break;
+        mlv_file_hdr_t *h = UNCACHEABLE(hb);
+        if (FIO_ReadFile(f, h, sizeof(*h)) == sizeof(*h) && !memcmp(h->fileMagic, "MLVI", 4))
+        {
+            t->frames += h->videoFrameCount;
+            if (i == 0 && h->sourceFpsDenom) t->fps1000 = (uint32_t)((uint64_t) h->sourceFpsNom * 1000 / h->sourceFpsDenom);
+        }
         FIO_CloseFile(f);
     }
-    mlpu_glog_len = 0;
+    fio_free(hb);
 }
 
-/* first frame -> engine -> resizer -> t->img; 1 if done */
-static int mlpu_thumb_picture(struct mlpu_thumb *t)
+/* pixel x of a row in ML's packed format (MSB first bit stream in 16-bit words) or 16-bit words */
+static inline int mlpu_px(const uint16_t *row, int x, int bpp)
 {
-    if (t->state == 2 || t->state == -1) return t->state == 2;
-    t->state = -1;
-    int l = strlen(t->path);
-    if (l < 4 || strcmp(t->path + l - 3, "MLV")) return 0;
+    if (bpp == 16) return row[x];
+    uint32_t bit = (uint32_t) x * bpp;
+    uint32_t k = bit >> 4;
+    uint32_t v = ((uint32_t) row[k] << 16) | row[k + 1];
+    return (v >> (32 - bpp - (bit & 15))) & ((1 << bpp) - 1);
+}
 
-    const char *step = "open";
-    int w = 0, h = 0, bpp = 0, lj92 = 0, r = 0;
-    uint64_t t0 = get_us_clock();
-    FILE *f = FIO_OpenFile(t->path, O_RDONLY | O_SYNC);
-    if (!f) goto done;
-    step = "headers";
+static void mlpu_gamma_init(void)
+{
+    if (mlpu_gamma[1023]) return;
+    /* roughly sRGB: square root with a little toe, 1024 linear steps -> 0..255 */
+    for (int i = 0; i < 1024; i++)
+    {
+        int s = 0;
+        while ((s + 1) * (s + 1) <= i * 1024) s++;          /* sqrt(i/1024) * 1024 */
+        int v = s * 255 / 1024;
+        mlpu_gamma[i] = MIN(v, 255);
+    }
+}
+
+/* raw frame -> thumbnail picture, fitted and centred, aspect from RAWC */
+static void mlpu_make_picture(uint8_t *img, const void *frame, int w, int h, int bpp, int black, int white, int ax, int ay)
+{
+    memset(img, 0, MLPU_TW * MLPU_TH * 2);
+    for (int i = 0; i < MLPU_TW * MLPU_TH * 2; i += 2) img[i + 1] = 0x10;   /* Y black, chroma 0 */
+    uint64_t pw = (uint64_t) w * ax, ph = (uint64_t) h * ay;
+    int dw, dh;
+    if (pw * MLPU_TH > ph * MLPU_TW) { dw = MLPU_TW; dh = (int)(ph * MLPU_TW / pw); }
+    else { dh = MLPU_TH; dw = (int)(pw * MLPU_TH / ph); }
+    dw &= ~1; dh = MAX(dh, 2); dw = MAX(dw, 2);
+    int dx = ((MLPU_TW - dw) / 2) & ~1, dy = (MLPU_TH - dh) / 2;
+    int range = MAX(white - black, 16);
+    int pitch_words = (int)((uint32_t) w * bpp / 16);
+    const uint16_t *base = frame;
+    /* daylight white balance for Canon sensors, x256 */
+    const int wr = 512, wb = 384;
+    for (int y = 0; y < dh; y++)
+    {
+        int sy = ((y * h / dh) & ~1);
+        sy = MIN(sy, h - 2);
+        const uint16_t *r0 = base + sy * pitch_words;
+        const uint16_t *r1 = r0 + pitch_words;
+        uint8_t *o = img + ((dy + y) * MLPU_TW + dx) * 2;
+        for (int x = 0; x < dw; x += 2)
+        {
+            int rgb[2][3];
+            for (int k = 0; k < 2; k++)
+            {
+                int sx = (((x + k) * w / dw) & ~1);
+                sx = MIN(sx, w - 2);
+                int R = mlpu_px(r0, sx, bpp) - black;
+                int G = ((mlpu_px(r0, sx + 1, bpp) + mlpu_px(r1, sx, bpp)) >> 1) - black;
+                int B = mlpu_px(r1, sx + 1, bpp) - black;
+                R = COERCE(R * wr / range * 4, 0, 1023);    /* (*1024 / range) with the gains */
+                G = COERCE(G * 1024 / range, 0, 1023);
+                B = COERCE(B * wb / range * 4, 0, 1023);
+                rgb[k][0] = mlpu_gamma[R]; rgb[k][1] = mlpu_gamma[G]; rgb[k][2] = mlpu_gamma[B];
+            }
+            int Y0 = (66 * rgb[0][0] + 129 * rgb[0][1] + 25 * rgb[0][2] + 128) / 256 + 16;
+            int Y1 = (66 * rgb[1][0] + 129 * rgb[1][1] + 25 * rgb[1][2] + 128) / 256 + 16;
+            int r = (rgb[0][0] + rgb[1][0]) / 2, g = (rgb[0][1] + rgb[1][1]) / 2, b = (rgb[0][2] + rgb[1][2]) / 2;
+            int U = (-38 * r - 74 * g + 112 * b) / 256;
+            int V = (112 * r - 94 * g - 18 * b) / 256;
+            o[0] = (uint8_t)(int8_t) COERCE(U, -127, 127);   /* the LCD buffer has signed chroma */
+            o[1] = COERCE(Y0, 0, 255);
+            o[2] = (uint8_t)(int8_t) COERCE(V, -127, 127);
+            o[3] = COERCE(Y1, 0, 255);
+            o += 4;
+        }
+    }
+}
+
+/* first video frame of the clip -> t->img; 1 if done */
+static int mlpu_build_picture(struct mlpu_thumb *t, const char **why)
+{
+    *why = "not MLV";
+    if (!mlpu_is_mlv(t->path)) return 0;
+    int ok = 0;
     mlv_file_hdr_t fh;
     mlv_rawi_hdr_t rawi;
-    int have_rawi = 0, ax = 1, ay = 1, ok = 0;
+    memset(&rawi, 0, sizeof(rawi));
+    int have_rawi = 0, ax = 1, ay = 1;
     uint32_t data_pos = 0, data_size = 0;
-    if (FIO_ReadFile(f, &fh, sizeof(fh)) != sizeof(fh) || memcmp(fh.fileMagic, "MLVI", 4)) goto done;
+    void *hb = fio_malloc(sizeof(mlv_rawi_hdr_t) + sizeof(mlv_file_hdr_t) + 256);
+    *why = "open";
+    FILE *f = hb ? FIO_OpenFile(t->path, O_RDONLY | O_SYNC) : 0;
+    if (!f) goto done;
+    *why = "headers";
+    if (FIO_ReadFile(f, hb, sizeof(fh)) != sizeof(fh)) goto done;
+    memcpy(&fh, UNCACHEABLE(hb), sizeof(fh));
+    if (memcmp(fh.fileMagic, "MLVI", 4)) goto done;
     uint32_t pos = fh.blockSize;
-    for (int n = 0; n < 200; n++)
+    for (int n = 0; n < 200 && !mlpu_th_quit; n++)
     {
         mlv_hdr_t h;
         FIO_SeekSkipFile(f, pos, SEEK_SET);
-        if (FIO_ReadFile(f, &h, sizeof(h)) != sizeof(h) || h.blockSize < sizeof(h)) goto done;
+        if (FIO_ReadFile(f, hb, sizeof(mlv_rawi_hdr_t)) < (int) sizeof(h)) goto done;
+        memcpy(&h, UNCACHEABLE(hb), sizeof(h));
+        if (h.blockSize < sizeof(h)) goto done;
         if (!memcmp(h.blockType, "RAWI", 4))
         {
-            FIO_SeekSkipFile(f, pos, SEEK_SET);
-            if (FIO_ReadFile(f, &rawi, sizeof(rawi)) != sizeof(rawi)) goto done;
+            memcpy(&rawi, UNCACHEABLE(hb), sizeof(rawi));
             have_rawi = 1;
         }
         else if (!memcmp(h.blockType, "RAWC", 4))
         {
             mlv_rawc_hdr_t c;
-            FIO_SeekSkipFile(f, pos, SEEK_SET);
-            if (FIO_ReadFile(f, &c, sizeof(c)) == sizeof(c))
-            {
-                int cx = c.binning_x + c.skipping_x, cy = c.binning_y + c.skipping_y;
-                if (cx >= 1 && cy >= 1 && cx <= 8 && cy <= 8) { ax = cx; ay = cy; }
-            }
+            memcpy(&c, UNCACHEABLE(hb), sizeof(c));
+            int cx = c.binning_x + c.skipping_x, cy = c.binning_y + c.skipping_y;
+            if (cx >= 1 && cy >= 1 && cx <= 8 && cy <= 8) { ax = cx; ay = cy; }
         }
         else if (!memcmp(h.blockType, "VIDF", 4))
         {
             mlv_vidf_hdr_t v;
-            FIO_SeekSkipFile(f, pos, SEEK_SET);
-            if (FIO_ReadFile(f, &v, sizeof(v)) != sizeof(v)) goto done;
+            memcpy(&v, UNCACHEABLE(hb), sizeof(v));
             data_pos = pos + sizeof(v) + v.frameSpace;
             data_size = v.blockSize - sizeof(v) - v.frameSpace;
             break;
         }
         pos += h.blockSize;
     }
-    if (!have_rawi || !data_pos) goto done;
-    if ((fh.videoClass & 0x0F) != MLV_VIDEO_CLASS_RAW) goto done;
+    *why = "no frame";
+    if (!have_rawi || !data_pos || (fh.videoClass & 0x0F) != MLV_VIDEO_CLASS_RAW) goto done;
 
-    w = rawi.xRes; h = rawi.yRes; bpp = rawi.raw_info.bits_per_pixel;
+    int w = rawi.xRes, h = rawi.yRes, bpp = rawi.raw_info.bits_per_pixel;
     int black = rawi.raw_info.black_level, white = rawi.raw_info.white_level;
-    step = "size";
-    if (w < 64 || h < 32 || w > 6000 || h > 4000 || (w % 8)) goto done;
+    *why = "size";
+    if (w < 16 || h < 16 || w > 6000 || h > 4000 || (bpp != 10 && bpp != 12 && bpp != 14)) goto done;
     uint32_t frame_size = (uint32_t) w * h * bpp / 8;
-    lj92 = !!(fh.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92);
     void *frame;
-    step = "read";
-
-    if (lj92)
+    *why = "memory";
+    if (fh.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)
     {
         uint32_t csize = (frame_size + 0xFFF) & ~0xFFF;
-        if (data_size > csize) goto done;
-        if (mlpu_cbuf_size < csize)
-        {
-            if (mlpu_csuite) { DeleteMemorySuite(mlpu_csuite); mlpu_csuite = 0; }
-        }
+        if (data_size > csize) { *why = "LJ92 size"; goto done; }
+        if (mlpu_cbuf_size < csize && mlpu_csuite) { DeleteMemorySuite(mlpu_csuite); mlpu_csuite = 0; }
         if (!mlpu_need(&mlpu_cbuf, &mlpu_cbuf_size, csize)) goto done;
         if (!mlpu_csuite) mlpu_csuite = CreateMemorySuite(MLPU_ALIGN(mlpu_cbuf), mlpu_cbuf_size, 0);
         if (!mlpu_csuite) goto done;
         if (!mlpu_need(&mlpu_fbuf, &mlpu_fbuf_size, (uint32_t) w * h * 2)) goto done;
+        *why = "read";
         FIO_SeekSkipFile(f, data_pos, SEEK_SET);
         if (FIO_ReadFile(f, MLPU_ALIGN(mlpu_cbuf), data_size) != (int) data_size) goto done;
-        int out_bpp = 16;
-        if (bpp == 14 && (!mlpe_needs_gain(black, white) || mlpe_hw_gain_ready(black, white))) out_bpp = 14;
-        step = "decode";
-        int locked = mlp_hw_sem && take_semaphore(mlp_hw_sem, 1000) == 0;
-        r = lossless_decompress_raw(mlpu_csuite, MLPU_ALIGN(mlpu_fbuf), w, h, out_bpp);
-        if (locked) give_semaphore(mlp_hw_sem);
+        FIO_CloseFile(f); f = 0;
+        *why = "decode";
+        /* Canon's decoder shares registers with the engine: same lock as playback */
+        int locked = mlp_hw_sem && take_semaphore(mlp_hw_sem, 2000) == 0;
+        if (!locked) goto done;
+        int r = lossless_decompress_raw(mlpu_csuite, MLPU_ALIGN(mlpu_fbuf), w, h, 16);
+        give_semaphore(mlp_hw_sem);
         if (r < 0) goto done;
-        if (out_bpp == 16)
-        {
-            black <<= (16 - bpp); white <<= (16 - bpp);
-        }
-        bpp = out_bpp;
-        frame = MLPU_ALIGN(mlpu_fbuf);
+        black <<= (16 - bpp); white <<= (16 - bpp); bpp = 16;
+        frame = UNCACHEABLE(MLPU_ALIGN(mlpu_fbuf));
     }
     else
     {
-        if (data_size < frame_size) goto done;
+        if (data_size < frame_size) { *why = "short frame"; goto done; }
         if (!mlpu_need(&mlpu_fbuf, &mlpu_fbuf_size, frame_size + 0x100)) goto done;
+        *why = "read";
         FIO_SeekSkipFile(f, data_pos, SEEK_SET);
         if (FIO_ReadFile(f, MLPU_ALIGN(mlpu_fbuf), frame_size) != (int) frame_size) goto done;
-        frame = MLPU_ALIGN(mlpu_fbuf);
+        frame = UNCACHEABLE(MLPU_ALIGN(mlpu_fbuf));
     }
-    FIO_CloseFile(f);
-    f = 0;
-
-    step = "engine";
-    if (!mlpe_develop(frame, w, h, bpp, black, white)) goto done;
-    step = "memory";
-    if (!t->raw) t->raw = fio_malloc(MLPU_TW * MLPU_TH * 2 + 64);
-    if (!t->raw) goto done;
-    /* MLP8b: uncached: the resizer writes by DMA, a cached copy would read back the zeros (black tiles) */
-    t->img = UNCACHEABLE((uint8_t *)(((uintptr_t) t->raw + 63) & ~63));
-    memset(t->img, 0, MLPU_TW * MLPU_TH * 2);
-
-    /* picture fitted into the tile, aspect kept (sensor binning from RAWC) */
-    int d = mlpe.dec == 2 ? 2 : 1;
-    int sw = MIN(mlpe.valid_w, mlpe.out_w), sh = MIN(mlpe.valid_h, mlpe.out_h);
-    sw = MIN(sw, w / d) & ~1; sh = MIN(sh, h / d);
-    uint64_t pw = (uint64_t) sw * d * ax, ph = (uint64_t) sh * d * ay;
-    int dw, dh;
-    if (pw * MLPU_TH > ph * MLPU_TW) { dw = MLPU_TW; dh = (int)(ph * MLPU_TW / pw); }
-    else { dh = MLPU_TH; dw = (int)(pw * MLPU_TH / ph); }
-    dw &= ~15; dh &= ~1;
-    step = "resize";
-    if (dw < 32 || dh < 16) goto done;
-    int dx = ((MLPU_TW - dw) / 2) & ~15, dy = ((MLPU_TH - dh) / 2) & ~1;
-    if (!mlpr_resize(mlpe.out, mlpe.out_pitch / 2, sw, sh, t->img + (dy * MLPU_TW + dx) * 2, MLPU_TW, dw, dh)) goto done;
-    t->state = 2;
+    /* the card and the decoder wrote by DMA: the CPU reads the frame uncached */
+    *why = "memory";
+    if (!t->img) t->img = malloc(MLPU_TW * MLPU_TH * 2);
+    if (!t->img) goto done;
+    mlpu_make_picture(t->img, frame, w, h, bpp, black, white, ax, ay);
     ok = 1;
-    step = "ok";
+    *why = "made";
 
 done:
     if (f) FIO_CloseFile(f);
-    mlpu_glog_add(mlpu_basename(t->path), step, w, h, bpp, lj92, r, (uint32_t)(get_us_clock() - t0));
+    if (hb) fio_free(hb);
     return ok;
+}
+
+static int mlpu_cache_load(struct mlpu_thumb *t)
+{
+    char name[64];
+    mlp_meta_path(name, sizeof(name), t->path, "MLPTHUMB", "THM");
+    uint32_t size = 0;
+    if (FIO_GetFileSize(name, &size) || size != sizeof(struct mlpu_thm_hdr) + MLPU_TW * MLPU_TH * 2) return 0;
+    void *buf = fio_malloc(size + 64);
+    if (!buf) return 0;
+    int ok = 0;
+    FILE *f = FIO_OpenFile(name, O_RDONLY | O_SYNC);
+    if (f)
+    {
+        if (FIO_ReadFile(f, buf, size) == (int) size)
+        {
+            struct mlpu_thm_hdr hd;
+            memcpy(&hd, UNCACHEABLE(buf), sizeof(hd));
+            if (hd.magic == MLPU_THM_MAGIC && hd.file_size == t->file_size && hd.timestamp == t->timestamp && hd.w == MLPU_TW && hd.h == MLPU_TH)
+            {
+                if (!t->img) t->img = malloc(MLPU_TW * MLPU_TH * 2);
+                if (t->img)
+                {
+                    memcpy(t->img, (uint8_t *) UNCACHEABLE(buf) + sizeof(hd), MLPU_TW * MLPU_TH * 2);
+                    t->frames = hd.frames; t->fps1000 = hd.fps1000;
+                    t->bytes = ((uint64_t) hd.bytes_hi << 32) | hd.bytes_lo;
+                    ok = 1;
+                }
+            }
+        }
+        FIO_CloseFile(f);
+    }
+    fio_free(buf);
+    return ok;
+}
+
+static void mlpu_cache_save(struct mlpu_thumb *t)
+{
+    char name[64];
+    mlp_meta_path(name, sizeof(name), t->path, "MLPTHUMB", "THM");
+    uint32_t size = sizeof(struct mlpu_thm_hdr) + MLPU_TW * MLPU_TH * 2;
+    uint8_t *buf = fio_malloc(size + 64);
+    if (!buf) return;
+    struct mlpu_thm_hdr hd = { MLPU_THM_MAGIC, t->file_size, t->timestamp, t->frames, t->fps1000,
+                               (uint32_t) t->bytes, (uint32_t)(t->bytes >> 32), MLPU_TW, MLPU_TH };
+    memcpy(CACHEABLE(buf), &hd, sizeof(hd));
+    memcpy((uint8_t *) CACHEABLE(buf) + sizeof(hd), t->img, MLPU_TW * MLPU_TH * 2);
+    sync_caches();
+    FILE *f = FIO_CreateFile(name);
+    if (f)
+    {
+        FIO_WriteFile(f, buf, size);
+        FIO_CloseFile(f);
+    }
+    fio_free(buf);
+}
+
+/* the next entry to work on: the visible page first, then the pages around it */
+static int mlpu_th_next(void)
+{
+    int top = mlpu_th_top;
+    for (int pass = 0; pass < 2; pass++)
+    {
+        for (int d = 0; d < mlpu_th_n; d++)
+        {
+            /* 0..8 visible, then alternately below and above */
+            int k = d < 9 ? top + d : (((d - 9) & 1) ? top - 1 - (d - 9) / 2 : top + 9 + (d - 9) / 2);
+            if (k < 0 || k >= mlpu_th_n) continue;
+            struct mlpu_thumb *t = &mlpu_th[k];
+            if (pass == 0 && !t->info) return k;
+            if (pass == 1 && !t->pic && d < 36) return k;   /* pictures within 4 pages */
+        }
+    }
+    return -1;
+}
+
+static void mlpu_thumb_task(void *unused)
+{
+    mlpu_gamma_init();
+    while (!mlpu_th_quit)
+    {
+        if (take_semaphore(mlpu_th_lock, 100) != 0) continue;
+        int k = mlpu_th_quit ? -1 : mlpu_th_next();
+        if (k < 0)
+        {
+            give_semaphore(mlpu_th_lock);
+            msleep(100);
+            continue;
+        }
+        struct mlpu_thumb *t = &mlpu_th[k];
+        if (!t->info)
+        {
+            uint64_t t0 = get_us_clock();
+            if (mlpu_cache_load(t))
+            {
+                t->info = 1; t->pic = 1;
+            }
+            else
+            {
+                mlpu_read_info(t);
+                t->info = 1;
+            }
+            (void) t0;
+        }
+        else if (!t->pic)
+        {
+            const char *why = "";
+            uint64_t t0 = get_us_clock();
+            int ok = mlpu_build_picture(t, &why);
+            t->pic = ok ? 1 : -1;
+            if (ok) mlpu_cache_save(t);
+            mlpu_log("  MLP9 thumb %s: %s in %d ms\n", mlpu_basename(t->path), why, (int)((get_us_clock() - t0) / 1000));
+        }
+        mlpu_th_done++;
+        give_semaphore(mlpu_th_lock);
+        msleep(5);      /* let the grid and Canon's tasks run */
+    }
+    mlpu_task_free_buffers();
+    mlpu_th_running = 0;
 }
 
 static uint8_t *mlpu_vram(void)
@@ -795,37 +938,49 @@ static uint8_t *mlpu_vram(void)
     return v->vram;
 }
 
-static void mlpu_tile_picture(int col, int row, struct mlpu_thumb *t)
+static void mlpu_fmt_name(char *out, int len, const char *path)
 {
-    uint8_t *vr = mlpu_vram();
-    if (!vr) return;
-    int x = MLPU_GX(col), y = MLPU_GY(row);
-    for (int r = 0; r < MLPU_TH; r++)
-    {
-        uint8_t *dst = vr + (y + r) * 1440 + x * 2;
-        if (t && t->state == 2)
-            memcpy(dst, t->img + r * MLPU_TW * 2, MLPU_TW * 2);
-        else
-        {
-            /* dark grey placeholder (UYVY: chroma 0 = neutral, signed) */
-            uint32_t *p = (uint32_t *) dst;
-            for (int k = 0; k < MLPU_TW / 2; k++) p[k] = 0x30003000;
-        }
-    }
-    sync_caches();
+    snprintf(out, len, "%s", mlpu_basename(path));
+    char *dot = strrchr(out, '.');
+    if (dot) *dot = 0;
 }
 
-static void mlpu_tile_text(int col, int row, struct mlpu_thumb *t)
+static void mlpu_tile_draw(int col, int row, struct mlpu_thumb *t)
 {
     int x = MLPU_GX(col), y = MLPU_GY(row);
-    char a[16], b[16];
-    if (t && t->state && t->frames) mlpu_fmt_time(a, sizeof(a), t->frames, t->fps1000); else a[0] = 0;
-    if (t && t->state && t->bytes) mlpu_fmt_size(b, sizeof(b), t->bytes); else b[0] = 0;
+    uint8_t *vr = mlpu_vram();
+    if (vr)
+    {
+        for (int r = 0; r < MLPU_TH; r++)
+        {
+            uint8_t *dst = vr + (y + r) * 1440 + x * 2;
+            if (t && t->pic == 1 && t->img)
+                memcpy(dst, t->img + r * MLPU_TW * 2, MLPU_TW * 2);
+            else
+            {
+                uint32_t *p = (uint32_t *) dst;
+                for (int k = 0; k < MLPU_TW / 2; k++) p[k] = 0x30003000;   /* dark grey */
+            }
+        }
+        sync_caches();
+    }
+    /* text over the picture: clear the old one first */
     int fh = fontspec_height(FONT_MED);
+    bmp_fill(COLOR_EMPTY, x, y, MLPU_TW, MLPU_TH);
+    if (!t) return;
+    char a[16] = "", b[16] = "";
+    if (t->info && t->frames && t->fps1000) mlpu_fmt_time(a, sizeof(a), t->frames, t->fps1000);
+    if (t->info && t->bytes) mlpu_fmt_size(b, sizeof(b), t->bytes);
     if (a[0]) bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG), x + 4, y + MLPU_TH - fh - 2, "%s", a);
     if (b[0]) bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG) | FONT_ALIGN_RIGHT, x + MLPU_TW - 4, y + MLPU_TH - fh - 2, "%s", b);
-    if (t && t->state == -1)
-        bmp_printf(FONT(FONT_MED, COLOR_GRAY(60), COLOR_BG) | FONT_ALIGN_CENTER, x + MLPU_TW / 2, y + 8, "no preview");
+    if (t->pic != 1)
+    {
+        char name[32];
+        mlpu_fmt_name(name, sizeof(name), t->path);
+        bmp_printf(FONT(FONT_MED, COLOR_GRAY(70), COLOR_BG) | FONT_ALIGN_CENTER, x + MLPU_TW / 2, y + 30, "%s", name);
+        if (t->pic < 0) bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(60), COLOR_BG) | FONT_ALIGN_CENTER, x + MLPU_TW / 2, y + 60, "no preview");
+    }
+    t->drawn = (t->info << 1) | (t->pic != 0);
 }
 
 static void mlpu_tile_frame(int col, int row, int color)
@@ -835,126 +990,112 @@ static void mlpu_tile_frame(int col, int row, int color)
         bmp_draw_rect(color, x - k, y - k, MLPU_TW + 2 * k - 1, MLPU_TH + 2 * k - 1);
 }
 
-static void mlpu_grid_header(int sel)
+static void mlpu_grid_header(int sel, int n)
 {
     bmp_fill(COLOR_BLACK, 0, 0, 720, MLPU_HDR_H);
     bmp_printf(FONT(FONT_MED, COLOR_ORANGE, COLOR_BLACK), 12, 8, "Clips");
-    if (mlv_playlist_entries)
+    if (n)
     {
         char name[64];
-        snprintf(name, sizeof(name), "%s", mlpu_basename(mlv_playlist[sel].fullPath));
-        char *dot = strrchr(name, '.');
-        if (dot) *dot = 0;
+        mlpu_fmt_name(name, sizeof(name), mlpu_th[sel].path);
         bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BLACK) | FONT_ALIGN_CENTER, 360, 8, "%s", name);
-        bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BLACK) | FONT_ALIGN_RIGHT, 708, 8, "%d / %d", sel + 1, mlv_playlist_entries);
+        bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BLACK) | FONT_ALIGN_RIGHT, 708, 8, "%d / %d", sel + 1, n);
     }
+}
+
+static void mlpu_th_stop(void)
+{
+    mlpu_th_quit = 1;
+    for (int i = 0; i < 300 && mlpu_th_running; i++) msleep(10);
 }
 
 /* 1: play *out; 0: leave the player */
 static int mlpu_grid_run(char *out, int out_len)
 {
     if (!mlpu_grid_queue) mlpu_grid_queue = (struct msg_queue *) msg_queue_create("mlp_grid_queue", 20);
-    if (!mlpu_grid_queue) return 0;
+    if (!mlpu_th_lock) mlpu_th_lock = create_named_semaphore("mlp_thumbs", SEM_CREATE_UNLOCKED);
+    if (!mlpu_grid_queue || !mlpu_th_lock || mlpu_th_running) return 0;
     { uint32_t k; while (!msg_queue_receive(mlpu_grid_queue, &k, 0)); }
 
-    /* take the screen and the engine from the render task */
+    int n = mlv_playlist_entries;
+    if (n <= 0) return 0;
+    mlpu_th = malloc(n * sizeof(struct mlpu_thumb));
+    if (!mlpu_th) return 0;
+    memset(mlpu_th, 0, n * sizeof(struct mlpu_thumb));
+    for (int i = 0; i < n; i++)
+    {
+        snprintf(mlpu_th[i].path, sizeof(mlpu_th[i].path), "%s", mlv_playlist[i].fullPath);
+        mlpu_th[i].file_size = mlv_playlist[i].fileSize;
+        mlpu_th[i].timestamp = mlv_playlist[i].timestamp;
+        mlpu_th[i].drawn = -1;
+    }
+    mlpu_th_n = n;
+
+    /* take the screen from the render task */
     mlpu_grid_active = 1;
     for (int i = 0; i < 100 && !mlpu_render_parked && mlv_play_rendering; i++) msleep(20);
 
-    /* failures here must not switch the engine off for playback */
-    uint32_t bad_direct_before = mlpe.bad_direct;
-
     int sel = 0, top = 0, result = 0;
-    for (uint32_t i = 0; i < mlv_playlist_entries; i++)
+    for (int i = 0; i < n; i++)
     {
-        if (!strcmp(mlv_playlist[i].fullPath, mlv_play_current_filename)) sel = i;
+        if (!strcmp(mlpu_th[i].path, mlv_play_current_filename)) sel = i;
     }
-    int dirty = 2;          /* 2: whole page, 1: selection only */
-    int old_sel = sel;
+    top = MAX(sel / 3 - 1, 0) * 3;
+    mlpu_th_top = top;
+    mlpu_th_quit = 0;
+    mlpu_th_running = 1;
+    task_create("mlp_thumbs", 0x1f, 0x4000, mlpu_thumb_task, 0);
+
+    int full = 1, old_sel = sel;
+    uint32_t seen_done = ~0;
 
     while (1)
     {
         if (gui_state != GUISTATE_PLAYMENU || ml_shutdown_requested || mlv_play_render_abort || !mlv_play_rendering) { result = 0; break; }
-        int n = mlv_playlist_entries;
         if (n <= 0) { result = 0; break; }
         sel = COERCE(sel, 0, n - 1);
         int rows = (n + 2) / 3;
         int srow = sel / 3;
-        if (srow < top) { top = srow; dirty = 2; }
-        if (srow > top + 2) { top = srow - 2; dirty = 2; }
-        top = COERCE(top, 0, MAX(rows - 3, 0));
+        if (srow < top / 3) { top = srow * 3; full = 1; }
+        if (srow > top / 3 + 2) { top = (srow - 2) * 3; full = 1; }
+        top = COERCE(top, 0, MAX(rows - 3, 0) * 3);
+        mlpu_th_top = top;
 
-        if (dirty == 2)
+        if (full)
         {
             clrscr();
             uint8_t *vr = mlpu_vram();
             if (vr) { memset(vr, 0, 1440 * 480); sync_caches(); }
-            mlpu_grid_header(sel);
-            for (int k = 0; k < 9; k++)
-            {
-                int i = top * 3 + k;
-                if (i >= n) break;
-                struct mlpu_thumb *t = mlpu_thumb_get(mlv_playlist[i].fullPath);
-                if (t) mlpu_thumb_info(t);
-                mlpu_tile_picture(k % 3, k / 3, t);
-                mlpu_tile_text(k % 3, k / 3, t);
-            }
-            mlpu_tile_frame((sel - top * 3) % 3, (sel - top * 3) / 3, COLOR_ORANGE);
+            for (int i = 0; i < n; i++) mlpu_th[i].drawn = -1;
+            old_sel = -1;
+            full = 0;
+            seen_done = ~0;
         }
-        else if (dirty == 1)
+        /* tiles whose thumbnail arrived (or not drawn yet) */
+        if (seen_done != mlpu_th_done)
         {
-            int ok_ = old_sel - top * 3;
-            if (ok_ >= 0 && ok_ < 9) mlpu_tile_frame(ok_ % 3, ok_ / 3, COLOR_EMPTY);
-            mlpu_tile_frame((sel - top * 3) % 3, (sel - top * 3) / 3, COLOR_ORANGE);
-            mlpu_grid_header(sel);
-        }
-        dirty = 0;
-        old_sel = sel;
-
-        /* at most 27 pictures in memory (~1.5 MB): forget those far from this page */
-        {
-            int pics = 0;
-            for (int i = 0; i < mlpu_thumbs_n; i++) pics += (mlpu_thumbs[i].state == 2);
-            for (int i = 0; i < mlpu_thumbs_n && pics > 27; i++)
+            seen_done = mlpu_th_done;
+            for (int k = 0; k < 9 && top + k < n; k++)
             {
-                struct mlpu_thumb *t = &mlpu_thumbs[i];
-                if (t->state != 2) continue;
-                int near = 0;
-                for (int k = MAX(top * 3 - 9, 0); k < MIN(top * 3 + 18, n); k++)
+                struct mlpu_thumb *t = &mlpu_th[top + k];
+                int now = (t->info << 1) | (t->pic != 0);
+                if (t->drawn != now)
                 {
-                    if (!strcmp(mlv_playlist[k].fullPath, t->path)) { near = 1; break; }
-                }
-                if (near) continue;
-                fio_free(t->raw); t->raw = 0; t->img = 0; t->state = 1;
-                pics--;
-            }
-        }
-
-        /* one missing picture per pass, keys in between */
-        int pending = 0;
-        uint32_t qn = 0;
-        msg_queue_count(mlpu_grid_queue, &qn);
-        if (!qn)
-        {
-            for (int k = 0; k < 9; k++)
-            {
-                int i = top * 3 + k;
-                if (i >= n) break;
-                struct mlpu_thumb *t = mlpu_thumb_get(mlv_playlist[i].fullPath);
-                if (t && t->state != 2 && t->state != -1)
-                {
-                    mlpu_thumb_picture(t);
-                    mlpu_tile_picture(k % 3, k / 3, t);
-                    mlpu_tile_text(k % 3, k / 3, t);
-                    if (i == sel) mlpu_tile_frame(k % 3, k / 3, COLOR_ORANGE);
-                    pending = 1;
-                    break;
+                    mlpu_tile_draw(k % 3, k / 3, t);
+                    if (top + k == sel) old_sel = -1;
                 }
             }
+        }
+        if (old_sel != sel)
+        {
+            if (old_sel >= top && old_sel < top + 9) mlpu_tile_frame((old_sel - top) % 3, (old_sel - top) / 3, COLOR_EMPTY);
+            mlpu_tile_frame((sel - top) % 3, (sel - top) / 3, COLOR_ORANGE);
+            mlpu_grid_header(sel, n);
+            old_sel = sel;
         }
 
         uint32_t key;
-        if (msg_queue_receive(mlpu_grid_queue, &key, pending ? 0 : 200)) continue;
+        if (msg_queue_receive(mlpu_grid_queue, &key, 100)) continue;
 
         int x, y, dy;
         if (key == MODULE_KEY_TOUCH_1_FINGER || key == MODULE_KEY_UNTOUCH_1_FINGER)
@@ -962,24 +1103,18 @@ static int mlpu_grid_run(char *out, int out_len)
             if (!mlpu_touch_key(key, &x, &y, &dy) || x < 0) continue;
             if (dy > 60 || dy < -60)
             {
-                /* swipe: scroll a page */
-                int step = dy < 0 ? 3 : -3;
-                top = COERCE(top + step, 0, MAX(rows - 3, 0));
-                sel = COERCE(top * 3 + (sel % 3), 0, n - 1);
-                dirty = 2;
+                top = COERCE(top + (dy < 0 ? 9 : -9), 0, MAX(rows - 3, 0) * 3);
+                sel = COERCE(top + (sel % 3), 0, n - 1);
+                full = 1;
                 continue;
             }
             for (int k = 0; k < 9; k++)
             {
                 int c = k % 3, r = k / 3;
-                if (x >= MLPU_GX(c) && x < MLPU_GX(c) + MLPU_TW && y >= MLPU_GY(r) && y < MLPU_GY(r) + MLPU_TH)
+                if (x >= MLPU_GX(c) && x < MLPU_GX(c) + MLPU_TW && y >= MLPU_GY(r) && y < MLPU_GY(r) + MLPU_TH && top + k < n)
                 {
-                    int i = top * 3 + k;
-                    if (i < n)
-                    {
-                        snprintf(out, out_len, "%s", mlv_playlist[i].fullPath);
-                        result = 1;
-                    }
+                    snprintf(out, out_len, "%s", mlpu_th[top + k].path);
+                    result = 1;
                 }
             }
             if (result) break;
@@ -988,14 +1123,14 @@ static int mlpu_grid_run(char *out, int out_len)
 
         switch (key)
         {
-            case MODULE_KEY_PRESS_LEFT:  case MODULE_KEY_WHEEL_LEFT:  if (sel > 0) { sel--; dirty = 1; } break;
-            case MODULE_KEY_PRESS_RIGHT: case MODULE_KEY_WHEEL_RIGHT: if (sel < n - 1) { sel++; dirty = 1; } break;
-            case MODULE_KEY_PRESS_UP:    case MODULE_KEY_WHEEL_UP:    if (sel >= 3) { sel -= 3; dirty = 1; } break;
-            case MODULE_KEY_PRESS_DOWN:  case MODULE_KEY_WHEEL_DOWN:  if (sel + 3 < n) { sel += 3; dirty = 1; } else if (sel / 3 < rows - 1) { sel = n - 1; dirty = 1; } break;
+            case MODULE_KEY_PRESS_LEFT:  case MODULE_KEY_WHEEL_LEFT:  if (sel > 0) sel--; break;
+            case MODULE_KEY_PRESS_RIGHT: case MODULE_KEY_WHEEL_RIGHT: if (sel < n - 1) sel++; break;
+            case MODULE_KEY_PRESS_UP:    case MODULE_KEY_WHEEL_UP:    if (sel >= 3) sel -= 3; break;
+            case MODULE_KEY_PRESS_DOWN:  case MODULE_KEY_WHEEL_DOWN:  if (sel + 3 < n) sel += 3; else if (sel / 3 < rows - 1) sel = n - 1; break;
             case MODULE_KEY_PRESS_SET:
             case MODULE_KEY_JOY_CENTER:
             case MODULE_KEY_PLAY:
-                snprintf(out, out_len, "%s", mlv_playlist[sel].fullPath);
+                snprintf(out, out_len, "%s", mlpu_th[sel].path);
                 result = 1;
                 break;
             case MODULE_KEY_Q:
@@ -1008,42 +1143,61 @@ static int mlpu_grid_run(char *out, int out_len)
             case MODULE_KEY_TRASH:
             {
                 char line[96], size[16];
-                struct mlpu_thumb *t = mlpu_thumb_get(mlv_playlist[sel].fullPath);
-                if (t) mlpu_thumb_info(t);
-                mlpu_fmt_size(size, sizeof(size), t ? t->bytes : mlv_playlist[sel].fileSize);
-                snprintf(line, sizeof(line), "%s - %s", mlpu_basename(mlv_playlist[sel].fullPath), size);
+                struct mlpu_thumb *t = &mlpu_th[sel];
+                mlpu_fmt_size(size, sizeof(size), t->info ? t->bytes : t->file_size);
+                snprintf(line, sizeof(line), "%s - %s", mlpu_basename(t->path), size);
                 if (mlpu_confirm(mlpu_grid_queue, "Delete this clip?", line))
                 {
-                    playlist_entry_t e = mlv_playlist[sel];
-                    mlv_play_show_dlg(0, "Deleting...");
-                    int ok = mlv_play_delete_work(e.fullPath);
-                    mlv_play_show_dlg(ok ? 0 : 2000, ok ? 0 : "Delete failed.");
-                    if (ok)
+                    /* the task must not use the entries while they move */
+                    if (take_semaphore(mlpu_th_lock, 3000) == 0)
                     {
-                        mlv_playlist_delete(e);
-                        mlpu_thumb_forget(e.fullPath);
-                        if (!strcmp(e.fullPath, mlv_play_current_filename)) strcpy(mlv_play_current_filename, "");
+                        char path[MAX_PATH];
+                        snprintf(path, sizeof(path), "%s", t->path);
+                        mlv_play_show_dlg(0, "Deleting...");
+                        int ok = mlv_play_delete_work(path);
+                        mlv_play_show_dlg(ok ? 0 : 2000, ok ? 0 : "Delete failed.");
+                        if (ok)
+                        {
+                            playlist_entry_t e;
+                            snprintf(e.fullPath, sizeof(e.fullPath), "%s", path);
+                            mlv_playlist_delete(e);
+                            if (t->img) free(t->img);
+                            memmove(&mlpu_th[sel], &mlpu_th[sel + 1], (n - sel - 1) * sizeof(struct mlpu_thumb));
+                            n--;
+                            mlpu_th_n = n;
+                            if (!strcmp(path, mlv_play_current_filename)) strcpy(mlv_play_current_filename, "");
+                        }
+                        give_semaphore(mlpu_th_lock);
                     }
                 }
-                dirty = 2;
+                full = 1;
                 break;
             }
         }
         if (result) break;
     }
 
-    if (result && !strlen(out) && mlv_playlist_entries) snprintf(out, out_len, "%s", mlv_playlist[COERCE(sel, 0, (int) mlv_playlist_entries - 1)].fullPath);
+    mlpu_th_stop();
+    if (result && !strlen(out) && n > 0) snprintf(out, out_len, "%s", mlpu_th[COERCE(sel, 0, n - 1)].path);
     if (result && !strlen(out)) result = 0;
+    if (!mlpu_th_running)
+    {
+        /* the task is gone: free its pictures */
+        for (int i = 0; i < mlpu_th_n; i++) if (mlpu_th[i].img) free(mlpu_th[i].img);
+        free(mlpu_th);
+        mlpu_th = 0;
+        mlpu_th_n = 0;
+    }
     clrscr();
     uint8_t *vr = mlpu_vram();
     if (vr) { memset(vr, 0, 1440 * 480); sync_caches(); }
-    mlpu_grid_free_work();
-    mlpe.bad_direct = bad_direct_before;
-    if (mlpe.ok < 0) { mlpe.ok = 0; mlpe_timeouts = 0; }
-    if (mlpr.ok < 0) mlpr.ok = 0;
-    mlpu_glog_write();
     mlpu_grid_active = 0;
     return result;
+}
+
+static void mlpu_thumbs_free(void)
+{
+    mlpu_th_stop();
 }
 
 #endif
