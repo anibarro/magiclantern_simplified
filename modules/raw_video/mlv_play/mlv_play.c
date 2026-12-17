@@ -2205,6 +2205,113 @@ static void mlv_play_start_fps_timer(uint32_t fps_nom, uint32_t fps_denom)
 }
 
 
+/* MLP6: LJ92 decoding in its own task, so the card read of the next frame runs while
+ * Canon's decoder works on this one (they were one after the other in the reader: 25 + 20 ms).
+ * Two compressed buffers (slots); a slot's semaphore is held from the card read until the
+ * decoder has finished with it. Frames reach the render queue in order (one decoder task). */
+struct mlp_dec_job
+{
+    frame_buf_t *buffer;
+    struct memSuite *suite;
+    int slot, out_bpp, xres, yres, bpp_in, black, white;
+};
+static struct mlp_dec_job mlp_dec_jobs[2];
+static struct msg_queue *mlp_dec_queue = NULL;
+static struct semaphore *mlp_dec_slot_sem[2] = { NULL, NULL };
+static volatile int mlp_dec_task_state = 0;   /* 0 none, 1 running, 2 finished */
+
+static void mlp_dec_post_render(frame_buf_t *buffer)
+{
+    uint64_t t = get_us_clock();
+    while (1)
+    {
+        if (msg_queue_post(mlv_play_queue_render, (uint32_t) buffer))
+        {
+            if (mlv_play_should_stop())
+            {
+                msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
+                break;
+            }
+            msleep(10);
+        }
+        else
+        {
+            break;
+        }
+    }
+    mlp_stats.post_us += mlp_us_since(t);
+}
+
+static void mlp_dec_task(void *unused)
+{
+    while (1)
+    {
+        uint32_t msg = 0;
+        if (msg_queue_receive(mlp_dec_queue, &msg, 200))
+        {
+            continue;
+        }
+        if (msg == 0 || msg > 2) break;     /* 0: quit */
+        struct mlp_dec_job job = mlp_dec_jobs[msg - 1];   /* copy: the reader refills the slot once it is given back */
+        struct mlp_dec_job *j = &job;
+        frame_buf_t *buffer = j->buffer;
+
+        uint64_t t = get_us_clock();
+        /* MLP5b: not while the engine job runs (shared C0F37xxx block) */
+        int hw_locked = mlp_hw_sem && take_semaphore(mlp_hw_sem, 1000) == 0;
+        lossless_decompress_raw(j->suite, buffer->frameBufferAligned, j->xres, j->yres, j->out_bpp);
+        if (hw_locked) give_semaphore(mlp_hw_sem);
+        give_semaphore(mlp_dec_slot_sem[j->slot]);
+        uint32_t dt = mlp_us_since(t);
+        mlp_stats.last_decode = dt;
+        mlp_stats.decode_us += dt;
+        mlp_stats.decode_max = MAX(mlp_stats.decode_max, dt);
+        mlp_stats.out_bpp = j->out_bpp;
+
+        if (j->out_bpp == 16)
+        {
+            buffer->blackLevel = j->black << (16 - j->bpp_in);
+            buffer->whiteLevel = j->white << (16 - j->bpp_in);
+            buffer->bitDepth = 16;
+        }
+
+        if (mlv_play_should_stop())
+        {
+            msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
+        }
+        else
+        {
+            mlp_dec_post_render(buffer);
+        }
+    }
+    mlp_dec_task_state = 2;
+}
+
+/* start once per file; returns 1 if the decoder task runs */
+static int mlp_dec_start(void)
+{
+    if (mlp_dec_task_state == 1) return 1;
+    if (!mlp_dec_queue) mlp_dec_queue = msg_queue_create("mlp_dec_q", 4);
+    for (int i = 0; i < 2; i++)
+        if (!mlp_dec_slot_sem[i]) mlp_dec_slot_sem[i] = create_named_semaphore("mlp_dec_slot", SEM_CREATE_UNLOCKED);
+    if (!mlp_dec_queue || !mlp_dec_slot_sem[0] || !mlp_dec_slot_sem[1]) return 0;
+    /* empty the queue (left over from a stopped file) */
+    uint32_t m;
+    while (!msg_queue_receive(mlp_dec_queue, &m, 1));
+    mlp_dec_task_state = 1;
+    task_create("mlp_dec_task", 0x1d, 0x1000, mlp_dec_task, NULL);
+    return 1;
+}
+
+/* wait until every queued frame is decoded and handed on, then end the task */
+static void mlp_dec_stop(void)
+{
+    if (mlp_dec_task_state != 1) return;
+    msg_queue_post(mlp_dec_queue, 0);
+    for (int i = 0; i < 500 && mlp_dec_task_state == 1; i++) msleep(10);
+    mlp_dec_task_state = 0;
+}
+
 static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_count)
 {
     uint32_t fps_timer_started = 0;
@@ -2219,6 +2326,9 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
 
     void *mlv_play_decomp_buf = NULL;
     struct memSuite *mlv_play_decomp_suite = NULL;
+    void *mlp_decomp_buf2 = NULL;               /* MLP6: second compressed buffer */
+    struct memSuite *mlp_decomp_suite2 = NULL;
+    int mlp_async = 0, mlp_slot = 0;
     int mlp_force_p14 = 0;
     int mlp_aspect_x = 1, mlp_aspect_y = 1;
 
@@ -2543,6 +2653,27 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 
                 /* reading into this one */
                 read_buffer = mlv_play_decomp_buf;
+
+                /* MLP6: second buffer and decoder task (otherwise decode here, as before) */
+                if (!mlp_async && !mlp_decomp_buf2 && mlv_play_engine)
+                {
+                    int mem_size = (buffer->frameSize + 0x1000) & ~0xFFF;
+                    mlp_decomp_buf2 = fio_malloc(mem_size + 0x1000);
+                    if (mlp_decomp_buf2) mlp_decomp_suite2 = CreateMemorySuite(mlp_decomp_buf2, mem_size, 0);
+                    if (mlp_decomp_suite2 && mlp_dec_start()) mlp_async = 1;
+                }
+                if (mlp_async)
+                {
+                    /* wait until the decoder is done with this slot's previous frame */
+                    while (take_semaphore(mlp_dec_slot_sem[mlp_slot], 100) && !mlv_play_should_stop());
+                    if (mlv_play_should_stop())
+                    {
+                        give_semaphore(mlp_dec_slot_sem[mlp_slot]);
+                        msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
+                        break;
+                    }
+                    read_buffer = mlp_slot ? mlp_decomp_buf2 : mlv_play_decomp_buf;
+                }
             }
             
             /* safety check to make sure the format matches, but allow the saved block to be larger (some dummy data at the end of frame is allowed) */
@@ -2560,6 +2691,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             /* finally read the raw data */
             if(FIO_ReadFile(in_file, read_buffer, read_size) != (int32_t)read_size)
             {
+                if (mlp_async && (main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)) give_semaphore(mlp_dec_slot_sem[mlp_slot]);
                 bmp_printf(FONT_MED, 30, 190, "File ends prematurely during VIDF raw data");
                 beep();
                 msleep(1000);
@@ -2601,6 +2733,21 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 {
                     output_bpp = 14;
                 }
+                if (mlp_async)
+                {
+                    struct mlp_dec_job *j = &mlp_dec_jobs[mlp_slot];
+                    j->buffer = buffer;
+                    j->suite = mlp_slot ? mlp_decomp_suite2 : mlv_play_decomp_suite;
+                    j->slot = mlp_slot;
+                    j->out_bpp = output_bpp;
+                    j->xres = rawi_block.xRes;
+                    j->yres = rawi_block.yRes;
+                    j->bpp_in = rawi_block.raw_info.bits_per_pixel;
+                    j->black = rawi_block.raw_info.black_level;
+                    j->white = rawi_block.raw_info.white_level;
+                }
+                else
+                {
                 uint64_t mlp_t_dec = get_us_clock();
                 /* MLP5b: not while the engine job runs (shared C0F37xxx block) */
                 int hw_locked = mlp_hw_sem && take_semaphore(mlp_hw_sem, 1000) == 0;
@@ -2628,6 +2775,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                     buffer->blackLevel = rawi_block.raw_info.black_level << (16 - rawi_block.raw_info.bits_per_pixel);
                     buffer->whiteLevel = rawi_block.raw_info.white_level << (16 - rawi_block.raw_info.bits_per_pixel);
                     buffer->bitDepth = 16;
+                }
                 }
             }
             
@@ -2688,6 +2836,15 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                     }
                 }
                 
+                /* MLP6: LJ92 frames go to the decoder task, which passes them on to rendering */
+                if (mlp_async && (main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92))
+                {
+                    msg_queue_post(mlp_dec_queue, mlp_slot + 1);
+                    mlp_slot ^= 1;
+                    block_xref_pos++;
+                    continue;
+                }
+
                 /* queue frame buffer for rendering, retry if queue is full (happens in pause or for slow rendering) */
                 uint64_t mlp_t_post = get_us_clock();
                 while(1)
@@ -2719,6 +2876,20 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
     {
         mlv_play_stop_fps_timer();
     }
+    /* MLP6: let the decoder finish (and hand on or give back) its frames first */
+    if (mlp_async)
+    {
+        mlp_dec_stop();
+        for (int i = 0; i < 2; i++)
+        {
+            /* slots are free once the task ended; reset them for the next file */
+            while (!take_semaphore(mlp_dec_slot_sem[i], 1));
+            give_semaphore(mlp_dec_slot_sem[i]);
+        }
+    }
+    if (mlp_decomp_suite2) { DeleteMemorySuite(mlp_decomp_suite2); mlp_decomp_suite2 = NULL; }
+    if (mlp_decomp_buf2) { fio_free(mlp_decomp_buf2); mlp_decomp_buf2 = NULL; }
+
     mlp_stats_log(filename);
     free(block_xref);
     
