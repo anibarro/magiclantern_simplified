@@ -28,6 +28,7 @@
 #include <timer.h>
 #include <raw.h>
 #include <propvalues.h>
+#include <powersave.h>
 #include <string.h>
 
 #include "mlp3_recipe.h"
@@ -373,9 +374,8 @@ static uint32_t *xfer_apply(const uint32_t *l)
     return old;
 }
 
-/* engine clock/enable registers as the photo had them (C0F01008 bit 0 is set by FF2C562C) */
-static const uint32_t mlp3_clk1[] = { 0xC0F01008, 0x00000001, 0xFFFFFFFF };
-static const uint32_t mlp3_clk2[] = { 0xC0F01008, 0x00000001, 0xC0F01000, 0x4001820A, 0xC0F01004, 0x4001020A, 0xC0F01024, 0x00000180, 0xFFFFFFFF };
+/* MLP3f tried C0F01008=1 and the photo's C0F01000/04/24 here: no output, and writing
+ * C0F01000/04 turned the display off afterwards. Do not write the clock registers again. */
 static const uint32_t *mlp3_clk = NULL;
 
 /* returns the number of output words written; nx = how many photo register groups to transfer */
@@ -560,15 +560,15 @@ static void test_a(uint32_t *args, uint32_t *rd2)
     mlog("A: Rd1 reads up to byte %d, buffer %d\n", PH_RD1_SPAN, in_size);
 
     static const struct { const uint32_t *clk; int nx; } var[] = {
-        { mlp3_clk1, 0 }, { mlp3_clk1, 4 }, { mlp3_clk2, 0 }, { mlp3_clk2, 4 },
+        { NULL, 0 }, { NULL, 1 },
     };
     for (int v = 0; v < (int) COUNT(var); v++)
     {
-        char tag[4] = { 'F', '0' + v, 0, 0 };
+        char tag[4] = { 'P', '0' + v, 0, 0 };
         snprintf(mlp3_status_buf, sizeof(mlp3_status_buf), "%s: engine running...", tag);
         mlp3_status = mlp3_status_buf;
         mlp3_clk = var[v].clk;
-        mlog("%s: clocks %s, photo register groups 1..%d\n", tag, v < 2 ? "C0F01008=1" : "all photo values", var[v].nx);
+        mlog("%s: clocks %s, photo register groups 1..%d\n", tag, "unchanged", var[v].nx);
         if (run_job(tag, args, UNCACHEABLE(out), wr1_size + 65536, wr1_size, "ML/LOGS/MLP3A.YUV", var[v].nx, 20))
         {
             mlp3_good_xfer = var[v].nx;
@@ -640,27 +640,29 @@ static void mlp3_task()
 {
     mlp3_busy = 1;
 
-    /* the ML menu is not available in Canon playback on the EOS M:
-     * armed from Live View, wait until the user presses Play */
+    /* MLP3g: run with Live View paused (livecomp ran its engine job there),
+     * not in Canon playback, where MLP3b-f got no output.
+     * Armed from the ML menu: wait until the menu is closed and Live View runs. */
     int stable = 0;
     for (int i = 0; i < 600 && stable < 15; i++)
     {
         msleep(100);
         if (ml_shutdown_requested) { mlp3_busy = 0; return; }
-        stable = (!lv && is_play_mode()) ? stable + 1 : 0;
-        snprintf(mlp3_status_buf, sizeof(mlp3_status_buf), "Armed: press Play within %d s", (600 - i) / 10);
+        stable = (lv && !gui_menu_shown()) ? stable + 1 : 0;
+        snprintf(mlp3_status_buf, sizeof(mlp3_status_buf), "Armed: close the menu (%d s)", (600 - i) / 10);
         mlp3_status = mlp3_status_buf;
     }
     if (stable < 15)
     {
-        mlp3_status = "Not run: playback not entered within 60 s";
+        mlp3_status = "Not run: menu not closed within 60 s";
         mlp3_busy = 0;
         return;
     }
-    beep();
+    PauseLiveView();
+    msleep(500);
 
     FIO_RemoveFile("ML/LOGS/MLP3.LOG");
-    mlog("MLP3f develop test, EOS M 2.0.2. play mode %d, lv %d\n", is_play_mode(), lv);
+    mlog("MLP3g develop test (Live View paused), EOS M 2.0.2. play mode %d, lv %d, lv_paused %d\n", is_play_mode(), lv, LV_PAUSED);
     if (clk_lv_ok) log_clk("-", "live view", clk_lv);
 
     uint32_t *args = malloc(MLP3_ARGS_WORDS * 4);
@@ -718,6 +720,7 @@ term:
 end:
     if (rd2) fio_free(rd2);
     if (args) free(args);
+    ResumeLiveView();
     mlp3_busy = 0;
 }
 
@@ -736,7 +739,7 @@ static MENU_SELECT_FUNC(mlp3_run)
     }
     read_clk(clk_lv);
     clk_lv_ok = 1;
-    mlp3_status = "Armed: press Play";
+    mlp3_status = "Armed: close the menu";
     task_create("mlp3_test", 0x1e, 0x4000, mlp3_task, 0);
 }
 
@@ -752,8 +755,8 @@ static struct menu_entry mlp3_menu[] =
         .select     = mlp3_run,
         .update     = mlp3_update,
         .icon_type  = IT_ACTION,
-        .help       = "Arm, close the menu, press Play. Runs Canon's photo develop on a test frame.",
-        .help2      = "Beeps when it starts and when done (~20 s). Results in ML/LOGS/MLP3.LOG, MLP3A/B.YUV.",
+        .help       = "Arm in Live View, close the menu. Pauses LV, runs Canon's photo develop on a test frame.",
+        .help2      = "Screen freezes ~15 s, then LV resumes. Results in ML/LOGS/MLP3.LOG, MLP3A/B.YUV.",
     },
 };
 
