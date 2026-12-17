@@ -254,6 +254,8 @@ typedef struct
 {
     uint32_t frameSize;
     uint32_t allocSize;
+    uint8_t aspectX;        /* MLP: sensor columns / rows per raw pixel (from RAWC), 1:1 if unknown */
+    uint8_t aspectY;
     void *frameBuffer;
     void *frameBufferAligned;
     screen_msg_t messages;
@@ -1698,8 +1700,8 @@ static void mlv_play_render_frame(frame_buf_t *buffer, int count)
     raw_info.white_level = buffer->whiteLevel;
     raw_set_geometry(buffer->xRes, buffer->yRes, 0, 0, 0, 0);
 
-    /* fixme: read aspect ratio from metadata */
-    raw_force_aspect_ratio(1, 1);
+    /* MLP: aspect ratio from the RAWC block (1:1 if the clip has none) */
+    raw_force_aspect_ratio(MAX(buffer->aspectX, 1), MAX(buffer->aspectY, 1));
 
     uint64_t t0 = get_us_clock();
 
@@ -1996,6 +1998,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
     void *mlv_play_decomp_buf = NULL;
     struct memSuite *mlv_play_decomp_suite = NULL;
     int mlp_force_p14 = 0;
+    int mlp_aspect_x = 1, mlp_aspect_y = 1;
 
     /* read footer information and update global variables, will seek automatically */
     if(chunk_count < 1 || !mlv_play_is_mlv(chunk_files[0]))
@@ -2171,6 +2174,21 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             frame_size = rawi_block.xRes * rawi_block.yRes * rawi_block.raw_info.bits_per_pixel / 8;
             bits_per_pixel = rawi_block.raw_info.bits_per_pixel;
         }
+        else if(!memcmp(buf.blockType, "RAWC", 4))
+        {
+            /* MLP: binning/skipping, so anamorphic or line-skipped clips get the right shape */
+            mlv_rawc_hdr_t rawc_block;
+            if(FIO_ReadFile(in_file, &rawc_block, sizeof(mlv_rawc_hdr_t)) == sizeof(mlv_rawc_hdr_t))
+            {
+                int ax = rawc_block.binning_x + rawc_block.skipping_x;
+                int ay = rawc_block.binning_y + rawc_block.skipping_y;
+                if (ax >= 1 && ay >= 1 && ax <= 8 && ay <= 8)
+                {
+                    mlp_aspect_x = ax;
+                    mlp_aspect_y = ay;
+                }
+            }
+        }
         else if(!memcmp(buf.blockType, "WAVI", 4))
         {
             if(FIO_ReadFile(in_file, &wavi_block, sizeof(mlv_wavi_hdr_t)) != sizeof(mlv_wavi_hdr_t))
@@ -2326,6 +2344,8 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             /* update dimensions */
             buffer->xRes = rawi_block.xRes;
             buffer->yRes = rawi_block.yRes;
+            buffer->aspectX = mlp_aspect_x;
+            buffer->aspectY = mlp_aspect_y;
             buffer->bitDepth = rawi_block.raw_info.bits_per_pixel;
             buffer->blackLevel = rawi_block.raw_info.black_level;
             buffer->whiteLevel = rawi_block.raw_info.white_level;
@@ -2635,6 +2655,8 @@ static void mlv_play_raw(char *filename, FILE **chunk_files, uint32_t chunk_coun
         /* update dimensions */
         buffer->xRes = res_x;
         buffer->yRes = res_y;
+        buffer->aspectX = 1;
+        buffer->aspectY = 1;
         buffer->bitDepth = 14;
         buffer->blackLevel = raw_info.black_level;
         buffer->whiteLevel = raw_info.white_level;
