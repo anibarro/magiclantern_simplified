@@ -14,6 +14,6 @@ ML/LOGS/MLP2.LOG and ML/LOGS/MLP2.BIN. It does not drive any hardware.
 
 EOS M firmware 2.0.2 only; every hooked ROM routine is fingerprinted first.
 
-MLP3 develop test (same module): Debug > MLP3 develop test, from playback
-mode. Runs Canon's photo develop job twice on a synthetic frame and writes
+MLP3 develop test (same module): Debug > MLP3 develop test > SET in Live
+View, close the menu and press Play; it starts after 1.5 s in playback. Runs Canon's photo develop job twice on a synthetic frame and writes
 ML/LOGS/MLP3.LOG plus the output buffers MLP3A.YUV and MLP3B.YUV.
