@@ -124,6 +124,27 @@ that livecomp's max job belongs to.
   buffer and copied (EDMAC) to the LCD buffer. Fall back to the MLP1 renderer
   on any refusal.
 
+### MLP2 probe (modules/mlp_probe, mlpprobe.mo)
+
+Build: `make -C modules/mlp_probe CONFIG_QEMU=n`. EOS M 2.0.2 only: the camera and
+the first 64 bytes of every hooked routine (FNV-1a) are checked before
+anything is hooked.
+
+While armed it hooks FF42D430 (GetPathResources), FF42D58C (start),
+FF42CB5C (Write1 complete) and FF2C19AC (`_engio_write`). The hooks only
+copy into a 1 MB buffer: the 0xE0-byte argument block, the reslock key
+list, the engio lists at args +8..+32, the tables at +36..+48, the EDMAC
+registers of every channel in use at start, the completion time, and every
+engine register list written meanwhile, with its caller. After 3 s without
+develop activity, or 60 s without any develop, the hooks are removed. The
+probe then writes `ML/LOGS/MLP2.BIN` (raw records) and `ML/LOGS/MLP2.LOG`.
+
+Camera test:
+1. Copy `mlpprobe.mo` to `ML/modules`, enable it in the Modules tab, restart.
+2. Photo mode (M), image quality RAW (then repeat with RAW+L JPEG).
+3. Debug > MLP2 develop probe > SET (status: Armed). Take one photo within 60 s.
+4. Wait for the beep / status "Saved". Send `ML/LOGS/MLP2.LOG` and `MLP2.BIN`.
+
 ## Provenance
 
 MLP code and documentation were generated with Anthropic Claude (see
