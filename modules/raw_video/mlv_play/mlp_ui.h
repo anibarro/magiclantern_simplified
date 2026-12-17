@@ -65,12 +65,33 @@ static void mlpu_touch_remove(void)
 
 static int mlpu_touch_valid(int x, int y)
 {
-    return mlpu_touch_old && mlpu_touch_calls && x >= 0 && x < 720 && y >= 0 && y < 480;
+    return mlpu_touch_calls && x >= 0 && x < 720 && y >= 0 && y < 480;
+}
+
+/* MLP8b: the hook above was never called in playback (log: 0 reports). The driver
+ * also keeps the first finger's position at 0x4D3B0+0x58 = 0x4D408 (x, y halfwords;
+ * FF33578C stores it, FF3352EC reads it for the handler; 0x2CF = 719 clamp nearby). */
+#define MLPU_TOUCH_POS 0x4D408
+static uint32_t mlpu_touch_events = 0, mlpu_touch_raw = 0;
+
+static void mlpu_touch_read(void)
+{
+    if (!is_camera("EOSM", "2.0.2")) return;
+    uint32_t v = MEM(MLPU_TOUCH_POS);
+    mlpu_touch_raw = v;
+    mlpu_tx = v & 0xFFFF;
+    mlpu_ty = v >> 16;
+    mlpu_touch_calls++;
 }
 
 /* key -> 1 if it completed a tap (coordinates in *x, *y; -1 if unknown) */
 static int mlpu_touch_key(uint32_t key, int *x, int *y, int *dy)
 {
+    if (key == MODULE_KEY_TOUCH_1_FINGER || key == MODULE_KEY_UNTOUCH_1_FINGER)
+    {
+        mlpu_touch_events++;
+        mlpu_touch_read();
+    }
     if (key == MODULE_KEY_TOUCH_1_FINGER)
     {
         mlpu_down_x = mlpu_tx; mlpu_down_y = mlpu_ty;
@@ -132,8 +153,8 @@ static const char *mlpu_basename(const char *path)
 
 static int mlpu_log_line(char *line, int len)
 {
-    return snprintf(line, len, "  MLP8 ui: touch hook %s, %d touch reports, last tap %d,%d | full screen %d\n",
-        mlpu_touch_old ? "on" : "off", mlpu_touch_calls, mlpu_tap_x, mlpu_tap_y, mlv_play_fullscreen);
+    return snprintf(line, len, "  MLP8 ui: %d touch events, last tap %d,%d (raw %x) | full screen %d\n",
+        mlpu_touch_events, mlpu_tap_x, mlpu_tap_y, mlpu_touch_raw, mlv_play_fullscreen);
 }
 
 /* ---------------------------------------------------------------- confirmation dialog */
@@ -494,7 +515,7 @@ struct mlpu_thumb
     uint32_t frames, fps1000;
     uint64_t bytes;
     void *raw;
-    uint8_t *img;           /* MLPU_TW x MLPU_TH UYVY, CACHEABLE */
+    uint8_t *img;           /* MLPU_TW x MLPU_TH UYVY, uncached */
 };
 
 static struct mlpu_thumb *mlpu_thumbs = 0;
@@ -606,6 +627,32 @@ static void *mlpu_need(void **buf, uint32_t *have, uint32_t size)
 
 #define MLPU_ALIGN(p) ((void *)(((uintptr_t)(p) + 0xFFF) & ~0xFFF))
 
+/* MLP8b: one log line per thumbnail, written to MLP.LOG when the grid closes */
+static char mlpu_glog[3072];
+static int mlpu_glog_len = 0;
+
+static void mlpu_glog_add(const char *name, const char *step, int w, int h, int bpp, int lj92, int r, uint32_t us)
+{
+    if (mlpu_glog_len > (int) sizeof(mlpu_glog) - 160) return;
+    mlpu_glog_len += snprintf(mlpu_glog + mlpu_glog_len, sizeof(mlpu_glog) - mlpu_glog_len,
+        "  MLP8 thumb %s: %s | %dx%d %d-bit%s r=%d | %d ms | engine ok %d job %d ms valid %dx%d out %dx%d | rsz ok %d n %d err %d\n",
+        name, step, w, h, bpp, lj92 ? " LJ92" : "", r, us / 1000, mlpe.ok, mlpe.t_job / 1000, mlpe.valid_w, mlpe.valid_h,
+        mlpe.out_w, mlpe.out_h, mlpr.ok, mlpr.n, mlpr.errors);
+}
+
+static void mlpu_glog_write(void)
+{
+    if (!mlpu_glog_len) return;
+    FILE *f = FIO_CreateFileOrAppend("ML/LOGS/MLP.LOG");
+    if (f)
+    {
+        FIO_WriteFile(f, "MLP8 grid\n", 10);
+        FIO_WriteFile(f, mlpu_glog, mlpu_glog_len);
+        FIO_CloseFile(f);
+    }
+    mlpu_glog_len = 0;
+}
+
 /* first frame -> engine -> resizer -> t->img; 1 if done */
 static int mlpu_thumb_picture(struct mlpu_thumb *t)
 {
@@ -614,8 +661,12 @@ static int mlpu_thumb_picture(struct mlpu_thumb *t)
     int l = strlen(t->path);
     if (l < 4 || strcmp(t->path + l - 3, "MLV")) return 0;
 
+    const char *step = "open";
+    int w = 0, h = 0, bpp = 0, lj92 = 0, r = 0;
+    uint64_t t0 = get_us_clock();
     FILE *f = FIO_OpenFile(t->path, O_RDONLY | O_SYNC);
-    if (!f) return 0;
+    if (!f) goto done;
+    step = "headers";
     mlv_file_hdr_t fh;
     mlv_rawi_hdr_t rawi;
     int have_rawi = 0, ax = 1, ay = 1, ok = 0;
@@ -657,12 +708,14 @@ static int mlpu_thumb_picture(struct mlpu_thumb *t)
     if (!have_rawi || !data_pos) goto done;
     if ((fh.videoClass & 0x0F) != MLV_VIDEO_CLASS_RAW) goto done;
 
-    int w = rawi.xRes, h = rawi.yRes, bpp = rawi.raw_info.bits_per_pixel;
+    w = rawi.xRes; h = rawi.yRes; bpp = rawi.raw_info.bits_per_pixel;
     int black = rawi.raw_info.black_level, white = rawi.raw_info.white_level;
+    step = "size";
     if (w < 64 || h < 32 || w > 6000 || h > 4000 || (w % 8)) goto done;
     uint32_t frame_size = (uint32_t) w * h * bpp / 8;
-    int lj92 = !!(fh.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92);
+    lj92 = !!(fh.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92);
     void *frame;
+    step = "read";
 
     if (lj92)
     {
@@ -680,8 +733,9 @@ static int mlpu_thumb_picture(struct mlpu_thumb *t)
         if (FIO_ReadFile(f, MLPU_ALIGN(mlpu_cbuf), data_size) != (int) data_size) goto done;
         int out_bpp = 16;
         if (bpp == 14 && (!mlpe_needs_gain(black, white) || mlpe_hw_gain_ready(black, white))) out_bpp = 14;
+        step = "decode";
         int locked = mlp_hw_sem && take_semaphore(mlp_hw_sem, 1000) == 0;
-        int r = lossless_decompress_raw(mlpu_csuite, MLPU_ALIGN(mlpu_fbuf), w, h, out_bpp);
+        r = lossless_decompress_raw(mlpu_csuite, MLPU_ALIGN(mlpu_fbuf), w, h, out_bpp);
         if (locked) give_semaphore(mlp_hw_sem);
         if (r < 0) goto done;
         if (out_bpp == 16)
@@ -702,12 +756,14 @@ static int mlpu_thumb_picture(struct mlpu_thumb *t)
     FIO_CloseFile(f);
     f = 0;
 
+    step = "engine";
     if (!mlpe_develop(frame, w, h, bpp, black, white)) goto done;
+    step = "memory";
     if (!t->raw) t->raw = fio_malloc(MLPU_TW * MLPU_TH * 2 + 64);
     if (!t->raw) goto done;
-    t->img = CACHEABLE((uint8_t *)(((uintptr_t) t->raw + 63) & ~63));
+    /* MLP8b: uncached: the resizer writes by DMA, a cached copy would read back the zeros (black tiles) */
+    t->img = UNCACHEABLE((uint8_t *)(((uintptr_t) t->raw + 63) & ~63));
     memset(t->img, 0, MLPU_TW * MLPU_TH * 2);
-    sync_caches();
 
     /* picture fitted into the tile, aspect kept (sensor binning from RAWC) */
     int d = mlpe.dec == 2 ? 2 : 1;
@@ -718,14 +774,17 @@ static int mlpu_thumb_picture(struct mlpu_thumb *t)
     if (pw * MLPU_TH > ph * MLPU_TW) { dw = MLPU_TW; dh = (int)(ph * MLPU_TW / pw); }
     else { dh = MLPU_TH; dw = (int)(pw * MLPU_TH / ph); }
     dw &= ~15; dh &= ~1;
+    step = "resize";
     if (dw < 32 || dh < 16) goto done;
     int dx = ((MLPU_TW - dw) / 2) & ~15, dy = ((MLPU_TH - dh) / 2) & ~1;
     if (!mlpr_resize(mlpe.out, mlpe.out_pitch / 2, sw, sh, t->img + (dy * MLPU_TW + dx) * 2, MLPU_TW, dw, dh)) goto done;
     t->state = 2;
     ok = 1;
+    step = "ok";
 
 done:
     if (f) FIO_CloseFile(f);
+    mlpu_glog_add(mlpu_basename(t->path), step, w, h, bpp, lj92, r, (uint32_t)(get_us_clock() - t0));
     return ok;
 }
 
@@ -801,6 +860,9 @@ static int mlpu_grid_run(char *out, int out_len)
     /* take the screen and the engine from the render task */
     mlpu_grid_active = 1;
     for (int i = 0; i < 100 && !mlpu_render_parked && mlv_play_rendering; i++) msleep(20);
+
+    /* failures here must not switch the engine off for playback */
+    uint32_t bad_direct_before = mlpe.bad_direct;
 
     int sel = 0, top = 0, result = 0;
     for (uint32_t i = 0; i < mlv_playlist_entries; i++)
@@ -976,6 +1038,10 @@ static int mlpu_grid_run(char *out, int out_len)
     uint8_t *vr = mlpu_vram();
     if (vr) { memset(vr, 0, 1440 * 480); sync_caches(); }
     mlpu_grid_free_work();
+    mlpe.bad_direct = bad_direct_before;
+    if (mlpe.ok < 0) { mlpe.ok = 0; mlpe_timeouts = 0; }
+    if (mlpr.ok < 0) mlpr.ok = 0;
+    mlpu_glog_write();
     mlpu_grid_active = 0;
     return result;
 }

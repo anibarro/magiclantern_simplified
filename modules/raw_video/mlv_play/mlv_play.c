@@ -3472,7 +3472,7 @@ static void mlv_play_leave_playback()
         free(buffer);
     }
     
-    mlpu_touch_remove();
+
     mlpu_thumbs_free();
     vram_clear_lv();
     exit_play_qr_mode();
@@ -3492,7 +3492,7 @@ static void mlv_play_enter_playback()
      * rendering overlap instead of taking turns. */
     task_create("mlv_play_render", 0x1f, 0x4000, mlv_play_render_task, NULL);
     task_create("mlv_play_osd_task", 0x15, 0x4000, mlpu_osd_task, 0);
-    mlpu_touch_install();
+
     
     mlv_play_zoom = 0;
     mlv_play_zoom_x_pct = 0;
