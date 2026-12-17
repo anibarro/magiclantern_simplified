@@ -185,6 +185,29 @@ an FNV check. Every log line reopens `ML/LOGS/MLP3.LOG`, so it survives a
 hang. Output: `MLP3A.YUV`, `MLP3B.YUV` (output buffers, pre-filled with
 0xA5).
 
+### MLP5: hardware resize to the LCD (mlp_resize.h)
+
+The CPU copy of the engine output to the LCD buffer cost 32-36 ms per frame.
+Canon's ResizeYuv driver does it on the resizer instead:
+
+| ROM | what |
+|---|---|
+| FF43334C | synchronous resize: 11 words (src, src line px, w, h, dst, dst line px, w, h, 0, 0, 0); returns 0 or the rate error |
+| FF4335B4 / FF600AE4 | rate per axis: pre-reduction 1/2..1/16 plus n/m (m, n <= 1023), result centred in the destination |
+| FF4324A4 | SetParameterResizeYuv: locks the resources (waits without timeout) |
+| FF432D80 | RequestResizeYuv (EDMAC read/write addresses) |
+| FF433114 | finish: EDMAC cleanup, ReleasePathResources |
+| FF431D94 | ConvertParameterOfInputAndOutput: splits lines wider than the line buffer |
+| FF4332D4 | init, called at boot from sasInit (FF160E24 -> FF360CA4), resources FF925E2C (23) |
+| 0x555F0 | driver state (+12 state, +36/+40 semaphores, +108 lock entry) |
+
+Callers in the ROM: sasResize (FF161D68...), Ta10 resize (FF3779C0).
+Line widths are in pixels (the EDMAC setup doubles them). mlv_play locks and
+releases the same resources with a 100 ms timeout before each call, so a busy
+resizer falls back to the CPU copy instead of hanging. The Colour button cycles
+engine hw -> engine cpu -> color -> fast -> color14 -> fast14; MLP.LOG has an
+"MLP5 resize" line.
+
 ## Provenance
 
 MLP code and documentation were generated with Anthropic Claude (see
