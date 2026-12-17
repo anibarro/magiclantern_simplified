@@ -52,6 +52,8 @@ static const struct { uint32_t addr, instr, fnv; } mlp3_fp[] = {
     { FOD_START_INT,   0xE92D4010, 0xBE34D1FD },
     { FOD_STOP_INT,    0xE92D4038, 0x36FA9AC0 },
     { FOD_CREATE_LOCK, 0xE92D47F0, 0xA084D703 },
+    { 0xFF42D290, 0xE92D403E, 0x1631BADC },
+    { 0xFF42C5E0, 0xE92D403E, 0x4CDDE706 },
 };
 
 /* args layout (FourIn3OutDevelopPath), word offsets */
@@ -310,45 +312,123 @@ static int dump_file(const char *name, const void *data, uint32_t size)
     return r == (int) size;
 }
 
-/* returns 1 if the job ended within the timeout */
-static int run_job(char tag, uint32_t *args, uint32_t *out, uint32_t out_size, uint32_t wr1_size, const char *dump_name)
+#define FOD_LOCK        0xFF42D290      /* LockEngineResources wrapper */
+#define FOD_RELEASE     0xFF42C5E0      /* UnLockEngineResources wrapper */
+#define N_POLL          40              /* 40 x 50 ms */
+
+static const uint32_t poll_ch[3] = { 0x1A, 0x1B, 0x14 };
+static uint32_t clk_lv[8];
+static int clk_lv_ok = 0;
+
+static void read_clk(uint32_t *r)
 {
-    int (*exec_sync)(void *, uint32_t *) = (void *) FOD_EXEC_SYNC;
-    void (*unreg)(int) = (void *) FOD_UNREG_CBR;
+    for (int i = 0; i < 8; i++) r[i] = MEM(0xC0F01000 + 4 * i);
+}
+
+static void log_clk(const char *tag, const char *when, const uint32_t *r)
+{
+    mlog("%s: C0F01000.. %s: %08x %08x %08x %08x %08x %08x %08x %08x\n", tag, when,
+        r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+}
+
+static void log_chan(const char *tag, uint32_t ch)
+{
+    struct edmac_info e = edmac_get_info(ch);
+    mlog("%s: ch %02x addr %08x ptr %08x state %d conn r%d w%d flags %08x | xa %d xb %d ya %d yb %d xn %d yn %d off1 %d/%d off2 %d/%d off3 %d\n",
+        tag, ch, edmac_get_address(ch), edmac_get_pointer(ch), edmac_get_state(ch),
+        edmac_get_connection(ch, EDMAC_DIR_READ), edmac_get_connection(ch, EDMAC_DIR_WRITE), edmac_get_flags(ch),
+        e.xa, e.xb, e.ya, e.yb, e.xn, e.yn, e.off1a, e.off1b, e.off2a, e.off2b, e.off3);
+}
+
+/* Canon's sync helper (FF42D2DC) split into its steps, so the DMA progress can be watched */
+static int run_job(const char *tag, uint32_t *args, uint32_t *out, uint32_t out_size, uint32_t wr1_size, const char *dump_name)
+{
+    int  (*lock)(void *)       = (void *) FOD_LOCK;
+    int  (*release)(void *)    = (void *) FOD_RELEASE;
+    void (*configure)(void *)  = (void *) FOD_CONFIGURE;
+    void (*start)(void *)      = (void *) FOD_START_INT;
+    void (*stop)(void *)       = (void *) FOD_STOP_INT;
+    void (*unreg)(int)         = (void *) FOD_UNREG_CBR;
 
     for (int i = 0; i < 7; i++) unreg(i);
 
     for (uint32_t i = 0; i < out_size / 4; i++) out[i] = OUT_MARK;
     sync_caches();
 
-    mlog("%c: Rd1 %08x+%x Rd2 %08x Wr1 %08x (%d bytes expected)\n", tag,
+    mlog("%s: Rd1 %08x+%x Rd2 %08x Wr1 %08x (%d bytes expected)\n", tag,
         args[A_RD1_ADDR], args[A_RD1_OFF], args[A_RD2_ADDR], args[A_WR1_ADDR], wr1_size);
     log_fod_state("before");
-    mlog("%c: starting (if nothing follows, the camera hung here)\n", tag);
+    uint32_t clk[8];
+    read_clk(clk);
+    log_clk(tag, "playback", clk);
 
+    mlog("%s: locking (if nothing follows, the camera hung here)\n", tag);
+    int lr = lock(fod_lock);
+    mlog("%s: lock returned %d\n", tag, lr);
+    if (lr & 1)
+    {
+        return 0;
+    }
+    read_clk(clk);
+    log_clk(tag, "locked", clk);
+
+    configure(args);
+    for (int i = 0; i < 3; i++) log_chan(tag, poll_ch[i]);
+
+    static uint32_t ptr[N_POLL][3];
+    static uint8_t  st[N_POLL][3];
+    uint32_t clk_run[8];
+    int n = 0;
+
+    mlog("%s: starting\n", tag);
     uint64_t t0 = get_us_clock();
-    int ret = exec_sync(fod_lock, args);
+    start(args);
+    for (n = 0; n < N_POLL; n++)
+    {
+        msleep(50);
+        for (int i = 0; i < 3; i++)
+        {
+            ptr[n][i] = edmac_get_pointer(poll_ch[i]);
+            st[n][i] = edmac_get_state(poll_ch[i]);
+        }
+        if (n == 0) read_clk(clk_run);
+        if (!st[n][0] && !st[n][1] && !st[n][2]) { n++; break; }
+    }
     uint32_t dt = (uint32_t)(get_us_clock() - t0);
+    for (int i = 0; i < 3; i++) log_chan(tag, poll_ch[i]);
+
+    stop(args);
+    int rr = release(fod_lock);
+
+    mlog("%s: %d polls in %d us, release %d\n", tag, n, dt, rr);
+    log_clk(tag, "running", clk_run);
+    for (int k = 0; k < n; k++)
+    {
+        if (k < 4 || k == n - 1 || ptr[k][0] != ptr[k-1][0] || ptr[k][1] != ptr[k-1][1] || ptr[k][2] != ptr[k-1][2])
+        {
+            mlog("%s: t%4d ms  1A %08x %d  1B %08x %d  14 %08x %d\n", tag, (k + 1) * 50,
+                ptr[k][0], st[k][0], ptr[k][1], st[k][1], ptr[k][2], st[k][2]);
+        }
+    }
 
     sync_caches();
     uint32_t first, last, count;
     scan_output(out, out_size / 4, &first, &last, &count);
-    mlog("%c: returned %d after %d us; output written %d words, first byte %d, last byte %d\n",
-        tag, ret, dt, count, first == 0xFFFFFFFF ? -1 : (int) first, (int) last);
+    mlog("%s: output written %d words, first byte %d, last byte %d\n",
+        tag, count, first == 0xFFFFFFFF ? -1 : (int) first, (int) last);
     log_fod_state("after");
 
-    int ok = dt < 4900000;
     if (count)
     {
-        mlog("%c: first words %08x %08x %08x %08x %08x %08x %08x %08x\n", tag,
+        mlog("%s: first words %08x %08x %08x %08x %08x %08x %08x %08x\n", tag,
             out[first / 4], out[first / 4 + 1], out[first / 4 + 2], out[first / 4 + 3],
             out[first / 4 + 4], out[first / 4 + 5], out[first / 4 + 6], out[first / 4 + 7]);
-        snprintf(mlp3_status_buf, sizeof(mlp3_status_buf), "%c: saving %s...", tag, dump_name);
+        snprintf(mlp3_status_buf, sizeof(mlp3_status_buf), "%s: saving %s...", tag, dump_name);
         mlp3_status = mlp3_status_buf;
         int dumped = dump_file(dump_name, out, MIN(out_size, wr1_size + 65536));
-        mlog("%c: %s %s\n", tag, dump_name, dumped ? "saved" : "write FAILED");
+        mlog("%s: %s %s\n", tag, dump_name, dumped ? "saved" : "write FAILED");
     }
-    return ok;
+    return 1;
 }
 
 static void build_common_args(uint32_t *args, uint32_t *rd2)
@@ -401,7 +481,7 @@ static void test_a(uint32_t *args, uint32_t *rd2)
     mlog("A: Rd1 reads up to byte %d, buffer %d\n", PH_RD1_SPAN, in_size);
 
     mlp3_status = "A: engine running...";
-    run_job('A', args, UNCACHEABLE(out), wr1_size + 65536, wr1_size, "ML/LOGS/MLP3A.YUV");
+    run_job("A", args, UNCACHEABLE(out), wr1_size + 65536, wr1_size, "ML/LOGS/MLP3A.YUV");
 
 end:
     srm_free(out);
@@ -441,7 +521,7 @@ static void test_b(uint32_t *args, uint32_t *rd2)
     args[A_WR1_ADDR] = (uint32_t) UNCACHEABLE(out);
 
     mlp3_status = "B: engine running...";
-    run_job('B', args, UNCACHEABLE(out), out_size, wr1_size, "ML/LOGS/MLP3B.YUV");
+    run_job("B", args, UNCACHEABLE(out), out_size, wr1_size, "ML/LOGS/MLP3B.YUV");
 
 end:
     if (l32) free(l32);
@@ -475,7 +555,8 @@ static void mlp3_task()
     beep();
 
     FIO_RemoveFile("ML/LOGS/MLP3.LOG");
-    mlog("MLP3 develop test, EOS M 2.0.2. play mode %d, lv %d\n", is_play_mode(), lv);
+    mlog("MLP3c develop test, EOS M 2.0.2. play mode %d, lv %d\n", is_play_mode(), lv);
+    if (clk_lv_ok) log_clk("-", "live view", clk_lv);
 
     uint32_t *args = malloc(MLP3_ARGS_WORDS * 4);
     uint32_t *rd2 = fio_malloc(RD2_SIZE);
@@ -548,6 +629,8 @@ static MENU_SELECT_FUNC(mlp3_run)
         mlp3_status = "ROM check failed (see MLP3.LOG)";
         return;
     }
+    read_clk(clk_lv);
+    clk_lv_ok = 1;
     mlp3_status = "Armed: press Play";
     task_create("mlp3_test", 0x1e, 0x4000, mlp3_task, 0);
 }
