@@ -97,7 +97,9 @@ static CONFIG_INT("play.stats", mlv_play_stats, 1);
 /* MLP4: develop on Canon's image engine (EOS M 2.0.2), CPU renderer otherwise */
 static CONFIG_INT("play.engine", mlv_play_engine, 1);
 static CONFIG_INT("play.hw_resize", mlv_play_hw_resize, 1);
-static CONFIG_INT("play.dbuf", mlv_play_dbuf, 1);   /* MLP7: double buffered LCD (no tearing) */
+/* MLP7: double buffered LCD. MLP8d: off: the display takes our buffer too late for the
+ * callback check, so the first session showed our empty buffer (black video) */
+static CONFIG_INT("play.dbuf2", mlv_play_dbuf, 0);
 
 /* MLP timing, all in microseconds; written by the reader and the render task */
 struct mlp_stats

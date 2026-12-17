@@ -159,6 +159,12 @@ static int mlpd_flip(void)
             mlpd.rejects++;
             mlpd.active = 0;
             mlpd_disable("display refused our buffer");
+            /* MLP8d: it may still switch later: point it back at Canon's buffer */
+            mlpd_set(mlpd.orig);
+            mlpd_wait();
+            for (int i = 0; i < 50 && MLPD_DISP_ADDR != mlpd.orig; i++) msleep(10);
+            mlpd.pending = 0;
+            for (int i = 0; i < 2; i++) mlpd.raw[i] = 0;   /* never free: the display may read them */
             return 0;
         }
     }
