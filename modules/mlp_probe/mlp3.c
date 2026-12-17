@@ -103,7 +103,7 @@ static const struct { uint32_t addr, instr, fnv; } mlp3_fp[] = {
 /* captured geometry (photo) */
 #define PH_W        5232
 #define PH_H        3482
-#define PH_PITCH    (PH_W * 14 / 8)
+#define PH_PITCH    9240                /* Canon buffer pitch (5280 px); 9156 made the A stripes slant */
 #define PH_RD1_OFF  0x7794C             /* 53 rows + 48 px */
 #define PH_RD1_SPAN 32663400            /* last byte + 1 Rd1 reads, from the buffer start */
 #define TILE_IN_XA  630                 /* bytes: 360 px */
@@ -115,12 +115,6 @@ static const struct { uint32_t addr, instr, fnv; } mlp3_fp[] = {
 #define RD2_SIZE    (512 * 192)
 
 /* test B geometry */
-#define TB_W        1280
-#define TB_H        960
-#define TB_PITCH    (TB_W * 14 / 8)
-#define TB_XN       3                   /* 4 strips -> 1152 px */
-#define TB_YN_IN    1                   /* 2 input bands, like 8 -> 4 in the photo */
-#define TB_YN_OUT   0
 
 #define OUT_MARK    0xA5A5A5A5
 
@@ -266,9 +260,9 @@ static int list_set(uint32_t *l, uint32_t reg, uint32_t val)
 #define HL(hi, lo) ((((uint32_t)(hi)) << 16) | ((uint32_t)(lo) & 0xFFFF))
 
 /* scale the captured tiling (288x432 output tiles) to TB_XN+1 strips x TB_YN_IN+1 bands */
-static void patch_test_b(uint32_t *l8, uint32_t *l28, uint32_t *l32)
+static void patch_geom(uint32_t *l8, uint32_t *l28, uint32_t *l32, int TB_W, int TB_H, int TB_XN, int TB_YN_IN, int TB_YN_OUT)
 {
-    int pitch = TB_PITCH;
+    int pitch = TB_W * 14 / 8;
     int out_pitch = TILE_OUT_X * (TB_XN + 1);
     int out_w = 288 * (TB_XN + 1);
     int out_h = TILE_OUT_ROWS * (TB_YN_IN + 1);
@@ -461,6 +455,10 @@ static int run_job(const char *tag, uint32_t *args, uint32_t *out, uint32_t out_
     mlog("%s: starting\n", tag);
     uint64_t t0 = get_us_clock();
     start(args);
+    /* MLP3j: exact job time = until Wr1 (EDMAC 0x14) stops */
+    uint32_t t_wr = 0;
+    while ((t_wr = (uint32_t)(get_us_clock() - t0)) < 500000 && edmac_get_state(0x14) == 1) {}
+    mlog("%s: Wr1 finished after %d us (state %d)\n", tag, t_wr, edmac_get_state(0x14));
     for (n = 0; n < polls && n < N_POLL; n++)
     {
         msleep(50);
@@ -606,8 +604,10 @@ end:
     srm_free(in);
 }
 
-static void test_b(uint32_t *args, uint32_t *rd2)
+/* generic job: w x h 14-bit input, xn+1 strips of 288 px, yn_out+1 bands of 432 rows */
+static void test_geom(const char *T, const char *dump, uint32_t *args, uint32_t *rd2, int TB_W, int TB_H, int TB_XN, int TB_YN_IN, int TB_YN_OUT)
 {
+    int TB_PITCH = TB_W * 14 / 8;
     uint32_t in_size  = TB_PITCH * TB_H;
     uint32_t wr1_size = TILE_OUT_X * (TB_XN + 1) * TILE_OUT_ROWS * (TB_YN_OUT + 1);
     uint32_t out_size = wr1_size * 2 + 65536;
@@ -618,17 +618,18 @@ static void test_b(uint32_t *args, uint32_t *rd2)
     uint32_t *l32 = list_copy(mlp3_list32, (COUNT(mlp3_list32) - 1) / 2);
     if (!in || !out || !l8 || !l28 || !l32)
     {
-        mlog("B: skipped, no memory\n");
+        mlog("%s: skipped, no memory\n", T);
         goto end;
     }
-    mlp3_status = "B: drawing test frame...";
+    mlog("%s: %dx%d in, %d strips x %d bands -> %dx%d out\n", T, TB_W, TB_H, TB_XN + 1, TB_YN_OUT + 1, 288 * (TB_XN + 1), TILE_OUT_ROWS * (TB_YN_OUT + 1));
+    mlp3_status = "drawing test frame...";
     if (!fill_pattern(UNCACHEABLE(in), TB_W, TB_H, TB_PITCH))
     {
-        mlog("B: skipped, no memory for pattern rows\n");
+        mlog("%s: skipped, no memory for pattern rows\n", T);
         goto end;
     }
 
-    patch_test_b(l8, l28, l32);
+    patch_geom(l8, l28, l32, TB_W, TB_H, TB_XN, TB_YN_IN, TB_YN_OUT);
 
     build_common_args(args, rd2);
     args[A_LIST8]    = (uint32_t) l8;
@@ -638,16 +639,16 @@ static void test_b(uint32_t *args, uint32_t *rd2)
     args[A_RD1_OFF]  = 53 * TB_PITCH + 84;
     args[A_WR1_ADDR] = (uint32_t) UNCACHEABLE(out);
 
-    mlp3_status = "B: engine running...";
+    mlp3_status = "engine running...";
     if (mlp3_good_xfer < 0)
     {
-        mlog("B: skipped (no output from A)\n");
+        mlog("%s: skipped (no output from A)\n", T);
         goto end;
     }
     int nx = mlp3_good_xfer;
     mlp3_clk = mlp3_good_clk;
-    mlog("B: with register groups mask %x\n", nx);
-    run_job("B", args, UNCACHEABLE(out), out_size, wr1_size, "ML/LOGS/MLP3B.YUV", nx, 20);
+    mlog("%s: with register groups mask %x\n", T, nx);
+    run_job(T, args, UNCACHEABLE(out), out_size, wr1_size, dump, nx, 20);
     mlp3_clk = NULL;
 
 end:
@@ -684,7 +685,7 @@ static void mlp3_task()
     msleep(500);
 
     FIO_RemoveFile("ML/LOGS/MLP3.LOG");
-    mlog("MLP3i develop test (Live View paused), EOS M 2.0.2. play mode %d, lv %d, lv_paused %d\n", is_play_mode(), lv, LV_PAUSED);
+    mlog("MLP3j develop test (Live View paused), EOS M 2.0.2. play mode %d, lv %d, lv_paused %d\n", is_play_mode(), lv, LV_PAUSED);
     if (clk_lv_ok) log_clk("-", "live view", clk_lv);
 
     uint32_t *args = malloc(MLP3_ARGS_WORDS * 4);
@@ -742,7 +743,11 @@ static void mlp3_task()
     }
 
     test_a(args, rd2);
-    test_b(args, rd2);
+    test_geom("B", "ML/LOGS/MLP3B.YUV", args, rd2, 1280, 960, 3, 1, 0);
+    /* MLP3j: clip-sized job, 1736x584 clip padded to 1824x960 -> 1728x864 out.
+     * In A and B Rd1 stayed busy after Wr1 had its bands: the engine had more input bands
+     * than Wr1 took. Here input bands = output bands, so Rd1 should finish too. */
+    test_geom("C", "ML/LOGS/MLP3C.YUV", args, rd2, 1824, 960, 5, 1, 1);
 
     snprintf(mlp3_status_buf, sizeof(mlp3_status_buf), "Done, see ML/LOGS/MLP3.LOG");
     mlp3_status = mlp3_status_buf;
