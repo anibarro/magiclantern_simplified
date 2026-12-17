@@ -438,6 +438,14 @@ static void mlpu_osd_task(void *priv)
             continue;
         }
 
+        /* MLP10c: a new clip cleared the screen: the bar comes back (always while paused) */
+        if (got && !key && (mlpu_bar_shown || mlv_play_paused) && !mlv_play_grid_req)
+        {
+            mlpu_bar_show();
+            last_paused = mlv_play_paused;
+            continue;
+        }
+
         if (got && key)
         {
             last_activity = get_ms_clock();
@@ -450,18 +458,17 @@ static void mlpu_osd_task(void *priv)
                     {
                         if (!mlv_play_render_abort && !mlv_play_grid_req) mlpu_bar_draw();
                     }
-                    else if (mlpu_bar_shown && x < 0)
+                    else if (x < 0)
                     {
                         /* no coordinates: a tap only toggles the bar */
-                        mlpu_bar_hide();
-                    }
-                    else if (mlpu_bar_shown)
-                    {
-                        mlpu_bar_hide();
+                        if (mlpu_bar_shown && !mlv_play_paused) mlpu_bar_hide(); else mlpu_bar_show();
                     }
                     else
                     {
+                        /* MLP10c: a tap on the picture pauses, or plays when paused */
+                        mlv_play_paused = !mlv_play_paused;
                         mlpu_bar_show();
+                        last_paused = mlv_play_paused;
                     }
                 }
                 continue;
@@ -542,6 +549,12 @@ static void mlpu_osd_task(void *priv)
             }
         }
 
+        /* MLP10c: paused = the bar is always there, to browse clips */
+        if (!mlpu_bar_shown && mlv_play_paused && !mlv_play_render_abort && !mlv_play_grid_req && !mlv_play_stopfile)
+        {
+            mlpu_bar_show();
+            last_paused = mlv_play_paused;
+        }
         if (!mlpu_bar_shown) { last_paused = -1; continue; }
 
         /* the labels changed (end of clip pauses, Color cycles...) */

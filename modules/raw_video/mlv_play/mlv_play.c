@@ -2265,7 +2265,10 @@ static void mlv_play_fps_tick(int expiry_value, void *priv)
         return;
     }
 
-    //if (!mlv_play_paused)
+    /* MLP10c: no ticks while paused: a long pause filled the queue (100 ticks) and
+     * "All frames" off then skipped that many frames on resume, often to the end
+     * of the clip, which pauses again - the clip seemed not to resume */
+    if (!mlv_play_paused)
     {
         msg_queue_post(mlv_play_queue_fps, 0);
     }
