@@ -32,10 +32,28 @@
 #include <string.h>
 
 #include "mlp3_recipe.h"
+uint32_t mlp_shadow_base(void);
 #include "mlp3_xfer.h"
 
 static const uint32_t *const mlp3_xfers[] = { mlp3_xfer1, mlp3_xfer2, mlp3_xfer3, mlp3_xfer4 };
 
+/* Mem1ToYuv (FF16F84C..FF16F8AC) does these read-modify-writes on the data path selector
+ * between RegisterCBR and FOD Start; FF2C1730 = shadow read, FF2C1694 = write reg + shadow:
+ *   C0F37010: bits 6..8  = 2
+ *   C0F3702C: bits 0..5  = 1
+ *   C0F37074: bits 8..13 = 0x0E   */
+static uint32_t mlp3_rom_path[7];
+static const uint32_t *rom_path_list(void)
+{
+    uint32_t sb = mlp_shadow_base();
+    if (!sb) return NULL;
+    uint32_t r0 = MEM(sb | 0x37010), r1 = MEM(sb | 0x3702C), r2 = MEM(sb | 0x37074);
+    mlp3_rom_path[0] = 0xC0F37010; mlp3_rom_path[1] = (r0 & ~0x1C0) | 0x80;
+    mlp3_rom_path[2] = 0xC0F3702C; mlp3_rom_path[3] = (r1 & ~0x3F) | 0x1;
+    mlp3_rom_path[4] = 0xC0F37074; mlp3_rom_path[5] = (r2 & ~0x3F00) | 0xE00;
+    mlp3_rom_path[6] = 0xFFFFFFFF;
+    return mlp3_rom_path;
+}
 uint32_t mlp_shadow_base();   /* mlpprobe.c */
 
 /* ROM, EOS M 2.0.2 */
@@ -419,11 +437,15 @@ static int run_job(const char *tag, uint32_t *args, uint32_t *out, uint32_t out_
     configure(args);
     for (int i = 0; i < 3; i++) log_chan(tag, poll_ch[i]);
 
-    uint32_t *restore[4] = { NULL, NULL, NULL, NULL };
-    for (int i = 0; i < nx && i < 4; i++)
+    /* nx is a bit mask: bit i = group i+1 (1-4 photo diffs, 5 = Mem1ToYuv path RMW, 6 = photo C0F37xxx) */
+    uint32_t *restore[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+    for (int i = 0; i < 6; i++)
     {
-        restore[i] = xfer_apply(mlp3_xfers[i]);
-        mlog("%s: photo register group %d %s\n", tag, i + 1, restore[i] ? "written" : "FAILED");
+        if (!(nx & (1 << i))) continue;
+        const uint32_t *l = i < 4 ? mlp3_xfers[i] : i == 4 ? rom_path_list() : mlp3_xfer6;
+        restore[i] = l ? xfer_apply(l) : NULL;
+        mlog("%s: register group %d %s\n", tag, i + 1, restore[i] ? "written" : "FAILED");
+        if (i == 4 && l) mlog("%s: path C0F37010 %08x C0F3702C %08x C0F37074 %08x\n", tag, l[1], l[3], l[5]);
     }
 
     /* engine register shadow after configure: compare with the photo's (SHAD_PH.BIN from MLP2d) */
@@ -454,7 +476,7 @@ static int run_job(const char *tag, uint32_t *args, uint32_t *out, uint32_t out_
     for (int i = 0; i < 3; i++) log_chan(tag, poll_ch[i]);
 
     stop(args);
-    for (int i = 3; i >= 0; i--)
+    for (int i = 5; i >= 0; i--)
     {
         if (restore[i])
         {
@@ -560,7 +582,7 @@ static void test_a(uint32_t *args, uint32_t *rd2)
     mlog("A: Rd1 reads up to byte %d, buffer %d\n", PH_RD1_SPAN, in_size);
 
     static const struct { const uint32_t *clk; int nx; } var[] = {
-        { NULL, 0 }, { NULL, 1 },
+        { NULL, 0x10 }, { NULL, 0x30 }, { NULL, 0x3F },
     };
     for (int v = 0; v < (int) COUNT(var); v++)
     {
@@ -568,7 +590,7 @@ static void test_a(uint32_t *args, uint32_t *rd2)
         snprintf(mlp3_status_buf, sizeof(mlp3_status_buf), "%s: engine running...", tag);
         mlp3_status = mlp3_status_buf;
         mlp3_clk = var[v].clk;
-        mlog("%s: clocks %s, photo register groups 1..%d\n", tag, "unchanged", var[v].nx);
+        mlog("%s: register groups mask %x\n", tag, var[v].nx);
         if (run_job(tag, args, UNCACHEABLE(out), wr1_size + 65536, wr1_size, "ML/LOGS/MLP3A.YUV", var[v].nx, 20))
         {
             mlp3_good_xfer = var[v].nx;
@@ -624,7 +646,7 @@ static void test_b(uint32_t *args, uint32_t *rd2)
     }
     int nx = mlp3_good_xfer;
     mlp3_clk = mlp3_good_clk;
-    mlog("B: with photo register groups 1..%d\n", nx);
+    mlog("B: with register groups mask %x\n", nx);
     run_job("B", args, UNCACHEABLE(out), out_size, wr1_size, "ML/LOGS/MLP3B.YUV", nx, 20);
     mlp3_clk = NULL;
 
@@ -662,7 +684,7 @@ static void mlp3_task()
     msleep(500);
 
     FIO_RemoveFile("ML/LOGS/MLP3.LOG");
-    mlog("MLP3h develop test (Live View paused), EOS M 2.0.2. play mode %d, lv %d, lv_paused %d\n", is_play_mode(), lv, LV_PAUSED);
+    mlog("MLP3i develop test (Live View paused), EOS M 2.0.2. play mode %d, lv %d, lv_paused %d\n", is_play_mode(), lv, LV_PAUSED);
     if (clk_lv_ok) log_clk("-", "live view", clk_lv);
 
     uint32_t *args = malloc(MLP3_ARGS_WORDS * 4);
