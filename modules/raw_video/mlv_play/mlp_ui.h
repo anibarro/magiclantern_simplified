@@ -114,6 +114,8 @@ static int mlpu_touch_key(uint32_t key, int *x, int *y, int *dy)
 
 /* ---------------------------------------------------------------- shared state */
 
+static void mlpu_log(const char *fmt, ...);
+
 /* what is on screen (set by the render task) */
 static volatile uint32_t mlpu_cur_frame = 0, mlpu_total_frames = 0, mlpu_fps1000 = 0;
 static volatile uint32_t mlv_play_seek_req = 0;     /* 1 + position in 1/1000 of the clip */
@@ -333,6 +335,7 @@ static void mlpu_bar_act(int b)
         case MLPU_B_ALL:   mlv_play_exact_fps = !mlv_play_exact_fps; break;
         case MLPU_B_DEL:   mlv_play_delete_confirmed(); break;
         case MLPU_B_GRID:
+            mlpu_log("MLP9 Grid pressed (%s)\n", mlv_play_current_filename);
             mlv_play_grid_req = 1;
             mlv_play_paused = 0;
             strcpy(mlv_play_next_filename, "");
@@ -871,16 +874,17 @@ static void mlpu_cache_save(struct mlpu_thumb *t)
 static int mlpu_th_next(void)
 {
     int top = mlpu_th_top;
+    /* MLP9b: the visible page completely first (info, then picture), then the pages around it */
     for (int pass = 0; pass < 2; pass++)
     {
-        for (int d = 0; d < mlpu_th_n; d++)
+        for (int d = 0; d < mlpu_th_n * 2 + 18; d++)
         {
             /* 0..8 visible, then alternately below and above */
             int k = d < 9 ? top + d : (((d - 9) & 1) ? top - 1 - (d - 9) / 2 : top + 9 + (d - 9) / 2);
             if (k < 0 || k >= mlpu_th_n) continue;
             struct mlpu_thumb *t = &mlpu_th[k];
-            if (pass == 0 && !t->info) return k;
-            if (pass == 1 && !t->pic && d < 36) return k;   /* pictures within 4 pages */
+            if (pass == 0 && d < 9 && (!t->info || !t->pic)) return k;
+            if (pass == 1 && (!t->info || (!t->pic && d < 36))) return k;
         }
     }
     return -1;
@@ -888,6 +892,7 @@ static int mlpu_th_next(void)
 
 static void mlpu_thumb_task(void *unused)
 {
+    mlpu_log("  MLP9 thumbnail task started (%d clips)\n", mlpu_th_n);
     mlpu_gamma_init();
     while (!mlpu_th_quit)
     {
@@ -928,6 +933,7 @@ static void mlpu_thumb_task(void *unused)
         msleep(5);      /* let the grid and Canon's tasks run */
     }
     mlpu_task_free_buffers();
+    mlpu_log("  MLP9 thumbnail task ended\n");
     mlpu_th_running = 0;
 }
 
@@ -1014,6 +1020,7 @@ static int mlpu_grid_run(char *out, int out_len)
 {
     if (!mlpu_grid_queue) mlpu_grid_queue = (struct msg_queue *) msg_queue_create("mlp_grid_queue", 20);
     if (!mlpu_th_lock) mlpu_th_lock = create_named_semaphore("mlp_thumbs", SEM_CREATE_UNLOCKED);
+    mlpu_log("MLP9 grid: queue %x lock %x task running %d, %d clips\n", mlpu_grid_queue, mlpu_th_lock, mlpu_th_running, mlv_playlist_entries);
     if (!mlpu_grid_queue || !mlpu_th_lock || mlpu_th_running) return 0;
     { uint32_t k; while (!msg_queue_receive(mlpu_grid_queue, &k, 0)); }
 
@@ -1034,6 +1041,7 @@ static int mlpu_grid_run(char *out, int out_len)
     /* take the screen from the render task */
     mlpu_grid_active = 1;
     for (int i = 0; i < 100 && !mlpu_render_parked && mlv_play_rendering; i++) msleep(20);
+    mlpu_log("  MLP9 grid: render parked %d, rendering %d, gui_state %d, vram %x\n", mlpu_render_parked, mlv_play_rendering, gui_state, mlpu_vram());
 
     int sel = 0, top = 0, result = 0;
     for (int i = 0; i < n; i++)
@@ -1051,7 +1059,12 @@ static int mlpu_grid_run(char *out, int out_len)
 
     while (1)
     {
-        if (gui_state != GUISTATE_PLAYMENU || ml_shutdown_requested || mlv_play_render_abort || !mlv_play_rendering) { result = 0; break; }
+        if (gui_state != GUISTATE_PLAYMENU || ml_shutdown_requested || mlv_play_render_abort || !mlv_play_rendering)
+        {
+            mlpu_log("  MLP9 grid: left (gui_state %d, shutdown %d, abort %d, rendering %d)\n", gui_state, ml_shutdown_requested, mlv_play_render_abort, mlv_play_rendering);
+            result = 0;
+            break;
+        }
         if (n <= 0) { result = 0; break; }
         sel = COERCE(sel, 0, n - 1);
         int rows = (n + 2) / 3;
@@ -1178,6 +1191,7 @@ static int mlpu_grid_run(char *out, int out_len)
     }
 
     mlpu_th_stop();
+    mlpu_log("  MLP9 grid: closed, result %d, task still running %d, '%s'\n", result, mlpu_th_running, out);
     if (result && !strlen(out) && n > 0) snprintf(out, out_len, "%s", mlpu_th[COERCE(sel, 0, n - 1)].path);
     if (result && !strlen(out)) result = 0;
     if (!mlpu_th_running)

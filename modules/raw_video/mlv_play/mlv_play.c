@@ -3673,6 +3673,11 @@ static void mlv_play_task(void *priv)
             {
                 strncpy(mlv_play_next_filename, pick, sizeof(mlv_play_next_filename));
             }
+            else if (!mlv_play_render_abort && gui_state == GUISTATE_PLAYMENU && strlen(mlv_play_current_filename))
+            {
+                /* MLP9b: the grid could not open: keep playing instead of leaving the player */
+                strncpy(mlv_play_next_filename, mlv_play_current_filename, sizeof(mlv_play_next_filename));
+            }
             else
             {
                 mlv_play_render_abort = 1;
