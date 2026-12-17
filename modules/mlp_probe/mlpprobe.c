@@ -15,6 +15,8 @@
  * After the develop is over (3 s quiet) or a timeout, the hooks are removed
  * and the buffer is written to ML/LOGS/MLP2.BIN with a readable MLP2.LOG.
  *
+ * The same module also carries the MLP3 develop test (mlp3.c).
+ *
  * Generated with Anthropic Claude (see LLM_POLICY.md). GPL-2.0-or-later.
  */
 
@@ -590,9 +592,12 @@ static struct menu_entry probe_menu[] =
     },
 };
 
+void mlp3_add_menu();   /* mlp3.c */
+
 static unsigned int probe_init()
 {
     menu_add("Debug", probe_menu, COUNT(probe_menu));
+    mlp3_add_menu();
     return 0;
 }
 

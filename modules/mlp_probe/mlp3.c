@@ -1,0 +1,560 @@
+/*
+ * MLP3 develop test (EOS M 2.0.2 only).
+ *
+ * Replays the RAW develop job that the MLP2 probe captured from a photo
+ * (FourIn3OutDevelopPath, called by Mem1ToYuv) on a synthetic Bayer frame,
+ * in playback mode, through Canon's own synchronous helper:
+ *
+ *   FF42D2DC  ExecuteSync(reslock, args): lock resources, configure, start,
+ *             wait for Write1 complete (5 s timeout per wait), stop, unlock.
+ *
+ * Test A: the captured job unchanged (5232x3482 input, 32 MB + 18 MB from SRM).
+ * Test B: same tile size, fewer tiles: 1280x960 input, 4 strips x 2 bands.
+ *
+ * Each result (return value, time, how much of the output buffer was written)
+ * goes to ML/LOGS/MLP3.LOG, and the output buffers to MLP3A.YUV / MLP3B.YUV
+ * for analysis on a PC. The log is reopened for every line, so it survives
+ * a hang.
+ *
+ * Generated with Anthropic Claude (see LLM_POLICY.md). GPL-2.0-or-later.
+ */
+
+#include <module.h>
+#include <dryos.h>
+#include <menu.h>
+#include <bmp.h>
+#include <beep.h>
+#include <edmac.h>
+#include <timer.h>
+#include <raw.h>
+#include <propvalues.h>
+#include <string.h>
+
+#include "mlp3_recipe.h"
+
+/* ROM, EOS M 2.0.2 */
+#define FOD_STATE       0x55458         /* +0 event flag of a sync job, +4 IsInitialized */
+#define FOD_INIT        0xFF42C298
+#define FOD_TERM        0xFF42C2F8
+#define FOD_UNREG_CBR   0xFF42C468
+#define FOD_EXEC_SYNC   0xFF42D2DC
+#define FOD_CONFIGURE   0xFF42CBA4
+#define FOD_START_INT   0xFF42C964
+#define FOD_STOP_INT    0xFF42C62C
+#define FOD_CREATE_LOCK 0xFF2C5848      /* CreateResLockEntry */
+
+static const struct { uint32_t addr, instr, fnv; } mlp3_fp[] = {
+    { FOD_INIT,        0xE59F1278, 0x92B57AE8 },
+    { FOD_TERM,        0xE92D4010, 0x295A84A5 },
+    { FOD_UNREG_CBR,   0xE92D401C, 0x0837C718 },
+    { FOD_EXEC_SYNC,   0xE92D43FE, 0x55D979ED },
+    { FOD_CONFIGURE,   0xE92D47FF, 0x7082235A },
+    { FOD_START_INT,   0xE92D4010, 0xBE34D1FD },
+    { FOD_STOP_INT,    0xE92D4038, 0x36FA9AC0 },
+    { FOD_CREATE_LOCK, 0xE92D47F0, 0xA084D703 },
+};
+
+/* args layout (FourIn3OutDevelopPath), word offsets */
+#define A_LIST8     2
+#define A_LIST12    3
+#define A_LIST16    4
+#define A_LIST20    5
+#define A_LIST24    6
+#define A_LIST28    7
+#define A_LIST32    8
+#define A_PPR       9
+#define A_OBINTEG   10
+#define A_C0F21000  11
+#define A_LUCKY     12
+#define A_LUCKY_EN  13
+#define A_RD1_ADDR  18
+#define A_RD1_OFF   19
+#define A_RD2_ADDR  24
+#define A_RD2_OFF   25
+#define A_WR1_ADDR  42
+#define A_WR1_OFF   43
+
+/* captured geometry (photo) */
+#define PH_W        5232
+#define PH_H        3482
+#define PH_PITCH    (PH_W * 14 / 8)
+#define PH_RD1_OFF  0x7794C             /* 53 rows + 48 px */
+#define PH_RD1_SPAN 32663400            /* last byte + 1 Rd1 reads, from the buffer start */
+#define TILE_IN_XA  630                 /* bytes: 360 px */
+#define TILE_IN_XB  588                 /* bytes: 336 px (last strip) */
+#define TILE_IN_ROWS 458
+#define TILE_OUT_X  576
+#define TILE_OUT_ROWS 432
+#define STRIP_STEP  504                 /* bytes: 288 px */
+#define RD2_SIZE    (512 * 192)
+
+/* test B geometry */
+#define TB_W        1280
+#define TB_H        960
+#define TB_PITCH    (TB_W * 14 / 8)
+#define TB_XN       3                   /* 4 strips -> 1152 px */
+#define TB_YN_IN    1                   /* 2 input bands, like 8 -> 4 in the photo */
+#define TB_YN_OUT   0
+
+#define OUT_MARK    0xA5A5A5A5
+
+static volatile int mlp3_busy = 0;
+static const char *mlp3_status = "Idle";
+static char mlp3_status_buf[80];
+
+/* ------------------------------------------------------------------ */
+
+static uint32_t mlp3_fnv(const void *p, uint32_t n)
+{
+    uint32_t h = 0x811C9DC5;
+    const uint8_t *b = p;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        h ^= b[i];
+        h *= 0x01000193;
+    }
+    return h;
+}
+
+static void mlog(const char *fmt, ...)
+{
+    char line[300];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    FILE *f = FIO_CreateFileOrAppend("ML/LOGS/MLP3.LOG");
+    if (f)
+    {
+        FIO_WriteFile(f, line, MIN(n, (int) sizeof(line) - 1));
+        FIO_CloseFile(f);
+    }
+}
+
+static int mlp3_checks_ok()
+{
+    for (uint32_t i = 0; i < COUNT(mlp3_fp); i++)
+    {
+        if (MEM(mlp3_fp[i].addr) != mlp3_fp[i].instr || mlp3_fnv((void *) mlp3_fp[i].addr, 64) != mlp3_fp[i].fnv)
+        {
+            mlog("fingerprint mismatch at %08x\n", mlp3_fp[i].addr);
+            return 0;
+        }
+    }
+    if (mlp3_fnv((void *) MLP3_LIST8_ROM,  MLP3_LIST8_PAIRS  * 8 + 4) != MLP3_LIST8_FNV ||
+        mlp3_fnv((void *) MLP3_LIST16_ROM, MLP3_LIST16_PAIRS * 8 + 4) != MLP3_LIST16_FNV ||
+        mlp3_fnv((void *) MLP3_LIST20_ROM, MLP3_LIST20_PAIRS * 8 + 4) != MLP3_LIST20_FNV)
+    {
+        mlog("ROM register lists differ from the captured ones\n");
+        return 0;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* synthetic 14-bit Bayer frame */
+
+#define PAT_BLACK   2048
+#define PAT_WHITE   15000
+#define PAT_LIT     10000
+
+static int pat_value(int stripe, int x, int y, int w)
+{
+    int px = x & 1, py = y & 1;
+    switch (stripe)
+    {
+        case 0: return PAT_BLACK + (int)((int64_t)(PAT_WHITE - PAT_BLACK) * x / w);    /* grey ramp */
+        case 1: return (!py && !px) ? PAT_LIT : PAT_BLACK;                              /* site (0,0) only */
+        case 2: return (py != px) ? PAT_LIT : PAT_BLACK;                                /* sites (0,1), (1,0) */
+        case 3: return (py && px) ? PAT_LIT : PAT_BLACK;                                /* site (1,1) only */
+        case 4: return ((x / 64) & 1) ? 12000 : PAT_BLACK;                              /* 64 px bars */
+        default: return 6000;                                                           /* flat grey */
+    }
+}
+
+static void pack_row(uint8_t *row, int stripe, int y, int w)
+{
+    struct raw_pixblock *p = (struct raw_pixblock *) row;
+    for (int x = 0; x < w; x += 8, p++)
+    {
+        int v[8];
+        for (int i = 0; i < 8; i++) v[i] = pat_value(stripe, x + i, y, w);
+        p->a = v[0];
+        p->b_hi = v[1] >> 12; p->b_lo = v[1] & 0xFFF;
+        p->c_hi = v[2] >> 10; p->c_lo = v[2] & 0x3FF;
+        p->d_hi = v[3] >> 8;  p->d_lo = v[3] & 0xFF;
+        p->e_hi = v[4] >> 6;  p->e_lo = v[4] & 0x3F;
+        p->f_hi = v[5] >> 4;  p->f_lo = v[5] & 0xF;
+        p->g_hi = v[6] >> 2;  p->g_lo = v[6] & 0x3;
+        p->h = v[7];
+    }
+}
+
+/* six horizontal stripes; rows are built once per (stripe, parity) and copied */
+static int fill_pattern(uint8_t *dst, int w, int h, int pitch)
+{
+    uint8_t *tpl = malloc(pitch * 12);
+    if (!tpl) return 0;
+    for (int s = 0; s < 6; s++)
+        for (int par = 0; par < 2; par++)
+            pack_row(tpl + (s * 2 + par) * pitch, s, par, w);
+
+    int stripe_h = (h / 6) & ~1;
+    for (int y = 0; y < h; y++)
+    {
+        int s = MIN(y / stripe_h, 5);
+        memcpy(dst + y * pitch, tpl + (s * 2 + (y & 1)) * pitch, pitch);
+    }
+    free(tpl);
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* register lists */
+
+static uint32_t *list_copy(const uint32_t *src, int pairs)
+{
+    uint32_t *l = malloc(pairs * 8 + 4);
+    if (!l) return NULL;
+    memcpy(l, src, pairs * 8 + 4);
+    l[pairs * 2] = 0xFFFFFFFF;
+    return l;
+}
+
+static int list_set(uint32_t *l, uint32_t reg, uint32_t val)
+{
+    int n = 0;
+    for (int i = 0; l[i] != 0xFFFFFFFF; i += 2)
+    {
+        if (l[i] == reg)
+        {
+            l[i + 1] = val;
+            n++;
+        }
+    }
+    if (!n) mlog("  patch: %08x not in list\n", reg);
+    return n;
+}
+
+#define HL(hi, lo) ((((uint32_t)(hi)) << 16) | ((uint32_t)(lo) & 0xFFFF))
+
+/* scale the captured tiling (288x432 output tiles) to TB_XN+1 strips x TB_YN_IN+1 bands */
+static void patch_test_b(uint32_t *l8, uint32_t *l28, uint32_t *l32)
+{
+    int pitch = TB_PITCH;
+    int out_pitch = TILE_OUT_X * (TB_XN + 1);
+    int out_w = 288 * (TB_XN + 1);
+    int out_h = TILE_OUT_ROWS * (TB_YN_IN + 1);
+
+    list_set(l8, 0xC0F08554, HL(TB_H, TB_W));
+    list_set(l8, 0xC0F08590, HL(TB_YN_IN, TB_XN));
+    list_set(l8, 0xC0F0D010, HL(TB_YN_IN, TB_XN));
+    list_set(l8, 0xC0F0D098, TB_XN);
+    list_set(l8, 0xC0F2E114, HL(TB_YN_IN, TB_XN));
+    list_set(l8, 0xC0F2E610, out_w - 1);
+    list_set(l8, 0xC0F1A00C, HL(out_h - 1, out_w - 1));
+    list_set(l8, 0xC0F04F10, TB_XN);
+
+    /* Rd1 (EDMAC 0x1A) */
+    list_set(l8, 0xC0F26A0C, HL(TB_YN_IN, TB_XN));
+    list_set(l8, 0xC0F26A18, pitch - TILE_IN_XB);
+    list_set(l8, 0xC0F26A1C, STRIP_STEP - TILE_IN_XA - (TILE_IN_ROWS - 1) * pitch);
+    list_set(l8, 0xC0F26A20, pitch - TILE_IN_XA);
+    list_set(l8, 0xC0F26A24, STRIP_STEP - TILE_IN_XA - (TILE_IN_ROWS - 1) * pitch);
+    list_set(l8, 0xC0F26A28, -(TILE_IN_ROWS - TILE_OUT_ROWS - 1) * pitch - TILE_IN_XB - STRIP_STEP * TB_XN);
+
+    /* Wr1 (EDMAC 0x14) */
+    list_set(l8, 0xC0F2640C, HL(TB_YN_OUT, TB_XN));
+    list_set(l8, 0xC0F26418, out_pitch - TILE_OUT_X);
+    list_set(l8, 0xC0F2641C, -(TILE_OUT_ROWS - 1) * out_pitch);
+    list_set(l8, 0xC0F26420, out_pitch - TILE_OUT_X);
+    list_set(l8, 0xC0F26424, -(TILE_OUT_ROWS - 1) * out_pitch);
+
+    /* the later RAM lists rewrite some of these */
+    list_set(l28, 0xC0F2E610, HL(out_h - 1, out_w - 1));
+    list_set(l32, 0xC0F0854C, HL(TB_H / 2, (TB_W + 24) / 2));
+}
+
+/* ------------------------------------------------------------------ */
+
+static void *fod_lock = NULL;
+
+static void log_fod_state(const char *when)
+{
+    uint32_t *s = (uint32_t *) FOD_STATE;
+    mlog("  FOD state %s: flag %08x init %d ids %d,%d,%d cbr[w1] %08x(%08x)\n",
+        when, s[0], s[1], s[2], s[3], s[4], s[13], s[14]);
+}
+
+static void scan_output(const uint32_t *out, uint32_t words, uint32_t *first, uint32_t *last, uint32_t *count)
+{
+    *first = 0xFFFFFFFF; *last = 0; *count = 0;
+    for (uint32_t i = 0; i < words; i++)
+    {
+        if (out[i] != OUT_MARK)
+        {
+            if (*first == 0xFFFFFFFF) *first = i * 4;
+            *last = i * 4 + 3;
+            (*count)++;
+        }
+    }
+}
+
+static int dump_file(const char *name, const void *data, uint32_t size)
+{
+    FILE *f = FIO_CreateFile(name);
+    if (!f) return 0;
+    int r = FIO_WriteFile(f, data, size);
+    FIO_CloseFile(f);
+    return r == (int) size;
+}
+
+/* returns 1 if the job ended within the timeout */
+static int run_job(char tag, uint32_t *args, uint32_t *out, uint32_t out_size, uint32_t wr1_size, const char *dump_name)
+{
+    int (*exec_sync)(void *, uint32_t *) = (void *) FOD_EXEC_SYNC;
+    void (*unreg)(int) = (void *) FOD_UNREG_CBR;
+
+    for (int i = 0; i < 7; i++) unreg(i);
+
+    for (uint32_t i = 0; i < out_size / 4; i++) out[i] = OUT_MARK;
+    sync_caches();
+
+    mlog("%c: Rd1 %08x+%x Rd2 %08x Wr1 %08x (%d bytes expected)\n", tag,
+        args[A_RD1_ADDR], args[A_RD1_OFF], args[A_RD2_ADDR], args[A_WR1_ADDR], wr1_size);
+    log_fod_state("before");
+    mlog("%c: starting (if nothing follows, the camera hung here)\n", tag);
+
+    uint64_t t0 = get_us_clock();
+    int ret = exec_sync(fod_lock, args);
+    uint32_t dt = (uint32_t)(get_us_clock() - t0);
+
+    sync_caches();
+    uint32_t first, last, count;
+    scan_output(out, out_size / 4, &first, &last, &count);
+    mlog("%c: returned %d after %d us; output written %d words, first byte %d, last byte %d\n",
+        tag, ret, dt, count, first == 0xFFFFFFFF ? -1 : (int) first, (int) last);
+    log_fod_state("after");
+
+    int ok = dt < 4900000;
+    if (count)
+    {
+        mlog("%c: first words %08x %08x %08x %08x %08x %08x %08x %08x\n", tag,
+            out[first / 4], out[first / 4 + 1], out[first / 4 + 2], out[first / 4 + 3],
+            out[first / 4 + 4], out[first / 4 + 5], out[first / 4 + 6], out[first / 4 + 7]);
+        snprintf(mlp3_status_buf, sizeof(mlp3_status_buf), "%c: saving %s...", tag, dump_name);
+        mlp3_status = mlp3_status_buf;
+        int dumped = dump_file(dump_name, out, MIN(out_size, wr1_size + 65536));
+        mlog("%c: %s %s\n", tag, dump_name, dumped ? "saved" : "write FAILED");
+    }
+    return ok;
+}
+
+static void build_common_args(uint32_t *args, uint32_t *rd2)
+{
+    memcpy(args, mlp3_args, sizeof(mlp3_args));
+    args[A_LIST12]   = (uint32_t) mlp3_list12;
+    args[A_LIST16]   = MLP3_LIST16_ROM;
+    args[A_LIST20]   = MLP3_LIST20_ROM;
+    args[A_LIST24]   = (uint32_t) mlp3_list24;
+    args[A_LIST28]   = (uint32_t) mlp3_list28;
+    args[A_LIST32]   = (uint32_t) mlp3_list32;
+    args[A_PPR]      = (uint32_t) mlp3_tab_ppr;
+    args[A_OBINTEG]  = (uint32_t) mlp3_tab_obinteg;
+    args[A_C0F21000] = (uint32_t) mlp3_tab_c0f21000;
+    args[A_LUCKY]    = 0;
+    args[A_LUCKY_EN] = 0;
+    args[A_RD2_ADDR] = (uint32_t) UNCACHEABLE(rd2);
+    args[A_RD2_OFF]  = 0;
+    args[A_WR1_OFF]  = 0;
+}
+
+static void test_a(uint32_t *args, uint32_t *rd2)
+{
+    uint32_t in_size  = PH_PITCH * PH_H + 0x100;
+    uint32_t wr1_size = TILE_OUT_X * 18 * TILE_OUT_ROWS * 4;
+    uint8_t *in = srm_malloc(in_size);
+    uint32_t *out = srm_malloc(wr1_size + 65536);
+    if (!in || !out)
+    {
+        mlog("A: skipped, no SRM memory (in %x out %x)\n", in, out);
+        if (in) srm_free(in);
+        if (out) srm_free(out);
+        return;
+    }
+    mlog("A: SRM in %08x out %08x\n", in, out);
+    mlp3_status = "A: drawing test frame...";
+    if (!fill_pattern(UNCACHEABLE(in), PH_W, PH_H, PH_PITCH))
+    {
+        mlog("A: skipped, no memory for pattern rows\n");
+        goto end;
+    }
+
+    build_common_args(args, rd2);
+    args[A_LIST8]    = MLP3_LIST8_ROM;          /* exactly as captured */
+    args[A_RD1_ADDR] = (uint32_t) UNCACHEABLE(in);
+    args[A_RD1_OFF]  = PH_RD1_OFF;
+    args[A_WR1_ADDR] = (uint32_t) UNCACHEABLE(out);
+
+    /* Rd1 spans a little past the frame (Canon's buffer did too); reads only */
+    mlog("A: Rd1 reads up to byte %d, buffer %d\n", PH_RD1_SPAN, in_size);
+
+    mlp3_status = "A: engine running...";
+    run_job('A', args, UNCACHEABLE(out), wr1_size + 65536, wr1_size, "ML/LOGS/MLP3A.YUV");
+
+end:
+    srm_free(out);
+    srm_free(in);
+}
+
+static void test_b(uint32_t *args, uint32_t *rd2)
+{
+    uint32_t in_size  = TB_PITCH * TB_H;
+    uint32_t wr1_size = TILE_OUT_X * (TB_XN + 1) * TILE_OUT_ROWS * (TB_YN_OUT + 1);
+    uint32_t out_size = wr1_size * 2 + 65536;
+    uint8_t *in = fio_malloc(in_size);
+    uint32_t *out = fio_malloc(out_size);
+    uint32_t *l8  = list_copy((const uint32_t *) MLP3_LIST8_ROM, MLP3_LIST8_PAIRS);
+    uint32_t *l28 = list_copy(mlp3_list28, (COUNT(mlp3_list28) - 1) / 2);
+    uint32_t *l32 = list_copy(mlp3_list32, (COUNT(mlp3_list32) - 1) / 2);
+    if (!in || !out || !l8 || !l28 || !l32)
+    {
+        mlog("B: skipped, no memory\n");
+        goto end;
+    }
+    mlp3_status = "B: drawing test frame...";
+    if (!fill_pattern(UNCACHEABLE(in), TB_W, TB_H, TB_PITCH))
+    {
+        mlog("B: skipped, no memory for pattern rows\n");
+        goto end;
+    }
+
+    patch_test_b(l8, l28, l32);
+
+    build_common_args(args, rd2);
+    args[A_LIST8]    = (uint32_t) l8;
+    args[A_LIST28]   = (uint32_t) l28;
+    args[A_LIST32]   = (uint32_t) l32;
+    args[A_RD1_ADDR] = (uint32_t) UNCACHEABLE(in);
+    args[A_RD1_OFF]  = 53 * TB_PITCH + 84;
+    args[A_WR1_ADDR] = (uint32_t) UNCACHEABLE(out);
+
+    mlp3_status = "B: engine running...";
+    run_job('B', args, UNCACHEABLE(out), out_size, wr1_size, "ML/LOGS/MLP3B.YUV");
+
+end:
+    if (l32) free(l32);
+    if (l28) free(l28);
+    if (l8)  free(l8);
+    if (out) fio_free(out);
+    if (in)  fio_free(in);
+}
+
+static void mlp3_task()
+{
+    mlp3_busy = 1;
+    FIO_RemoveFile("ML/LOGS/MLP3.LOG");
+    mlog("MLP3 develop test, EOS M 2.0.2. play mode %d, lv %d\n", is_play_mode(), lv);
+
+    uint32_t *args = malloc(MLP3_ARGS_WORDS * 4);
+    uint32_t *rd2 = fio_malloc(RD2_SIZE);
+    if (!args || !rd2)
+    {
+        mlog("no memory\n");
+        mlp3_status = "No memory";
+        goto end;
+    }
+    memset(UNCACHEABLE(rd2), 0, RD2_SIZE);
+
+    /* what the photo's Rd2 buffer holds now (for reference only) */
+    uint32_t *old_rd2 = (uint32_t *) 0x41084504;
+    mlog("photo Rd2 area now: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+        old_rd2[0], old_rd2[1], old_rd2[2], old_rd2[3], old_rd2[4], old_rd2[5], old_rd2[6], old_rd2[7]);
+
+    int was_init = MEM(FOD_STATE + 4);
+    if (MEM(FOD_STATE) != 0)
+    {
+        mlog("a FourIn3Out job seems to be running (flag %08x); not starting\n", MEM(FOD_STATE));
+        mlp3_status = "Engine busy, try again";
+        goto end;
+    }
+    if (!was_init)
+    {
+        ((void (*)(void)) FOD_INIT)();
+        mlog("FOD path initialized by MLP3\n");
+    }
+
+    if (!fod_lock)
+    {
+        fod_lock = CreateResLockEntry((uint32_t *) mlp3_args[0], mlp3_args[1]);
+        mlog("reslock %08x (%d keys from %08x)\n", fod_lock, mlp3_args[1], mlp3_args[0]);
+    }
+    if (!fod_lock)
+    {
+        mlp3_status = "CreateResLockEntry failed";
+        goto term;
+    }
+
+    test_a(args, rd2);
+    test_b(args, rd2);
+
+    snprintf(mlp3_status_buf, sizeof(mlp3_status_buf), "Done, see ML/LOGS/MLP3.LOG");
+    mlp3_status = mlp3_status_buf;
+    mlog("done\n");
+    beep();
+
+term:
+    if (!was_init)
+    {
+        ((void (*)(void)) FOD_TERM)();
+    }
+end:
+    if (rd2) fio_free(rd2);
+    if (args) free(args);
+    mlp3_busy = 0;
+}
+
+static MENU_SELECT_FUNC(mlp3_run)
+{
+    if (mlp3_busy) return;
+    if (!is_camera("EOSM", "2.0.2"))
+    {
+        mlp3_status = "EOS M 2.0.2 only";
+        return;
+    }
+    if (lv)
+    {
+        mlp3_status = "Run it from playback mode";
+        return;
+    }
+    if (!mlp3_checks_ok())
+    {
+        mlp3_status = "ROM check failed (see MLP3.LOG)";
+        return;
+    }
+    mlp3_status = "Starting...";
+    task_create("mlp3_test", 0x1e, 0x4000, mlp3_task, 0);
+}
+
+static MENU_UPDATE_FUNC(mlp3_update)
+{
+    MENU_SET_VALUE("%s", mlp3_status);
+}
+
+static struct menu_entry mlp3_menu[] =
+{
+    {
+        .name       = "MLP3 develop test",
+        .select     = mlp3_run,
+        .update     = mlp3_update,
+        .icon_type  = IT_ACTION,
+        .help       = "Playback mode only. Runs Canon's photo develop on a test frame (2 runs).",
+        .help2      = "Results in ML/LOGS/MLP3.LOG, MLP3A.YUV, MLP3B.YUV. Takes up to ~20 s.",
+    },
+};
+
+void mlp3_add_menu()
+{
+    menu_add("Debug", mlp3_menu, COUNT(mlp3_menu));
+}

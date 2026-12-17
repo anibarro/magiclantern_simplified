@@ -145,6 +145,45 @@ Camera test:
 3. Debug > MLP2 develop probe > SET (status: Armed). Take one photo within 60 s.
 4. Wait for the beep / status "Saved". Send `ML/LOGS/MLP2.LOG` and `MLP2.BIN`.
 
+### MLP2 results (photo, RAW)
+
+A RAW photo runs two identical FourIn3Out jobs from `Mem1ToYuv` (args at
+0x701B8), then five JPEG (TwoInTwoOut) jobs. Argument block (word offsets):
++0 reslock key list (ROM FF92DA38, 23 keys), +8..+32 engio lists (+8 ROM
+FF92DA94 158 pairs with the whole geometry, +16 start / +20 stop in ROM, the
+rest in RAM), +36 PPR table (512 B, written to C0F08D1C), +40 obinteg (392 B
+to C0F0E000), +44 2016 B to C0F21000, +48/+52 "lucky" table and enable (0),
+then 24-byte channel blocks: RD1 (+56: ch 0x1A, start flags 4, flags
+0x60000000, connection 0, address, offset), RD2 (+80: ch 0x1B, connection
+0x21, 512x192 bytes), WR1 (+152: ch 0x14, flags 0x20000001, connection 0x11).
+
+The EDMAC sizes come from list +8 (it writes the channel registers at
+C0F26A0C.. for 0x1A, C0F26B0C.. for 0x1B, C0F2640C.. for 0x14): the
+5232x3482 raw is read as 18 strips x 8 bands of 360x458 px tiles (288x432
+plus overlap), starting 53 rows and 48 px in; WR1 writes 18 x 4 tiles of
+576 bytes x 432 rows (17.9 MB, i.e. one byte per output pixel of 5184x3456;
+the exact layout is what MLP3 checks).
+
+FF42D2DC is Canon's synchronous helper: lock resources, configure, start,
+wait for the Write1 event flag (5 s timeout), stop, unlock.
+
+### MLP3 develop test (in mlpprobe.mo, Debug > MLP3 develop test)
+
+Playback mode only. Runs FF42D2DC twice on a synthetic 14-bit Bayer frame
+(six stripes: grey ramp, each CFA site alone, 64 px bars, flat grey):
+
+- A: the captured job unchanged, 5232x3482 input in an SRM buffer (skipped if
+  SRM memory is not available).
+- B: the same tiles, fewer of them: 1280x960 input, 4 strips x 2 bands, the
+  count/offset registers patched (`patch_test_b`), output 1152 px wide.
+
+RD2 gets a zeroed buffer. Lists in RAM and tables come from
+`mlp3_recipe.h`, generated from MLP2.BIN by
+`research/mlv_play-rom/mlp2_extract.py`; ROM lists are used in place after
+an FNV check. Every log line reopens `ML/LOGS/MLP3.LOG`, so it survives a
+hang. Output: `MLP3A.YUV`, `MLP3B.YUV` (output buffers, pre-filled with
+0xA5).
+
 ## Provenance
 
 MLP code and documentation were generated with Anthropic Claude (see
