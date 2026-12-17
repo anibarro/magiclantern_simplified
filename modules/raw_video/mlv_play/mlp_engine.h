@@ -102,6 +102,10 @@ struct mlpe_state
 };
 
 static struct mlpe_state mlpe;
+/* MLP5b: the LJ92 decoder (reader task) and the engine job (render task) use the same
+ * C0F37xxx block (our data path writes); running both at once made the job time out */
+static struct semaphore *mlp_hw_sem = NULL;
+static int mlpe_timeouts = 0;      /* consecutive */
 static uint16_t *mlpe_lut = NULL;
 static int mlpe_lut_black = -1, mlpe_lut_white = -1;
 
@@ -218,7 +222,9 @@ static void mlpe_shutdown(void)
     if (mlpe.rd2) { fio_free(mlpe.rd2); mlpe.rd2 = NULL; }
     if (mlpe_lut) { free(mlpe_lut); mlpe_lut = NULL; mlpe_lut_black = mlpe_lut_white = -1; }
     /* the lock entry is kept by Canon's resource manager; nothing to free here */
-    if (mlpe.ok > 0) mlpe.ok = 0;
+    /* MLP5b: also after a failure, so one bad clip does not turn the engine off for the next ones */
+    mlpe.ok = 0;
+    mlpe_timeouts = 0;
 }
 
 /* tiling for a clip of w x h; returns 0 if it does not fit.
@@ -427,10 +433,15 @@ static int mlpe_run_job(void)
     {
         return 0;   /* a Canon job is running */
     }
+    if (mlp_hw_sem && take_semaphore(mlp_hw_sem, 500) != 0)
+    {
+        return 0;
+    }
     for (int i = 0; i < 7; i++) unreg(i);
 
     if (lock(mlpe.lock) & 1)
     {
+        if (mlp_hw_sem) give_semaphore(mlp_hw_sem);
         return 0;
     }
     configure(mlpe.args);
@@ -463,6 +474,7 @@ static int mlpe_run_job(void)
     stop(mlpe.args);
     engio_write(old_path);
     release(mlpe.lock);
+    if (mlp_hw_sem) give_semaphore(mlp_hw_sem);
     return done;
 }
 
@@ -511,10 +523,15 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
             mlpe.bad_direct |= 1 << direct;
             mlpe_free_geometry();
         }
-        else
+        else if (++mlpe_timeouts >= 3)
         {
+            /* three in a row: give up for this clip (tried again on the next one) */
             mlpe_disable("engine job timed out");
         }
+    }
+    else
+    {
+        mlpe_timeouts = 0;
     }
     return ok;
 }

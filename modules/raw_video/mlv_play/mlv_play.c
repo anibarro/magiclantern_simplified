@@ -133,6 +133,9 @@ static void mlp_stats_reset()
     mlp_stats.start_us = get_us_clock();
     mlpr.n = mlpr.errors = mlpr.busy = 0;
     mlpr.us = 0; mlpr.us_max = 0;
+    /* MLP5b: after a failure, try the engine and the resizer again on the next clip / pass */
+    if (mlpe.ok < 0) { mlpe.ok = 0; mlpe_timeouts = 0; }
+    if (mlpr.ok < 0) mlpr.ok = 0;
 }
 
 static uint32_t mlp_us_since(uint64_t t0)
@@ -2581,11 +2584,14 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                     output_bpp = 14;
                 }
                 uint64_t mlp_t_dec = get_us_clock();
+                /* MLP5b: not while the engine job runs (shared C0F37xxx block) */
+                int hw_locked = mlp_hw_sem && take_semaphore(mlp_hw_sem, 1000) == 0;
                 int r = lossless_decompress_raw(
                     mlv_play_decomp_suite, buffer->frameBufferAligned,
                     rawi_block.xRes, rawi_block.yRes, 
                     output_bpp
                 );
+                if (hw_locked) give_semaphore(mlp_hw_sem);
                 uint32_t mlp_dt_dec = mlp_us_since(mlp_t_dec);
                 mlp_stats.last_decode = mlp_dt_dec;
                 mlp_stats.decode_us += mlp_dt_dec;
@@ -3482,6 +3488,7 @@ static unsigned int mlv_play_init()
     fileman_register_type("MLV", "MLV Video", mlv_play_filehandler);
     
     mlv_play_sem = create_named_semaphore("mlv_play_running", SEM_CREATE_UNLOCKED);
+    mlp_hw_sem = create_named_semaphore("mlp_hw", SEM_CREATE_UNLOCKED);
     
     return 0;
 }

@@ -187,7 +187,7 @@ static void mlpr_shutdown(void)
             mlpr.pending = 0;
         }
     }
-    if (mlpr.ok > 0) mlpr.ok = 0;
+    mlpr.ok = 0;      /* retried on the next clip, also after a failure */
 }
 
 #endif
