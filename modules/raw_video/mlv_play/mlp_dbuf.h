@@ -16,10 +16,19 @@
  *        A rejected parameter calls the callback at once without storing the
  *        address, so the address is compared after the callback.
  *
+ * MLP10: SetImageVramParameter only stores the parameters. ImagePlayer then
+ * calls EnableImagePhysicalScreenParameter (FF12FD4C, sync), which posts
+ * event 27; its handler FF12B0D0 writes the display registers (C0F14000
+ * block) and stores the callback at 0x3E650+0x80, which the vsync handler
+ * calls once the hardware uses the new buffer. MLP7 never posted event 27,
+ * so the flip only happened when Canon enabled the screen for its own reasons
+ * (callback after more than 200 ms, "display refused"). Here the async form
+ * AsyncEnableImagePhysicalScreenParameter FF12FD80(cbr, arg) is used: it
+ * returns 13 ("skip") while the display state machine is busy, then we retry.
+ *
  * The buffer that is not on screen is written only after the previous flip
- * has been confirmed, so the display never reads a half written frame.
- * FF12FD4C (which ImagePlayer calls next) waits for the display forever and
- * is not used.
+ * has been confirmed (enable callback at vsync), so the display never reads a
+ * half written frame and there is no tearing.
  *
  * Generated with Anthropic Claude (see LLM_POLICY.md). GPL-2.0-or-later.
  */
@@ -29,11 +38,13 @@
 
 #define MLPD_DISP_ADDR  (*(volatile uint32_t *)(0x3E650 + 0x118))
 #define MLPD_SET_VRAM   0xFF12FC54
+#define MLPD_ENABLE     0xFF12FD80      /* AsyncEnableImagePhysicalScreenParameter */
 
 static const struct { uint32_t addr, instr, fnv; } mlpd_fp[] = {
     { MLPD_SET_VRAM, 0xE92D4030, 0x5486EC60 },
     { 0xFF12FA5C,    0xE92D4FF8, 0x7F59FFAC },   /* posts event 26 */
     { 0xFF128888,    0xE92D43F0, 0x154A17FB },   /* event 26 handler */
+    { MLPD_ENABLE,   0xE92D40F8, 0xF035FF34 },   /* posts event 27 */
 };
 
 struct mlpd_state
@@ -53,13 +64,20 @@ struct mlpd_state
     /* stats */
     uint32_t flips, waits, timeouts, rejects;
     uint32_t wait_us_max;
+    uint32_t enable_retries, enable_fails, flip_cbrs;
 };
 
 static struct mlpd_state mlpd;
 
+/* called from the vsync handler once the display uses the new buffer */
 static void mlpd_cbr(int arg)
 {
     give_semaphore(mlpd.sem);
+}
+
+static void mlpd_flip_cbr(int arg)
+{
+    mlpd.flip_cbrs++;
 }
 
 static void mlpd_disable(const char *why)
@@ -71,9 +89,21 @@ static void mlpd_disable(const char *why)
 static int mlpd_set(uint32_t addr)
 {
     int (*set)(uint32_t, int, int, int, int, void (*)(int), int) = (void *) MLPD_SET_VRAM;
-    set(addr, 0, 0, mlpd.w, mlpd.h, mlpd_cbr, 0);
-    mlpd.pending = 1;
-    return 1;
+    int (*enable)(void (*)(int), int) = (void *) MLPD_ENABLE;
+    set(addr, 0, 0, mlpd.w, mlpd.h, mlpd_flip_cbr, 0);
+    /* apply it at the next vsync */
+    for (int i = 0; i < 25; i++)
+    {
+        if (enable(mlpd_cbr, 0) == 0)
+        {
+            mlpd.pending = 1;
+            return 1;
+        }
+        mlpd.enable_retries++;
+        msleep(2);
+    }
+    mlpd.enable_fails++;
+    return 0;
 }
 
 /* wait for the last flip; 0 on timeout (display stuck or the call ignored) */
@@ -149,7 +179,11 @@ static int mlpd_flip(void)
 {
     int b = mlpd.cur ^ 1;
     uint32_t addr = (uint32_t) UNCACHEABLE(mlpd.buf[b]);
-    mlpd_set(addr);
+    if (!mlpd_set(addr) && !mlpd.flips)
+    {
+        mlpd_disable("display busy");
+        return 0;
+    }
     mlpd.active = 1;
     if (!mlpd.flips)
     {

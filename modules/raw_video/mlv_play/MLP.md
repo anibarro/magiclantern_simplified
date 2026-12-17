@@ -239,3 +239,14 @@ first VIDF of each clip developed on the engine and scaled by the resizer into a
 224x128 thumbnail (max 27 cached), length/size from the MLVI header of every chunk;
 the render task parks while the grid owns the engine and screen. `play.fullscreen`
 (default on) fits the picture to 720x480. Log line "MLP8 ui".
+
+## MLP10: double buffer that actually flips
+
+MLP7 only called SetImageVramParameter (FF12FC54, event 26), which stores the
+new address. The display switches when EnableImagePhysicalScreenParameter posts
+event 27 (sync FF12FD4C, async FF12FD80(cbr, arg) which returns 13 while the
+display state machine is busy). Its handler FF12B0D0 programs the C0F14000
+block and stores the callback at 0x3E650+0x80, which the vsync handler calls.
+ImagePlayer (FF400494) does exactly this pair. MLP10 posts both and waits for
+the vsync callback before drawing into the other buffer. Config `play.dbuf3`
+(default on); log line "MLP10 double buffer".

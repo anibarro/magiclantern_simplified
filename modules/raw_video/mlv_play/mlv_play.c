@@ -99,7 +99,7 @@ static CONFIG_INT("play.engine", mlv_play_engine, 1);
 static CONFIG_INT("play.hw_resize", mlv_play_hw_resize, 1);
 /* MLP7: double buffered LCD. MLP8d: off: the display takes our buffer too late for the
  * callback check, so the first session showed our empty buffer (black video) */
-static CONFIG_INT("play.dbuf2", mlv_play_dbuf, 0);
+static CONFIG_INT("play.dbuf3", mlv_play_dbuf, 1);   /* MLP10: on by default (falls back by itself) */
 
 /* MLP timing, all in microseconds; written by the reader and the render task */
 struct mlp_stats
@@ -262,10 +262,11 @@ static void mlp_stats_log(char *filename)
             mlpr.sw, mlpr.sh, mlpr.dw, mlpr.dh);
         FIO_WriteFile(f, line, MIN(len, (int) sizeof(line) - 1));
         len = snprintf(line, sizeof(line),
-            "  MLP7 double buffer: %s%s | %d flips, %d waits (max %d.%d ms), %d timeouts, %d refused | Canon buffer %x\n",
+            "  MLP10 double buffer: %s%s | %d flips (%d flip cbrs), %d waits (max %d.%d ms), %d timeouts, %d refused, enable retries %d fails %d | Canon buffer %x\n",
             !mlv_play_dbuf ? "off" : mlpd.ok < 0 ? "OFF: " : mlpd.flips ? "on" : "not used",
             mlpd.ok < 0 ? mlpd.why : "",
-            mlpd.flips, mlpd.waits, mlpd.wait_us_max / 1000, (mlpd.wait_us_max / 100) % 10, mlpd.timeouts, mlpd.rejects, mlpd.orig);
+            mlpd.flips, mlpd.flip_cbrs, mlpd.waits, mlpd.wait_us_max / 1000, (mlpd.wait_us_max / 100) % 10, mlpd.timeouts, mlpd.rejects,
+            mlpd.enable_retries, mlpd.enable_fails, mlpd.orig);
         FIO_WriteFile(f, line, MIN(len, (int) sizeof(line) - 1));
         len = mlpu_log_line(line, sizeof(line));
         FIO_WriteFile(f, line, MIN(len, (int) sizeof(line) - 1));
