@@ -1995,6 +1995,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
 
     void *mlv_play_decomp_buf = NULL;
     struct memSuite *mlv_play_decomp_suite = NULL;
+    int mlp_force_p14 = 0;
 
     /* read footer information and update global variables, will seek automatically */
     if(chunk_count < 1 || !mlv_play_is_mlv(chunk_files[0]))
@@ -2217,7 +2218,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
 
             /* LJ92: Canon's decoder may write 16 bits per pixel (MLP hw16), so make room for that */
             uint32_t alloc_size = frame_size * 16 / 14;
-            if (main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)
+            if ((main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) && !mlp_force_p14)
             {
                 alloc_size = MAX(alloc_size, (uint32_t) rawi_block.xRes * rawi_block.yRes * 2);
             }
@@ -2234,12 +2235,21 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 buffer->frameSize = frame_size;
                 buffer->allocSize = alloc_size;
                 buffer->frameBuffer = fio_malloc(alloc_size + 0x1000);
+
+                /* MLP: not enough memory for 16-bit decoder output? use the old size and 14-bit output for this file */
+                if (!buffer->frameBuffer && alloc_size > frame_size * 16 / 14)
+                {
+                    alloc_size = frame_size * 16 / 14;
+                    buffer->allocSize = alloc_size;
+                    buffer->frameBuffer = fio_malloc(alloc_size + 0x1000);
+                    mlp_force_p14 = 1;
+                }
                 buffer->frameBufferAligned = (void *) (((uint32_t)buffer->frameBuffer + 0x1000) & ~0xFFF);
             }
 
             if(!buffer->frameBuffer)
             {
-                bmp_printf(FONT_MED, 30, 400, "allocation failed");
+                bmp_printf(FONT_MED, 30, 400, "allocation failed (%d KB)", (alloc_size + 0x1000) / 1024);
                 beep();
                 msleep(1000);
                 break;
@@ -2323,7 +2333,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             if(main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)
             {
                 /* hw16: the decoder unpacks to 16 bits per pixel in hardware, the renderer reads plain words */
-                int output_bpp = (raw_twk_available() || mlv_play_hw16) ? 16 : 14;
+                int output_bpp = (raw_twk_available() || (mlv_play_hw16 && !mlp_force_p14)) ? 16 : 14;
                 uint64_t mlp_t_dec = get_us_clock();
                 int r = lossless_decompress_raw(
                     mlv_play_decomp_suite, buffer->frameBufferAligned,

@@ -80,7 +80,7 @@ static volatile int busy = 0;
 static uint64_t t_arm = 0;
 static volatile uint32_t n_args = 0, n_start = 0, n_done = 0, n_engio = 0;
 static volatile uint32_t t_last_fod = 0;
-static int hooked[4] = {0};
+static int hooked[2] = {0};
 static const char *status = "Idle";
 static char status_buf[64];
 
@@ -306,14 +306,21 @@ static void hook_engio(uint32_t *regs, uint32_t *stack, uint32_t pc)
     n_engio++;
 }
 
-static const uint32_t hook_addr[4] = { FOD_GET_RES, FOD_START, FOD_WR1_DONE, ENGIO_WRITE };
-static const patch_hook_function_cbr hook_fn[4] = { hook_get_res, hook_start, hook_wr1_done, hook_engio };
-static const char *hook_desc[4] = { "MLP2: FOD GetPathResources", "MLP2: FOD Start", "MLP2: FOD Write1 done", "MLP2: engio_write" };
+/*
+ * MLP2b: only the two task-context entry points are hooked. The first build also
+ * hooked _engio_write and the Write1 completion (both run in interrupts); the camera
+ * hung BUSY during the capture, so those stay off until the cause is known.
+ */
+#define N_HOOKS 2
+static const uint32_t hook_addr[N_HOOKS] = { FOD_GET_RES, FOD_START };
+static const patch_hook_function_cbr hook_fn[N_HOOKS] = { hook_get_res, hook_start };
+static const char *hook_desc[N_HOOKS] = { "MLP2: FOD GetPathResources", "MLP2: FOD Start" };
+static const uint32_t hook_instr[N_HOOKS] = { 0xE92D407C, 0xE92D4070 };
 
 static void unhook_all()
 {
     armed = 0;
-    for (int i = 3; i >= 0; i--)
+    for (int i = N_HOOKS - 1; i >= 0; i--)
     {
         if (hooked[i])
         {
@@ -376,7 +383,7 @@ static void write_output()
     log_f = FIO_CreateFile("ML/LOGS/MLP2.LOG");
     if (!log_f) return;
 
-    plog("MLP2 develop probe, EOS M 2.0.2\n");
+    plog("MLP2b develop probe, EOS M 2.0.2 (hooks: GetPathResources, Start)\n");
     plog("records: args %d start %d done %d engio %d, bytes %d, dropped %d\n",
         n_args, n_start, n_done, n_engio, used, dropped);
 
@@ -513,9 +520,9 @@ static MENU_SELECT_FUNC(probe_arm)
     t_last_fod = 0;
     t_arm = get_us_clock();
 
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < N_HOOKS; i++)
     {
-        if (patch_hook_function(hook_addr[i], rom_fp[i == 3 ? 4 : i].instr, hook_fn[i], hook_desc[i]))
+        if (patch_hook_function(hook_addr[i], hook_instr[i], hook_fn[i], hook_desc[i]))
         {
             unhook_all();
             free(buf);
