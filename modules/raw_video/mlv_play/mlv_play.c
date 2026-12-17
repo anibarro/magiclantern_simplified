@@ -49,6 +49,8 @@
 #include "../../silent/lossless.h"
 #include "console.h"
 #include "mlp_render.h"
+#include <fio-ml.h>
+#include "mlp_engine.h"
 
 /* uncomment for live debug messages */
 //~ #define trace_write(trace, fmt, ...) { printf(fmt, ## __VA_ARGS__); printf("\n"); msleep(500); }
@@ -90,6 +92,8 @@ static CONFIG_INT("play.exact_fps", mlv_play_exact_fps, 0);
 static CONFIG_INT("play.hw16", mlv_play_hw16, 1);
 /* MLP: per-stage timing on screen and in ML/LOGS/MLP.LOG */
 static CONFIG_INT("play.stats", mlv_play_stats, 1);
+/* MLP4: develop on Canon's image engine (EOS M 2.0.2), CPU renderer otherwise */
+static CONFIG_INT("play.engine", mlv_play_engine, 1);
 
 /* MLP timing, all in microseconds; written by the reader and the render task */
 struct mlp_stats
@@ -110,11 +114,14 @@ struct mlp_stats
     uint64_t start_us;
     uint64_t last_shown_us;
     int xres, yres, bpp, lj92, out_bpp, renderer;
+    uint64_t eng_pack_us, eng_job_us, eng_blit_us;
+    uint32_t eng_n, eng_job_max;
 };
 static struct mlp_stats mlp_stats;
 
 #define MLP_RENDERER_MLP 1
 #define MLP_RENDERER_TWK 2
+#define MLP_RENDERER_ENGINE 4
 
 static void mlp_stats_reset()
 {
@@ -177,7 +184,7 @@ static void mlp_stats_log(char *filename)
     uint32_t fps10 = mlp_fps10();
     uint32_t n = mlp_stats.frames_read;
     int len = snprintf(line, sizeof(line),
-        "MLP1 %s %dx%d %dbpp%s out%d ren%d q%d exact%d | read %d fr %d.%d ms avg %d max %d kB/fr | dec %d.%d ms avg %d max"
+        "MLP4 %s %dx%d %dbpp%s out%d ren%d q%d exact%d | read %d fr %d.%d ms avg %d max %d kB/fr | dec %d.%d ms avg %d max"
         " | wait %d.%d ms avg | shown %d fr render %d.%d ms avg %d max | %d.%d fps\n",
         filename, mlp_stats.xres, mlp_stats.yres, mlp_stats.bpp, mlp_stats.lj92 ? " LJ92" : "",
         mlp_stats.out_bpp, mlp_stats.renderer, mlv_play_quality, mlv_play_exact_fps,
@@ -193,6 +200,21 @@ static void mlp_stats_log(char *filename)
         fps10 / 10, fps10 % 10
     );
     FIO_WriteFile(f, line, MIN(len, (int) sizeof(line) - 1));
+
+    if (mlv_play_engine)
+    {
+        uint32_t en = mlp_stats.eng_n;
+        len = snprintf(line, sizeof(line),
+            "  MLP4 engine: %s%s, rd2 %s, %d strips x %d bands, in %dx%d, out %dx%d | %d fr: pack %d.%d ms, job %d.%d ms avg %d max, blit %d.%d ms\n",
+            mlpe.ok > 0 ? "on" : mlpe.ok < 0 ? "OFF: " : "not started", mlpe.ok < 0 ? mlpe.why : "",
+            mlpe.rd2_from_file ? "PH_RD2.BIN" : "zeros",
+            mlpe.strips, mlpe.bands, mlpe.in_w, mlpe.in_h, mlpe.out_w, mlpe.out_h, en,
+            mlp_avg_ms10(mlp_stats.eng_pack_us, en) / 10, mlp_avg_ms10(mlp_stats.eng_pack_us, en) % 10,
+            mlp_avg_ms10(mlp_stats.eng_job_us, en) / 10, mlp_avg_ms10(mlp_stats.eng_job_us, en) % 10,
+            mlp_stats.eng_job_max / 1000,
+            mlp_avg_ms10(mlp_stats.eng_blit_us, en) / 10, mlp_avg_ms10(mlp_stats.eng_blit_us, en) % 10);
+        FIO_WriteFile(f, line, MIN(len, (int) sizeof(line) - 1));
+    }
     FIO_CloseFile(f);
 }
 
@@ -596,14 +618,22 @@ static void mlv_play_osd_quality(char *msg, uint32_t msg_len, uint32_t selected)
      * then color14 / fast14 with the old 14-bit packed output (LJ92 clips only) */
     if(selected)
     {
-        int state = MOD(mlv_play_quality + (mlv_play_hw16 ? 0 : 2) + 1, 4);
+        /* MLP4: engine -> color -> fast -> color14 -> fast14 -> engine */
+        int cur = mlv_play_engine ? 0 : 1 + mlv_play_quality + (mlv_play_hw16 ? 0 : 2);
+        int next = (cur + 1) % 5;
+        mlv_play_engine = (next == 0);
+        if (mlv_play_engine && mlpe.ok < 0) mlpe.ok = 0;    /* try again */
+        int state = next ? next - 1 : 0;
         mlv_play_quality = state & 1;
         mlv_play_hw16 = (state & 2) ? 0 : 1;
     }
     
     if(msg)
     {
-        snprintf(msg, msg_len, "%s%s", mlv_play_quality?"fast":"color", mlv_play_hw16?"":"14");
+        if (mlv_play_engine)
+            snprintf(msg, msg_len, "%s", mlpe.ok < 0 ? "engine(off)" : "engine");
+        else
+            snprintf(msg, msg_len, "%s%s", mlv_play_quality?"fast":"color", mlv_play_hw16?"":"14");
     }
 }
 
@@ -1692,6 +1722,53 @@ static int mlp_render(frame_buf_t *buffer)
     return 1;
 }
 
+/* MLP4: engine output (UYVY, signed chroma like the LCD) -> LCD buffer, nearest neighbour */
+static int mlpe_blit(frame_buf_t *buffer)
+{
+    struct vram_info *vram = get_yuv422_vram();
+    if (!vram || !vram->vram || vram->width < 2 || vram->height < 1)
+    {
+        return 0;
+    }
+    int width = vram->width;
+    int height = vram->height;
+    int pitch = vram->pitch;
+    int words = width / 2;
+    int y1 = COERCE(BM2LV_Y(os.y0), 0, height);
+    int y2 = COERCE(BM2LV_Y(os.y_max), 0, height);
+
+    static int16_t col[1024];
+    if (words > (int) COUNT(col)) words = COUNT(col);
+    int out_words = mlpe.out_w / 2;
+    for (int k = 0; k < words; k++)
+    {
+        int x = LV2RAW_X(2 * k) / 2;
+        col[k] = (x >= 0 && x < out_words && 2 * x < buffer->xRes) ? x : -1;
+    }
+
+    const uint32_t *src = CACHEABLE(mlpe.out);
+    int src_pitch_words = mlpe.out_pitch / 4;
+    sync_caches();      /* the engine wrote by DMA */
+    for (int y = y1; y < y2; y++)
+    {
+        uint32_t *d = (uint32_t *)(vram->vram + y * pitch);
+        int yr = LV2RAW_Y(y);
+        if (yr < 0 || yr >= buffer->yRes || yr >= mlpe.out_h)
+        {
+            memset(d, 0, words * 4);
+            continue;
+        }
+        const uint32_t *s = src + yr * src_pitch_words;
+        for (int k = 0; k < words; k++)
+        {
+            int x = col[k];
+            d[k] = (x >= 0) ? s[x] : 0;
+        }
+    }
+    sync_caches();
+    return 1;
+}
+
 static void mlv_play_render_frame(frame_buf_t *buffer, int count)
 {
     raw_info.buffer = buffer->frameBufferAligned;
@@ -1712,7 +1789,29 @@ static void mlv_play_render_frame(frame_buf_t *buffer, int count)
     }
     else
     {
-        if (mlp_render(buffer))
+        int engine_done = 0;
+        if (mlv_play_engine && mlpe.ok >= 0 && (buffer->bitDepth == 16 || buffer->bitDepth == 14))
+        {
+            if (mlpe_develop(buffer->frameBufferAligned, buffer->xRes, buffer->yRes, buffer->bitDepth))
+            {
+                uint64_t tb = get_us_clock();
+                engine_done = mlpe_blit(buffer);
+                if (count)
+                {
+                    mlp_stats.eng_n++;
+                    mlp_stats.eng_pack_us += mlpe.t_pack;
+                    mlp_stats.eng_job_us += mlpe.t_job;
+                    mlp_stats.eng_job_max = MAX(mlp_stats.eng_job_max, mlpe.t_job);
+                    mlp_stats.eng_blit_us += mlp_us_since(tb);
+                }
+            }
+        }
+
+        if (engine_done)
+        {
+            mlp_stats.renderer = MLP_RENDERER_ENGINE;
+        }
+        else if (mlp_render(buffer))
         {
             mlp_stats.renderer = MLP_RENDERER_MLP;
         }
@@ -1862,8 +1961,9 @@ static void mlv_play_render_task(uint32_t priv)
         msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer_paused);
     }
     
-    /* only this task uses the MLP tables */
+    /* only this task uses the MLP tables and the engine buffers */
     mlp_free_tables();
+    mlpe_shutdown();
     mlv_play_rendering = 0;
 }
 
@@ -3276,5 +3376,6 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(mlv_play_quality)
     MODULE_CONFIG(mlv_play_exact_fps)
     MODULE_CONFIG(mlv_play_hw16)
+    MODULE_CONFIG(mlv_play_engine)
     MODULE_CONFIG(mlv_play_stats)
 MODULE_CONFIGS_END()
