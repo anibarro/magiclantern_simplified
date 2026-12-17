@@ -34,6 +34,7 @@
 #define FOD_WR1_DONE    0xFF42CB5C
 #define FOD_CONFIGURE   0xFF42CBA4      /* not hooked: fingerprint only (args layout) */
 #define ENGIO_WRITE     0xFF2C19AC
+#define LOCK_ENGINE     0xFF2C5D10      /* LockEngineResources(LockEntry *) */
 
 /* first instruction and FNV-1a of the first 64 bytes, from the 2.0.2 ROM */
 static const struct { uint32_t addr, instr, fnv; } rom_fp[] = {
@@ -42,6 +43,7 @@ static const struct { uint32_t addr, instr, fnv; } rom_fp[] = {
     { FOD_WR1_DONE,  0xE92D401C, 0x559F00D1 },
     { FOD_CONFIGURE, 0xE92D47FF, 0x7082235A },
     { ENGIO_WRITE,   0xE51FC15C, 0x2356A58B },
+    { LOCK_ENGINE,   0xE92D407C, 0x8868EEDF },
 };
 
 #define ARGS_SIZE       0xE0
@@ -54,6 +56,7 @@ static const struct { uint32_t addr, instr, fnv; } rom_fp[] = {
 #define REC_START  'S'
 #define REC_DONE   'C'
 #define REC_ENGIO  'E'
+#define REC_LOCK   'L'
 
 /* sub-block tags inside REC_ARGS / REC_START */
 #define TAG_ARGS   0x41524753   /* "ARGS" */
@@ -78,9 +81,10 @@ static volatile uint32_t dropped = 0;
 static volatile int armed = 0;
 static volatile int busy = 0;
 static uint64_t t_arm = 0;
-static volatile uint32_t n_args = 0, n_start = 0, n_done = 0, n_engio = 0;
+static volatile uint32_t n_args = 0, n_start = 0, n_done = 0, n_engio = 0, n_lock = 0;
+static volatile uint32_t t_first_fod = 0;
 static volatile uint32_t t_last_fod = 0;
-static int hooked[2] = {0};
+static int hooked[3] = {0};
 static const char *status = "Idle";
 static char status_buf[64];
 
@@ -213,6 +217,7 @@ static void hook_get_res(uint32_t *regs, uint32_t *stack, uint32_t pc)
 
     n_args++;
     t_last_fod = h->t_us;
+    if (!t_first_fod) t_first_fod = h->t_us;
 }
 
 /* channel blocks in the args: RD1..RD4, WR1..WR3; ch at +0, flags +8, connection +12, address +16, offset +20 */
@@ -306,16 +311,38 @@ static void hook_engio(uint32_t *regs, uint32_t *stack, uint32_t pc)
     n_engio++;
 }
 
+/* every path driver locks its engine resources first: this shows which path a photo uses */
+static void hook_lock(uint32_t *regs, uint32_t *stack, uint32_t pc)
+{
+    if (!armed) return;
+    uint32_t le = regs[0];
+    uint32_t total = 64 + 32 * 4;
+    struct rec_hdr *h = reserve(sizeof(*h) + total, ENGIO_LIMIT);
+    if (!h) return;
+    h->type = REC_LOCK;
+    h->len = total;
+    h->t_us = now_us();
+    h->lr = regs[13];
+    h->a0 = le;
+    h->a1 = 0;
+    uint8_t *p = (uint8_t *)(h + 1);
+    if (ptr_ok(le, 64)) memcpy(p, (void *) le, 64); else memset(p, 0, 64);
+    memcpy(p + 64, stack, 32 * 4);      /* caller frames, to rebuild the call chain */
+    n_lock++;
+}
+
 /*
+ * MLP2c: hooks on the two FOD entry points and on LockEngineResources (all task context).
+ * MLP2 also hooked _engio_write and the Write1 completion (interrupts) and hung the camera.
  * MLP2b: only the two task-context entry points are hooked. The first build also
  * hooked _engio_write and the Write1 completion (both run in interrupts); the camera
  * hung BUSY during the capture, so those stay off until the cause is known.
  */
-#define N_HOOKS 2
-static const uint32_t hook_addr[N_HOOKS] = { FOD_GET_RES, FOD_START };
-static const patch_hook_function_cbr hook_fn[N_HOOKS] = { hook_get_res, hook_start };
-static const char *hook_desc[N_HOOKS] = { "MLP2: FOD GetPathResources", "MLP2: FOD Start" };
-static const uint32_t hook_instr[N_HOOKS] = { 0xE92D407C, 0xE92D4070 };
+#define N_HOOKS 3
+static const uint32_t hook_addr[N_HOOKS] = { FOD_GET_RES, FOD_START, LOCK_ENGINE };
+static const patch_hook_function_cbr hook_fn[N_HOOKS] = { hook_get_res, hook_start, hook_lock };
+static const char *hook_desc[N_HOOKS] = { "MLP2: FOD GetPathResources", "MLP2: FOD Start", "MLP2: LockEngineResources" };
+static const uint32_t hook_instr[N_HOOKS] = { 0xE92D407C, 0xE92D4070, 0xE92D407C };
 
 static void unhook_all()
 {
@@ -349,7 +376,7 @@ static FILE *log_f = NULL;
 
 static void plog(const char *fmt, ...)
 {
-    char line[256];
+    char line[400];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(line, sizeof(line), fmt, ap);
@@ -383,9 +410,9 @@ static void write_output()
     log_f = FIO_CreateFile("ML/LOGS/MLP2.LOG");
     if (!log_f) return;
 
-    plog("MLP2b develop probe, EOS M 2.0.2 (hooks: GetPathResources, Start)\n");
-    plog("records: args %d start %d done %d engio %d, bytes %d, dropped %d\n",
-        n_args, n_start, n_done, n_engio, used, dropped);
+    plog("MLP2c develop probe, EOS M 2.0.2 (hooks: FOD GetPathResources, FOD Start, LockEngineResources)\n");
+    plog("records: args %d start %d locks %d, bytes %d, dropped %d\n",
+        n_args, n_start, n_lock, used, dropped);
 
     uint32_t pos = 0;
     uint32_t engio_shown = 0;
@@ -406,6 +433,14 @@ static void write_output()
                     h->a1 > 0 ? l[0] : 0, h->a1 > 0 ? l[1] : 0, h->a1 > 1 ? l[2] : 0, h->a1 > 1 ? l[3] : 0);
                 engio_shown++;
             }
+        }
+        else if (h->type == REC_LOCK)
+        {
+            const uint32_t *w = (const uint32_t *) payload;
+            const uint32_t *st = w + 16;
+            plog("%8d L lr %08x entry %08x [%08x %08x %08x %08x %08x %08x] stk %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                h->t_us, h->lr, h->a0, w[0], w[1], w[2], w[3], w[4], w[5],
+                st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10], st[11]);
         }
         else if (h->type == REC_DONE)
         {
@@ -470,10 +505,10 @@ static void probe_task()
         msleep(100);
         uint32_t t = now_us();
         if (ml_shutdown_requested) break;
-        if (n_args == 0 && t > 60000000) break;
-        if (n_args > 0 && t - t_last_fod > 3000000) break;
-        if (t > 180000000) break;
-        snprintf(status_buf, sizeof(status_buf), "Armed: %d develops, %d lists", n_args, n_engio);
+        /* fixed window: 25 s, or 5 s after the first develop */
+        if (t > 25000000) break;
+        if (t_first_fod && t - t_first_fod > 5000000) break;
+        snprintf(status_buf, sizeof(status_buf), "Armed %ds: %d develops, %d locks", (25000000 - t) / 1000000, n_args, n_lock);
         status = status_buf;
     }
 
@@ -484,7 +519,7 @@ static void probe_task()
     {
         status = "Saving...";
         write_output();
-        snprintf(status_buf, sizeof(status_buf), n_args ? "Saved: %d develops (MLP2.LOG)" : "No develop seen (MLP2.LOG)", n_args);
+        snprintf(status_buf, sizeof(status_buf), "Saved: %d develops, %d locks (MLP2.LOG)", n_args, n_lock);
         status = status_buf;
         beep();
     }
@@ -516,8 +551,8 @@ static MENU_SELECT_FUNC(probe_arm)
         return;
     }
     used = dropped = 0;
-    n_args = n_start = n_done = n_engio = 0;
-    t_last_fod = 0;
+    n_args = n_start = n_done = n_engio = n_lock = 0;
+    t_last_fod = t_first_fod = 0;
     t_arm = get_us_clock();
 
     for (int i = 0; i < N_HOOKS; i++)
@@ -550,7 +585,7 @@ static struct menu_entry probe_menu[] =
         .select     = probe_arm,
         .update     = probe_update,
         .icon_type  = IT_ACTION,
-        .help       = "Arm, then take one RAW photo (photo mode) within 60 s.",
+        .help       = "Arm, then take one RAW photo (photo mode) right away (25 s window).",
         .help2      = "Logs Canon's develop recipe to ML/LOGS/MLP2.LOG/.BIN. Drives nothing.",
     },
 };
