@@ -373,6 +373,11 @@ static uint32_t *xfer_apply(const uint32_t *l)
     return old;
 }
 
+/* engine clock/enable registers as the photo had them (C0F01008 bit 0 is set by FF2C562C) */
+static const uint32_t mlp3_clk1[] = { 0xC0F01008, 0x00000001, 0xFFFFFFFF };
+static const uint32_t mlp3_clk2[] = { 0xC0F01008, 0x00000001, 0xC0F01000, 0x4001820A, 0xC0F01004, 0x4001020A, 0xC0F01024, 0x00000180, 0xFFFFFFFF };
+static const uint32_t *mlp3_clk = NULL;
+
 /* returns the number of output words written; nx = how many photo register groups to transfer */
 static int run_job(const char *tag, uint32_t *args, uint32_t *out, uint32_t out_size, uint32_t wr1_size, const char *dump_name, int nx, int polls)
 {
@@ -404,6 +409,12 @@ static int run_job(const char *tag, uint32_t *args, uint32_t *out, uint32_t out_
     }
     read_clk(clk);
     log_clk(tag, "locked", clk);
+    uint32_t *clk_restore = mlp3_clk ? xfer_apply(mlp3_clk) : NULL;
+    if (mlp3_clk)
+    {
+        read_clk(clk);
+        log_clk(tag, clk_restore ? "photo clocks" : "photo clocks FAILED", clk);
+    }
 
     configure(args);
     for (int i = 0; i < 3; i++) log_chan(tag, poll_ch[i]);
@@ -417,7 +428,7 @@ static int run_job(const char *tag, uint32_t *args, uint32_t *out, uint32_t out_
 
     /* engine register shadow after configure: compare with the photo's (SHAD_PH.BIN from MLP2d) */
     uint32_t sb = mlp_shadow_base();
-    uint8_t *shadow = sb ? malloc(0x40000) : NULL;
+    uint8_t *shadow = (sb && tag[1] == '0') ? malloc(0x40000) : NULL;
     if (shadow) memcpy(shadow, (void *) sb, 0x40000);
 
     static uint32_t ptr[N_POLL][3];
@@ -450,6 +461,11 @@ static int run_job(const char *tag, uint32_t *args, uint32_t *out, uint32_t out_
             engio_write(restore[i]);
             free(restore[i]);
         }
+    }
+    if (clk_restore)
+    {
+        engio_write(clk_restore);
+        free(clk_restore);
     }
     int rr = release(fod_lock);
 
@@ -511,6 +527,7 @@ static void build_common_args(uint32_t *args, uint32_t *rd2)
 }
 
 static int mlp3_good_xfer = -1;
+static const uint32_t *mlp3_good_clk = NULL;
 
 static void test_a(uint32_t *args, uint32_t *rd2)
 {
@@ -542,18 +559,25 @@ static void test_a(uint32_t *args, uint32_t *rd2)
     /* Rd1 spans a little past the frame (Canon's buffer did too); reads only */
     mlog("A: Rd1 reads up to byte %d, buffer %d\n", PH_RD1_SPAN, in_size);
 
-    for (int v = 0; v <= 4; v++)
+    static const struct { const uint32_t *clk; int nx; } var[] = {
+        { mlp3_clk1, 0 }, { mlp3_clk1, 4 }, { mlp3_clk2, 0 }, { mlp3_clk2, 4 },
+    };
+    for (int v = 0; v < (int) COUNT(var); v++)
     {
-        char tag[4] = { 'A', '0' + v, 0, 0 };
+        char tag[4] = { 'F', '0' + v, 0, 0 };
         snprintf(mlp3_status_buf, sizeof(mlp3_status_buf), "%s: engine running...", tag);
         mlp3_status = mlp3_status_buf;
-        if (run_job(tag, args, UNCACHEABLE(out), wr1_size + 65536, wr1_size, "ML/LOGS/MLP3A.YUV", v, 10))
+        mlp3_clk = var[v].clk;
+        mlog("%s: clocks %s, photo register groups 1..%d\n", tag, v < 2 ? "C0F01008=1" : "all photo values", var[v].nx);
+        if (run_job(tag, args, UNCACHEABLE(out), wr1_size + 65536, wr1_size, "ML/LOGS/MLP3A.YUV", var[v].nx, 20))
         {
-            mlp3_good_xfer = v;
-            mlog("A: output with photo register groups 1..%d\n", v);
+            mlp3_good_xfer = var[v].nx;
+            mlp3_good_clk = var[v].clk;
+            mlog("%s: OUTPUT!\n", tag);
             break;
         }
     }
+    mlp3_clk = NULL;
 
 end:
     srm_free(out);
@@ -593,9 +617,16 @@ static void test_b(uint32_t *args, uint32_t *rd2)
     args[A_WR1_ADDR] = (uint32_t) UNCACHEABLE(out);
 
     mlp3_status = "B: engine running...";
-    int nx = mlp3_good_xfer >= 0 ? mlp3_good_xfer : 4;
+    if (mlp3_good_xfer < 0)
+    {
+        mlog("B: skipped (no output from A)\n");
+        goto end;
+    }
+    int nx = mlp3_good_xfer;
+    mlp3_clk = mlp3_good_clk;
     mlog("B: with photo register groups 1..%d\n", nx);
     run_job("B", args, UNCACHEABLE(out), out_size, wr1_size, "ML/LOGS/MLP3B.YUV", nx, 20);
+    mlp3_clk = NULL;
 
 end:
     if (l32) free(l32);
@@ -629,7 +660,7 @@ static void mlp3_task()
     beep();
 
     FIO_RemoveFile("ML/LOGS/MLP3.LOG");
-    mlog("MLP3e develop test, EOS M 2.0.2. play mode %d, lv %d\n", is_play_mode(), lv);
+    mlog("MLP3f develop test, EOS M 2.0.2. play mode %d, lv %d\n", is_play_mode(), lv);
     if (clk_lv_ok) log_clk("-", "live view", clk_lv);
 
     uint32_t *args = malloc(MLP3_ARGS_WORDS * 4);
