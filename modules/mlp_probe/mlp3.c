@@ -31,6 +31,9 @@
 #include <string.h>
 
 #include "mlp3_recipe.h"
+#include "mlp3_xfer.h"
+
+static const uint32_t *const mlp3_xfers[] = { mlp3_xfer1, mlp3_xfer2, mlp3_xfer3, mlp3_xfer4 };
 
 uint32_t mlp_shadow_base();   /* mlpprobe.c */
 
@@ -316,7 +319,7 @@ static int dump_file(const char *name, const void *data, uint32_t size)
 
 #define FOD_LOCK        0xFF42D290      /* LockEngineResources wrapper */
 #define FOD_RELEASE     0xFF42C5E0      /* UnLockEngineResources wrapper */
-#define N_POLL          40              /* 40 x 50 ms */
+#define N_POLL          40              /* up to 40 x 50 ms */
 
 static const uint32_t poll_ch[3] = { 0x1A, 0x1B, 0x14 };
 static uint32_t clk_lv[8];
@@ -343,7 +346,35 @@ static void log_chan(const char *tag, uint32_t ch)
 }
 
 /* Canon's sync helper (FF42D2DC) split into its steps, so the DMA progress can be watched */
-static int run_job(const char *tag, uint32_t *args, uint32_t *out, uint32_t out_size, uint32_t wr1_size, const char *dump_name)
+/* write the photo's values of a register group; returns a list with the old values (caller frees) */
+static uint32_t *xfer_apply(const uint32_t *l)
+{
+    uint32_t sb = mlp_shadow_base();
+    int n = 0;
+    while (l[2 * n] != 0xFFFFFFFF) n++;
+    uint32_t *old = malloc(n * 8 + 4);
+    uint32_t *w = malloc(n * 8 + 4);
+    if (!old || !w || !sb)
+    {
+        if (old) free(old);
+        if (w) free(w);
+        return NULL;
+    }
+    for (int i = 0; i < n; i++)
+    {
+        old[2 * i] = l[2 * i];
+        old[2 * i + 1] = MEM(sb | (l[2 * i] & 0x3FFFF));
+        w[2 * i] = l[2 * i];
+        w[2 * i + 1] = l[2 * i + 1];
+    }
+    old[2 * n] = w[2 * n] = 0xFFFFFFFF;
+    engio_write(w);
+    free(w);
+    return old;
+}
+
+/* returns the number of output words written; nx = how many photo register groups to transfer */
+static int run_job(const char *tag, uint32_t *args, uint32_t *out, uint32_t out_size, uint32_t wr1_size, const char *dump_name, int nx, int polls)
 {
     int  (*lock)(void *)       = (void *) FOD_LOCK;
     int  (*release)(void *)    = (void *) FOD_RELEASE;
@@ -377,6 +408,13 @@ static int run_job(const char *tag, uint32_t *args, uint32_t *out, uint32_t out_
     configure(args);
     for (int i = 0; i < 3; i++) log_chan(tag, poll_ch[i]);
 
+    uint32_t *restore[4] = { NULL, NULL, NULL, NULL };
+    for (int i = 0; i < nx && i < 4; i++)
+    {
+        restore[i] = xfer_apply(mlp3_xfers[i]);
+        mlog("%s: photo register group %d %s\n", tag, i + 1, restore[i] ? "written" : "FAILED");
+    }
+
     /* engine register shadow after configure: compare with the photo's (SHAD_PH.BIN from MLP2d) */
     uint32_t sb = mlp_shadow_base();
     uint8_t *shadow = sb ? malloc(0x40000) : NULL;
@@ -390,7 +428,7 @@ static int run_job(const char *tag, uint32_t *args, uint32_t *out, uint32_t out_
     mlog("%s: starting\n", tag);
     uint64_t t0 = get_us_clock();
     start(args);
-    for (n = 0; n < N_POLL; n++)
+    for (n = 0; n < polls && n < N_POLL; n++)
     {
         msleep(50);
         for (int i = 0; i < 3; i++)
@@ -405,6 +443,14 @@ static int run_job(const char *tag, uint32_t *args, uint32_t *out, uint32_t out_
     for (int i = 0; i < 3; i++) log_chan(tag, poll_ch[i]);
 
     stop(args);
+    for (int i = 3; i >= 0; i--)
+    {
+        if (restore[i])
+        {
+            engio_write(restore[i]);
+            free(restore[i]);
+        }
+    }
     int rr = release(fod_lock);
 
     mlog("%s: %d polls in %d us, release %d\n", tag, n, dt, rr);
@@ -442,7 +488,7 @@ static int run_job(const char *tag, uint32_t *args, uint32_t *out, uint32_t out_
         int dumped = dump_file(dump_name, out, MIN(out_size, wr1_size + 65536));
         mlog("%s: %s %s\n", tag, dump_name, dumped ? "saved" : "write FAILED");
     }
-    return 1;
+    return count;
 }
 
 static void build_common_args(uint32_t *args, uint32_t *rd2)
@@ -463,6 +509,8 @@ static void build_common_args(uint32_t *args, uint32_t *rd2)
     args[A_RD2_OFF]  = 0;
     args[A_WR1_OFF]  = 0;
 }
+
+static int mlp3_good_xfer = -1;
 
 static void test_a(uint32_t *args, uint32_t *rd2)
 {
@@ -494,8 +542,18 @@ static void test_a(uint32_t *args, uint32_t *rd2)
     /* Rd1 spans a little past the frame (Canon's buffer did too); reads only */
     mlog("A: Rd1 reads up to byte %d, buffer %d\n", PH_RD1_SPAN, in_size);
 
-    mlp3_status = "A: engine running...";
-    run_job("A", args, UNCACHEABLE(out), wr1_size + 65536, wr1_size, "ML/LOGS/MLP3A.YUV");
+    for (int v = 0; v <= 4; v++)
+    {
+        char tag[4] = { 'A', '0' + v, 0, 0 };
+        snprintf(mlp3_status_buf, sizeof(mlp3_status_buf), "%s: engine running...", tag);
+        mlp3_status = mlp3_status_buf;
+        if (run_job(tag, args, UNCACHEABLE(out), wr1_size + 65536, wr1_size, "ML/LOGS/MLP3A.YUV", v, 10))
+        {
+            mlp3_good_xfer = v;
+            mlog("A: output with photo register groups 1..%d\n", v);
+            break;
+        }
+    }
 
 end:
     srm_free(out);
@@ -535,7 +593,9 @@ static void test_b(uint32_t *args, uint32_t *rd2)
     args[A_WR1_ADDR] = (uint32_t) UNCACHEABLE(out);
 
     mlp3_status = "B: engine running...";
-    run_job("B", args, UNCACHEABLE(out), out_size, wr1_size, "ML/LOGS/MLP3B.YUV");
+    int nx = mlp3_good_xfer >= 0 ? mlp3_good_xfer : 4;
+    mlog("B: with photo register groups 1..%d\n", nx);
+    run_job("B", args, UNCACHEABLE(out), out_size, wr1_size, "ML/LOGS/MLP3B.YUV", nx, 20);
 
 end:
     if (l32) free(l32);
@@ -569,7 +629,7 @@ static void mlp3_task()
     beep();
 
     FIO_RemoveFile("ML/LOGS/MLP3.LOG");
-    mlog("MLP3d develop test, EOS M 2.0.2. play mode %d, lv %d\n", is_play_mode(), lv);
+    mlog("MLP3e develop test, EOS M 2.0.2. play mode %d, lv %d\n", is_play_mode(), lv);
     if (clk_lv_ok) log_clk("-", "live view", clk_lv);
 
     uint32_t *args = malloc(MLP3_ARGS_WORDS * 4);
