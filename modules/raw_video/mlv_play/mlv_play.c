@@ -228,7 +228,7 @@ static void mlp_stats_log(char *filename)
         uint32_t en = mlp_stats.eng_n;
         len = snprintf(line, sizeof(line),
             "  MLP4 engine: %s%s (bpp %d, failed modes %x), gain %d.%02d%s, rd2 %s, %d strips x %d bands, in %dx%d, out %dx%d | %d fr: pack %d.%d ms, job %d.%d ms avg %d max, blit %d.%d ms\n",
-            mlpe.ok < 0 ? "OFF: " : en ? (mlpe.direct ? "on (in place)" : "on (repacked)") : "not used", mlpe.ok < 0 ? mlpe.why : "", mlpe.direct, mlpe.bad_direct,
+            mlpe.ok < 0 ? "OFF: " : en ? (mlpe.direct ? "on (in place)" : mlpe.dec == 2 ? "on (half size, level LUT)" : "on (repacked)") : "not used", mlpe.ok < 0 ? mlpe.why : "", mlpe.direct, mlpe.bad_direct,
             mlpe.gain_x100 / 100, mlpe.gain_x100 % 100, mlpe.gain_x100 != 100 ? (mlpe.gain_applied ? " applied" : " NOT applied") : "",
             mlpe.rd2_from_file ? "PH_RD2.BIN" : "zeros",
             mlpe.strips, mlpe.bands, mlpe.in_w, mlpe.in_h, mlpe.out_w, mlpe.out_h, en,
@@ -1764,9 +1764,12 @@ static int mlpe_blit_hw(frame_buf_t *buffer, struct vram_info *vram, int y1, int
     int pitch = vram->pitch;
     if (pitch & 3) return 0;
 
-    /* the visible part of the engine output: clip size, cut to whole strips */
-    int vis_w = MIN(buffer->xRes, mlpe.out_w);
-    int vis_h = MIN(buffer->yRes, mlpe.out_h);
+    /* the visible part of the engine output: clip size, cut to whole strips.
+     * MLP5c: d = 2 when the engine made a half size picture (raw coordinates / 2) */
+    int d = mlpe.dec == 2 ? 2 : 1;
+    int vis_w = MIN(buffer->xRes, mlpe.out_w * d);
+    int vis_h = MIN(buffer->yRes, mlpe.out_h * d);
+    if (d == 2) { vis_w = MIN(vis_w, mlpe.w * 2); vis_h = MIN(vis_h, mlpe.h * 2); }
 
     /* where the picture goes on the LCD; x in steps of 16 px (32 bytes) for the DMA */
     int dx0 = COERCE(RAW2LV_X(0), 0, width);
@@ -1777,12 +1780,14 @@ static int mlpe_blit_hw(frame_buf_t *buffer, struct vram_info *vram, int y1, int
     dx1 &= ~15;
     if (dx1 - dx0 < 64 || dy1 - dy0 < 32) return 0;
 
-    /* the matching source rectangle (zoomed in: only part of the frame) */
-    int sx0 = COERCE(LV2RAW_X(dx0), 0, vis_w) & ~15;
-    int sx1 = COERCE(LV2RAW_X(dx1), 0, vis_w) & ~1;
-    int sy0 = COERCE(LV2RAW_Y(dy0), 0, vis_h);
-    int sy1 = COERCE(LV2RAW_Y(dy1), 0, vis_h);
-    if (sx1 - sx0 < 64 || sy1 - sy0 < 32) return 0;
+    /* the matching source rectangle in engine output pixels (zoomed in: only part of the frame) */
+    int ow = vis_w / d, oh = vis_h / d;
+    int sx0 = (COERCE(LV2RAW_X(dx0), 0, vis_w) / d) & ~15;
+    int sx1 = (COERCE(LV2RAW_X(dx1), 0, vis_w) / d) & ~1;
+    int sy0 = COERCE(LV2RAW_Y(dy0), 0, vis_h) / d;
+    int sy1 = COERCE(LV2RAW_Y(dy1), 0, vis_h) / d;
+    sx1 = MIN(sx1, ow); sy1 = MIN(sy1, oh);
+    if (sx1 - sx0 < 32 || sy1 - sy0 < 16) return 0;
 
     if (clear)
     {
@@ -1835,11 +1840,13 @@ static int mlpe_blit(frame_buf_t *buffer)
 
     static int16_t col[1024];
     if (words > (int) COUNT(col)) words = COUNT(col);
-    int out_words = mlpe.out_w / 2;
+    int d = mlpe.dec == 2 ? 2 : 1;
+    int out_words = (d == 2 ? mlpe.w : mlpe.out_w) / 2;
+    out_words = MIN(out_words, mlpe.out_w / 2);
     for (int k = 0; k < words; k++)
     {
-        int x = LV2RAW_X(2 * k) / 2;
-        col[k] = (x >= 0 && x < out_words && 2 * x < buffer->xRes) ? x : -1;
+        int x = LV2RAW_X(2 * k) / 2 / d;
+        col[k] = (x >= 0 && x < out_words && 2 * x * d < buffer->xRes) ? x : -1;
     }
 
     const uint32_t *src = CACHEABLE(mlpe.out);
@@ -1847,18 +1854,19 @@ static int mlpe_blit(frame_buf_t *buffer)
     sync_caches();      /* the engine wrote by DMA */
     for (int y = y1; y < y2; y++)
     {
-        uint32_t *d = (uint32_t *)(vram->vram + y * pitch);
+        uint32_t *dst_row = (uint32_t *)(vram->vram + y * pitch);
         int yr = LV2RAW_Y(y);
-        if (yr < 0 || yr >= buffer->yRes || yr >= mlpe.out_h)
+        if (yr >= 0) yr /= d;
+        if (yr < 0 || yr * d >= buffer->yRes || yr >= mlpe.out_h)
         {
-            if (clear) memset(d, 0, words * 4);
+            if (clear) memset(dst_row, 0, words * 4);
             continue;
         }
         const uint32_t *s = src + yr * src_pitch_words;
         for (int k = 0; k < words; k++)
         {
             int x = col[k];
-            d[k] = (x >= 0) ? s[x] : 0;
+            dst_row[k] = (x >= 0) ? s[x] : 0;
         }
     }
     sync_caches();

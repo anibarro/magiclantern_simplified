@@ -87,6 +87,7 @@ struct mlpe_state
     uint32_t *rd2;
     int rd2_from_file;
     /* geometry */
+    int dec;                /* MLP5c: 2 = the engine works on a half size picture (output coordinates = clip / 2) */
     int w, h, direct;       /* clip; direct = bit depth the engine reads the frame in place at (0: padded 14-bit copy) */
     uint32_t bad_direct;    /* MLP4g: bit depths whose in-place mode failed (bit n = n bpp) */
     int strips, bands;
@@ -419,6 +420,41 @@ static int mlpe_fill_input(const void *frame, int w, int h, int bpp, const uint1
     return 1;
 }
 
+/* MLP5c: reduced white level clips. 16-bit frame -> half size padded 14-bit input with the
+ * level LUT: keeps one 2x2 Bayer quad out of every 4x4 (rows 0,1 of each 4, same for columns),
+ * so the CFA order stays and the CPU touches a quarter of the pixels. The LCD shows ~720 px
+ * anyway; Canon's resizer scales the rest. */
+static int mlpe_fill_input_dec2(const void *frame, int w2, int h2, int src_w, const uint16_t *lut)
+{
+    uint8_t *dst = CACHEABLE(mlpe.in) + mlpe.in_pitch;   /* row 0 stays dummy */
+    const uint16_t *src = CACHEABLE(frame);
+    int blocks = w2 / 8;
+    for (int y = 0; y < h2; y++)
+    {
+        int yi = ((y >> 1) << 2) + (y & 1);
+        const uint32_t *s = (const uint32_t *)(src + yi * src_w);
+        uint16_t *o = (uint16_t *)(dst + y * mlpe.in_pitch);
+        for (int k = 0; k < blocks; k++, s += 8, o += 7)
+        {
+            /* pixels 0,1 / 4,5 / 8,9 / 12,13 of 16: words 0, 2, 4, 6 */
+            uint32_t p0 = s[0], p1 = s[2], p2 = s[4], p3 = s[6];
+            uint32_t a = lut[(p0 & 0xFFFF) >> 2], b = lut[p0 >> 18];
+            uint32_t c = lut[(p1 & 0xFFFF) >> 2], d = lut[p1 >> 18];
+            uint32_t e = lut[(p2 & 0xFFFF) >> 2], f = lut[p2 >> 18];
+            uint32_t g = lut[(p3 & 0xFFFF) >> 2], h = lut[p3 >> 18];
+            o[0] = (a << 2) | (b >> 12);
+            o[1] = ((b & 0xFFF) << 4) | (c >> 10);
+            o[2] = ((c & 0x3FF) << 6) | (d >> 8);
+            o[3] = ((d & 0xFF) << 8) | (e >> 6);
+            o[4] = ((e & 0x3F) << 10) | (f >> 4);
+            o[5] = ((f & 0xF) << 12) | (g >> 2);
+            o[6] = ((g & 0x3) << 14) | h;
+        }
+    }
+    sync_caches();
+    return 1;
+}
+
 /* one develop job; returns 1 when Write1 completed */
 static int mlpe_run_job(void)
 {
@@ -494,7 +530,13 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
      * or its in-place mode failed before; then the padded 14-bit copy (12/16 only) */
     int direct = (!lut && !(mlpe.bad_direct & (1 << bpp))) ? bpp : 0;
     if (!direct && bpp == 10) return 0;
-    if (!mlpe_setup_geometry(w, h, direct)) return 0;
+
+    /* MLP5c: level LUT on 16-bit frames: half size picture (see mlpe_fill_input_dec2) */
+    int dec = (lut && bpp == 16 && (((uintptr_t) frame) & 3) == 0 && w >= 256 && h >= 128) ? 2 : 1;
+    int gw = dec == 2 ? (w / 2) & ~7 : w;
+    int gh = dec == 2 ? (h / 2) & ~1 : h;
+    if (!mlpe_setup_geometry(gw, gh, direct)) return 0;
+    mlpe.dec = dec;
 
     uint64_t t0 = get_us_clock();
     if (direct)
@@ -505,6 +547,10 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
         int row = w * bpp / 8;
         mlpe.args[MLPE_A_RD1_ADDR] = (uint32_t) UNCACHEABLE(frame);
         mlpe.args[MLPE_A_RD1_OFF]  = row + ((row & 3) ? bpp : 0);   /* + 8 px keeps 4-byte alignment */
+    }
+    else if (dec == 2)
+    {
+        mlpe_fill_input_dec2(frame, gw, gh, w, lut);
     }
     else if (!mlpe_fill_input(frame, w, h, bpp, lut))
     {
