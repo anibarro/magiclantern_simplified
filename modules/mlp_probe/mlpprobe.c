@@ -95,6 +95,32 @@ static char status_buf[64];
 static uint8_t *shadow_buf = NULL;
 static volatile int shadow_taken = 0;
 
+/* MLP2e: the photo's RD2 table and every EDMAC channel, at start and ~10 ms later */
+#define RD2_BYTES   (512 * 192)
+#define N_EDMAC_SNAP 48
+#define EDMAC_SNAP_WORDS (N_EDMAC_SNAP * 20)
+static uint8_t *rd2_buf = NULL;
+static volatile int rd2_taken = 0;
+static uint32_t *edmac_snap = NULL;     /* [2][N_EDMAC_SNAP][20] */
+static volatile int edmac_snaps = 0;
+
+static void snap_edmac(uint32_t *dst)
+{
+    for (int ch = 0; ch < N_EDMAC_SNAP; ch++)
+    {
+        uint32_t *d = dst + ch * 20;
+        uint32_t base = edmac_get_base(ch);
+        d[0] = ch;
+        d[1] = base;
+        if (base && base != 0xFFFFFFFF)
+        {
+            for (int r = 0; r < 16; r++) d[2 + r] = MEM(base + 4 * r);
+            d[18] = edmac_get_connection(ch, EDMAC_DIR_READ);
+            d[19] = edmac_get_connection(ch, EDMAC_DIR_WRITE);
+        }
+    }
+}
+
 uint32_t mlp_shadow_base()
 {
     if (MEM(0xFF2C1730) != 0xE59F1120 || MEM(0xFF2C1858) != 0x0004C330) return 0;
@@ -289,6 +315,17 @@ static void hook_start(uint32_t *regs, uint32_t *stack, uint32_t pc)
         p = put_block(p, TAG_CHAN, chan_offs[i], &s, sizeof(s));
     }
 
+    if (rd2_buf && !rd2_taken && args[24] && ptr_ok(args[24], RD2_BYTES))
+    {
+        memcpy(rd2_buf, (void *) (args[24] | 0x40000000), RD2_BYTES);
+        rd2_taken = 1;
+    }
+    if (edmac_snap && edmac_snaps == 0)
+    {
+        snap_edmac(edmac_snap);
+        edmac_snaps = 1;
+    }
+
     /* first develop: snapshot every engine register Canon has written (for MLP3 diffing) */
     if (shadow_buf && !shadow_taken)
     {
@@ -426,6 +463,24 @@ static void log_args(const uint32_t *a)
 
 static void write_output()
 {
+    if (rd2_taken)
+    {
+        FILE *rf = FIO_CreateFile("ML/LOGS/PH_RD2.BIN");
+        if (rf)
+        {
+            FIO_WriteFile(rf, rd2_buf, RD2_BYTES);
+            FIO_CloseFile(rf);
+        }
+    }
+    if (edmac_snaps)
+    {
+        FILE *ef = FIO_CreateFile("ML/LOGS/PH_EDMAC.BIN");
+        if (ef)
+        {
+            FIO_WriteFile(ef, edmac_snap, EDMAC_SNAP_WORDS * 4 * 2);
+            FIO_CloseFile(ef);
+        }
+    }
     if (shadow_taken)
     {
         FILE *sf = FIO_CreateFile("ML/LOGS/SHAD_PH.BIN");
@@ -446,9 +501,9 @@ static void write_output()
     log_f = FIO_CreateFile("ML/LOGS/MLP2.LOG");
     if (!log_f) return;
 
-    plog("MLP2d develop probe, EOS M 2.0.2 (hooks: FOD GetPathResources, FOD Start, LockEngineResources)\n");
-    plog("records: args %d start %d locks %d, bytes %d, dropped %d; shadow %s (base %08x)\n",
-        n_args, n_start, n_lock, used, dropped, shadow_taken ? "saved to SHAD_PH.BIN" : "not taken", mlp_shadow_base());
+    plog("MLP2e develop probe, EOS M 2.0.2 (hooks: FOD GetPathResources, FOD Start, LockEngineResources)\n");
+    plog("records: args %d start %d locks %d, bytes %d, dropped %d; shadow %s (base %08x), rd2 %d, edmac snaps %d\n",
+        n_args, n_start, n_lock, used, dropped, shadow_taken ? "saved to SHAD_PH.BIN" : "not taken", mlp_shadow_base(), rd2_taken, edmac_snaps);
 
     uint32_t pos = 0;
     uint32_t engio_shown = 0;
@@ -538,7 +593,12 @@ static void probe_task()
     /* wait for a develop: up to 60 s for the first one, then 3 s without new develop activity */
     while (1)
     {
-        msleep(100);
+        msleep(10);
+        if (edmac_snaps == 1)
+        {
+            snap_edmac(edmac_snap + EDMAC_SNAP_WORDS);
+            edmac_snaps = 2;
+        }
         uint32_t t = now_us();
         if (ml_shutdown_requested) break;
         /* fixed window: 25 s, or 5 s after the first develop */
@@ -564,6 +624,10 @@ static void probe_task()
     buf = NULL;
     if (shadow_buf) free(shadow_buf);
     shadow_buf = NULL;
+    if (rd2_buf) free(rd2_buf);
+    rd2_buf = NULL;
+    if (edmac_snap) free(edmac_snap);
+    edmac_snap = NULL;
     busy = 0;
 }
 
@@ -590,6 +654,11 @@ static MENU_SELECT_FUNC(probe_arm)
     }
     shadow_buf = malloc(SHAMEM_SIZE);
     shadow_taken = 0;
+    rd2_buf = malloc(RD2_BYTES);
+    rd2_taken = 0;
+    edmac_snap = malloc(EDMAC_SNAP_WORDS * 4 * 2);
+    if (edmac_snap) memset(edmac_snap, 0, EDMAC_SNAP_WORDS * 4 * 2);
+    edmac_snaps = 0;
     used = dropped = 0;
     n_args = n_start = n_done = n_engio = n_lock = 0;
     t_last_fod = t_first_fod = 0;

@@ -662,7 +662,7 @@ static void mlp3_task()
     msleep(500);
 
     FIO_RemoveFile("ML/LOGS/MLP3.LOG");
-    mlog("MLP3g develop test (Live View paused), EOS M 2.0.2. play mode %d, lv %d, lv_paused %d\n", is_play_mode(), lv, LV_PAUSED);
+    mlog("MLP3h develop test (Live View paused), EOS M 2.0.2. play mode %d, lv %d, lv_paused %d\n", is_play_mode(), lv, LV_PAUSED);
     if (clk_lv_ok) log_clk("-", "live view", clk_lv);
 
     uint32_t *args = malloc(MLP3_ARGS_WORDS * 4);
@@ -674,6 +674,21 @@ static void mlp3_task()
         goto end;
     }
     memset(UNCACHEABLE(rd2), 0, RD2_SIZE);
+
+    /* MLP3h: use the photo's RD2 table if the MLP2e probe saved one */
+    FILE *rf = FIO_OpenFile("ML/LOGS/PH_RD2.BIN", O_RDONLY | O_SYNC);
+    if (rf)
+    {
+        int r = FIO_ReadFile(rf, UNCACHEABLE(rd2), RD2_SIZE);
+        FIO_CloseFile(rf);
+        mlog("RD2 table from PH_RD2.BIN: %d bytes, first words %08x %08x %08x %08x\n", r,
+            ((uint32_t *) UNCACHEABLE(rd2))[0], ((uint32_t *) UNCACHEABLE(rd2))[1],
+            ((uint32_t *) UNCACHEABLE(rd2))[2], ((uint32_t *) UNCACHEABLE(rd2))[3]);
+    }
+    else
+    {
+        mlog("RD2 table: zeros (no PH_RD2.BIN)\n");
+    }
 
     /* what the photo's Rd2 buffer holds now (for reference only) */
     uint32_t *old_rd2 = (uint32_t *) 0x41084504;
