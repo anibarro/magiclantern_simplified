@@ -179,6 +179,8 @@ static void mlp_stats_line(char *buf, int len)
 }
 
 /* one summary line per played file in ML/LOGS/MLP.LOG */
+static int mlpu_log_line(char *line, int len);
+
 static void mlp_stats_log(char *filename)
 {
     if (!mlv_play_stats || mlp_stats.frames_read == 0)
@@ -263,6 +265,8 @@ static void mlp_stats_log(char *filename)
             mlpd.ok < 0 ? mlpd.why : "",
             mlpd.flips, mlpd.waits, mlpd.wait_us_max / 1000, (mlpd.wait_us_max / 100) % 10, mlpd.timeouts, mlpd.rejects, mlpd.orig);
         FIO_WriteFile(f, line, MIN(len, (int) sizeof(line) - 1));
+        len = mlpu_log_line(line, sizeof(line));
+        FIO_WriteFile(f, line, MIN(len, (int) sizeof(line) - 1));
     }
     FIO_CloseFile(f);
 }
@@ -335,6 +339,8 @@ typedef struct
     uint16_t bitDepth;
     uint16_t blackLevel;
     uint16_t whiteLevel;
+    /* MLP8: position for the timeline, and the seek it belongs to */
+    uint32_t frameNo, frameTotal, fps1000, seekGen;
 } frame_buf_t;
 
 /* set up two queues - one with empty buffers and one with buffers to render */
@@ -942,6 +948,8 @@ static void mlv_play_osd_act(void *handler)
         }
     }
 }
+
+#include "mlp_ui.h"
 
 static void mlv_play_osd_task(void *priv)
 {
@@ -1806,6 +1814,23 @@ static int mlpe_blit_hw(frame_buf_t *buffer, struct vram_info *vram, int y1, int
     int sx1 = (COERCE(LV2RAW_X(dx1), 0, vis_w) / d) & ~1;
     int sy0 = COERCE(LV2RAW_Y(dy0), 0, vis_h) / d;
     int sy1 = COERCE(LV2RAW_Y(dy1), 0, vis_h) / d;
+
+    /* MLP8: full screen: the whole picture as large as the LCD allows, aspect kept */
+    if (mlv_play_fullscreen && !mlv_play_zoom)
+    {
+        int W = width, H = vram->height;
+        uint64_t pw = (uint64_t) vis_w * MAX(buffer->aspectX, 1);
+        uint64_t ph = (uint64_t) vis_h * MAX(buffer->aspectY, 1);
+        int dw, dh;
+        if (pw * H > ph * W) { dw = W; dh = (int)(ph * W / pw); }
+        else { dh = H; dw = (int)(pw * H / ph); }
+        dw &= ~15; dh &= ~1;
+        dx0 = ((W - dw) / 2) & ~15; dx1 = dx0 + dw;
+        dy0 = ((H - dh) / 2) & ~1;  dy1 = dy0 + dh;
+        sx0 = 0; sx1 = ow & ~1; sy0 = 0; sy1 = oh;
+        y1 = 0; y2 = H;
+        if (dx1 - dx0 < 64 || dy1 - dy0 < 32) return 0;
+    }
     sx1 = MIN(sx1, ow); sy1 = MIN(sy1, oh);
     if (sx1 - sx0 < 32 || sy1 - sy0 < 16) return 0;
 
@@ -1869,7 +1894,8 @@ static int mlpe_blit(frame_buf_t *buffer)
     /* black outside the picture: only when the layout changes (MLP4e) */
     static uint32_t last_key = 0;
     static int last_hw = -1;
-    uint32_t layout = (buffer->xRes << 20) ^ (buffer->yRes << 8) ^ y1 ^ (y2 << 12) ^ lv2raw.sy ^ lv2raw.tx ^ (lv2raw.ty << 4) ^ (mlpe.dec << 28) ^ (mlpe.valid_w << 14) ^ (mlpe.valid_h << 2);
+    if (mlv_play_fullscreen && !mlv_play_zoom && mlv_play_hw_resize) { y1 = 0; y2 = height; }
+    uint32_t layout = (mlv_play_fullscreen << 30) ^ (buffer->xRes << 20) ^ (buffer->yRes << 8) ^ y1 ^ (y2 << 12) ^ lv2raw.sy ^ lv2raw.tx ^ (lv2raw.ty << 4) ^ (mlpe.dec << 28) ^ (mlpe.valid_w << 14) ^ (mlpe.valid_h << 2);
     uint32_t key = (uint32_t) vram->vram ^ layout;
     int clear = (key != last_key);
     last_key = key;
@@ -1995,11 +2021,35 @@ static void mlv_play_render_frame(frame_buf_t *buffer, int count)
     }
 }
 
+/* MLP8: clip info text; only drawn while paused (it cost frames while playing) */
+static void mlp_draw_info(frame_buf_t *buffer)
+{
+    int lines = mlv_play_stats ? 3 : 2;
+    bmp_fill(COLOR_BG, 0, 0, 720, lines * font_med.height);
+    bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BG), 0, 0, buffer->messages.topLeft);
+    bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BG) | FONT_ALIGN_RIGHT, os.x_max, 0, buffer->messages.topRight);
+    bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BG), 0, font_med.height, buffer->messages.botLeft);
+    bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BG) | FONT_ALIGN_RIGHT, os.x_max, font_med.height, buffer->messages.botRight);
+    if (mlv_play_stats)
+    {
+        char stats[96];
+        mlp_stats_line(stats, sizeof(stats));
+        bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BG), 0, 2 * font_med.height, "%s", stats);
+    }
+    mlpu_info_shown = 1;
+}
+
+static void mlp_clear_info(void)
+{
+    if (!mlpu_info_shown) return;
+    bmp_fill(COLOR_EMPTY, 0, 0, 720, 3 * font_med.height);
+    mlpu_info_shown = 0;
+}
+
 static void mlv_play_render_task(uint32_t priv)
 {
-    uint32_t redraw_loop = 0;
-    
     frame_buf_t *buffer_paused = NULL;
+    uint32_t paused_info_drawn = 0;
     
     TASK_LOOP
     {
@@ -2016,10 +2066,42 @@ static void mlv_play_render_task(uint32_t priv)
         {
             break;
         }
+
+        /* MLP8: the grid view uses the screen and the engine */
+        if (mlpu_grid_active)
+        {
+            if (buffer_paused)
+            {
+                msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer_paused);
+                buffer_paused = NULL;
+            }
+            mlpd_stop();
+            mlpu_info_shown = 0;
+            mlpu_render_parked = 1;
+            msleep(20);
+            continue;
+        }
+        mlpu_render_parked = 0;
+
+        /* MLP8: a seek while paused: show the frame from the new position */
+        if (buffer_paused && buffer_paused->seekGen != mlv_play_seek_gen)
+        {
+            msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer_paused);
+            buffer_paused = NULL;
+        }
         
         if(mlv_play_paused && !mlv_play_should_stop() && buffer_paused)
         {
             mlv_play_render_frame(buffer_paused, 0);
+            mlpu_cur_frame = buffer_paused->frameNo;
+            mlpu_total_frames = buffer_paused->frameTotal;
+            mlpu_fps1000 = buffer_paused->fps1000;
+            if (mlv_play_info && (mlv_play_info == 2 || !mlpu_info_shown || paused_info_drawn != buffer_paused->frameNo + 1))
+            {
+                if (mlv_play_info == 2) mlv_play_info = 1;
+                mlp_draw_info(buffer_paused);
+                paused_info_drawn = buffer_paused->frameNo + 1;
+            }
             msleep(100);
             continue;
         }
@@ -2032,11 +2114,19 @@ static void mlv_play_render_task(uint32_t priv)
             continue;
         }
         mlp_stats.rq_us += mlp_us_since(mlp_t_rq);
+
+        /* MLP8: frames read before a seek are dropped */
+        if (buffer->seekGen != mlv_play_seek_gen)
+        {
+            msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
+            continue;
+        }
         
         /* if in pause mode, fetch a buffer for pause display and keep it */
         if(mlv_play_paused)
         {
             buffer_paused = buffer;
+            paused_info_drawn = 0;
             continue;
         }
         else if(buffer_paused)
@@ -2056,62 +2146,13 @@ static void mlv_play_render_task(uint32_t priv)
         }
 
         mlv_play_render_frame(buffer, 1);
+        mlpu_cur_frame = buffer->frameNo;
+        mlpu_total_frames = buffer->frameTotal;
+        mlpu_fps1000 = buffer->fps1000;
         uint64_t mlp_t_osd = get_us_clock();
         
-        /* if info display is requested, paint it. todo: thats OSD stuff, so it should be removed from here */
-        /* MLP4d: the text cost ~28 ms per frame; draw it every 8th frame only */
-        static uint32_t mlp_osd_count = 0;
-        if(mlv_play_info && (mlv_play_info == 2 || (mlp_osd_count++ % 8) == 0))
-        {
-            /* a simple way of forcing a redraw */
-            if(mlv_play_info == 2)
-            {
-                redraw_loop = 0;
-                mlv_play_info = 1;
-            }
-            
-            /* cheap redraw every time, sometimes do a more expensive clearing too */
-            if(redraw_loop % 10)
-            {
-                bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BG), 0, 0, buffer->messages.topLeft);
-                bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BG) | FONT_ALIGN_RIGHT, os.x_max, 0, buffer->messages.topRight);
-                bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BG), 0, font_med.height, buffer->messages.botLeft);
-                bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BG) | FONT_ALIGN_RIGHT, os.x_max, font_med.height, buffer->messages.botRight);
-                if (mlv_play_stats)
-                {
-                    char stats[96];
-                    mlp_stats_line(stats, sizeof(stats));
-                    bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BG), 0, 2 * font_med.height, "%s    ", stats);
-                }
-                //bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BG) | FONT_ALIGN_RIGHT, os.x_max, 2 * font_med.height, "pl: %d", mlv_playlist_entries);
-            }
-            else
-            {
-                BMP_LOCK
-                (
-                    bmp_idle_copy(0,1);
-                    bmp_draw_to_idle(1);
-                    bmp_fill(COLOR_BG, 0, 0, 720, (mlv_play_stats ? 3 : 2) * font_med.height);
-                    bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BG), 0, 0, buffer->messages.topLeft);
-                    bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BG) | FONT_ALIGN_RIGHT, os.x_max, 0, buffer->messages.topRight);
-                    bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BG), 0, font_med.height, buffer->messages.botLeft);
-                    bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BG) | FONT_ALIGN_RIGHT, os.x_max, font_med.height, buffer->messages.botRight);
-                    if (mlv_play_stats)
-                    {
-                        char stats[96];
-                        mlp_stats_line(stats, sizeof(stats));
-                        bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BG), 0, 2 * font_med.height, stats);
-                    }
-                    bmp_draw_to_idle(0);
-                    bmp_idle_copy(1,0);
-                )
-            }
-            redraw_loop++;
-        }
-        else if(!mlv_play_info)
-        {
-            redraw_loop = 0;
-        }
+        /* MLP8: no text while playing */
+        mlp_clear_info();
         
         mlp_stats.osd_us += mlp_us_since(mlp_t_osd);
 
@@ -2428,6 +2469,21 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             mlv_play_info = (mlv_play_info == 1 ? 2 : mlv_play_info);
 
             mlv_play_paused = 1;
+        }
+
+        /* MLP8: seek from the timeline: next video frame at or after that point */
+        if (mlv_play_seek_req)
+        {
+            uint32_t pm = mlv_play_seek_req - 1;
+            mlv_play_seek_req = 0;
+            uint32_t target = (uint32_t)((uint64_t) block_xref->entryCount * pm / 1000);
+            while (target < block_xref->entryCount && xrefs[target].frameType != MLV_FRAME_VIDF) target++;
+            if (target < block_xref->entryCount)
+            {
+                block_xref_pos = target;
+                mlv_play_seek_gen++;
+                mlv_play_flush_queue(mlv_play_queue_fps);
+            }
         }
 
         /* no not pause reader anymore, the renderer might still need a frame */
@@ -2778,6 +2834,10 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             /* update dimensions */
             buffer->xRes = rawi_block.xRes;
             buffer->yRes = rawi_block.yRes;
+            buffer->frameNo = vidf_block.frameNumber;
+            buffer->frameTotal = frame_count;
+            buffer->fps1000 = main_header.sourceFpsDenom ? (uint32_t)((uint64_t) main_header.sourceFpsNom * 1000 / main_header.sourceFpsDenom) : 0;
+            buffer->seekGen = mlv_play_seek_gen;
             buffer->aspectX = mlp_aspect_x;
             buffer->aspectY = mlp_aspect_y;
             buffer->bitDepth = rawi_block.raw_info.bits_per_pixel;
@@ -3412,6 +3472,8 @@ static void mlv_play_leave_playback()
         free(buffer);
     }
     
+    mlpu_touch_remove();
+    mlpu_thumbs_free();
     vram_clear_lv();
     exit_play_qr_mode();
 }
@@ -3429,7 +3491,8 @@ static void mlv_play_enter_playback()
      * (then DMA runs), so it starts the next read before a frame is rendered: reading and
      * rendering overlap instead of taking turns. */
     task_create("mlv_play_render", 0x1f, 0x4000, mlv_play_render_task, NULL);
-    task_create("mlv_play_osd_task", 0x15, 0x4000, mlv_play_osd_task, 0);
+    task_create("mlv_play_osd_task", 0x15, 0x4000, mlpu_osd_task, 0);
+    mlpu_touch_install();
     
     mlv_play_zoom = 0;
     mlv_play_zoom_x_pct = 0;
@@ -3556,6 +3619,23 @@ static void mlv_play_task(void *priv)
         
         /* all files closed, anything to delete? */
         mlv_play_delete_if_requested();
+
+        /* MLP8: Grid button: choose the next clip from the thumbnails */
+        if (mlv_play_grid_req)
+        {
+            mlv_play_grid_req = 0;
+            mlv_play_stopfile = 0;
+            char pick[MAX_PATH] = "";
+            if (mlpu_grid_run(pick, sizeof(pick)))
+            {
+                strncpy(mlv_play_next_filename, pick, sizeof(mlv_play_next_filename));
+            }
+            else
+            {
+                mlv_play_render_abort = 1;
+                break;
+            }
+        }
         
         /* playback finished. wait until... hmm.. something happens */
         while(!strlen(mlv_play_next_filename) && !mlv_play_should_stop())
@@ -3668,8 +3748,17 @@ static unsigned int mlv_play_keypress_cbr(unsigned int key)
             case MODULE_KEY_PLAY:
             case MODULE_KEY_MENU:
             case MODULE_KEY_PRESS_ZOOMIN:
+            case MODULE_KEY_TOUCH_1_FINGER:
+            case MODULE_KEY_UNTOUCH_1_FINGER:
             {
                 msg_queue_post(mlv_play_queue_osd, (uint32_t) key);
+                return 0;
+            }
+
+            /* MLP8: other touch events: not handled, but they must not end playback */
+            case MODULE_KEY_TOUCH_2_FINGER:
+            case MODULE_KEY_UNTOUCH_2_FINGER:
+            {
                 return 0;
             }
 
@@ -3769,5 +3858,6 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(mlv_play_engine)
     MODULE_CONFIG(mlv_play_hw_resize)
     MODULE_CONFIG(mlv_play_dbuf)
+    MODULE_CONFIG(mlv_play_fullscreen)
     MODULE_CONFIG(mlv_play_stats)
 MODULE_CONFIGS_END()

@@ -225,3 +225,17 @@ parameter calls it at once without storing the address. The next frame waits for
 that callback (200 ms timeout, then single buffer again). `FF12FD4C` waits forever
 and is not used. Other renderers switch back to Canon's buffer first (`mlpd_stop`).
 Config `play.dbuf` (default on); log line "MLP7 double buffer".
+
+## MLP8: player UI (touch bar, grid, full screen)
+
+`mlp_ui.h`. Touch: Canon's TouchState (state 0x4D3B0) calls the handler at
+0x4D3F8 (= +0x48, setter FF334AC8) as `handler(x, y, flag, id)` on every update
+(FF3352E8, FF335654); default handler FF334A98 logs "[def. handler] x=%d y=%d".
+We chain ours there while the player runs and use the GUI TOUCH/UNTOUCH events.
+Bar: timeline (tap seeks: reader jumps to the next VIDF xref, frames carry a seek
+generation and older ones are dropped), Prev, Pause, Next, Color, All/Exact, Del
+(confirmation dialog), Grid, Exit. Info text only while paused. Grid: 3x3 tiles,
+first VIDF of each clip developed on the engine and scaled by the resizer into a
+224x128 thumbnail (max 27 cached), length/size from the MLVI header of every chunk;
+the render task parks while the grid owns the engine and screen. `play.fullscreen`
+(default on) fits the picture to 720x480. Log line "MLP8 ui".
