@@ -231,10 +231,10 @@ static int mlpu_confirm(struct msg_queue *queue, const char *title, const char *
 #define MLPU_TL_X1    624
 #define MLPU_BTN_Y    (MLPU_BAR_Y + 36)
 #define MLPU_BTN_H    (MLPU_BAR_H - 38)
-#define MLPU_BTN_N    8
+#define MLPU_BTN_N    7     /* MLP8c: Grid hidden until it works (MLP8b hung in the grid) */
 #define MLPU_BTN_W    (720 / MLPU_BTN_N)
 
-enum { MLPU_B_PREV, MLPU_B_PAUSE, MLPU_B_NEXT, MLPU_B_COLOR, MLPU_B_ALL, MLPU_B_DEL, MLPU_B_GRID, MLPU_B_EXIT };
+enum { MLPU_B_PREV, MLPU_B_PAUSE, MLPU_B_NEXT, MLPU_B_COLOR, MLPU_B_ALL, MLPU_B_DEL, MLPU_B_EXIT, MLPU_B_GRID };
 
 static int mlpu_bar_shown = 0;
 static int mlpu_bar_sel = MLPU_B_PAUSE;
