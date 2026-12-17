@@ -454,6 +454,26 @@ end:
 static void mlp3_task()
 {
     mlp3_busy = 1;
+
+    /* the ML menu is not available in Canon playback on the EOS M:
+     * armed from Live View, wait until the user presses Play */
+    int stable = 0;
+    for (int i = 0; i < 600 && stable < 15; i++)
+    {
+        msleep(100);
+        if (ml_shutdown_requested) { mlp3_busy = 0; return; }
+        stable = (!lv && is_play_mode()) ? stable + 1 : 0;
+        snprintf(mlp3_status_buf, sizeof(mlp3_status_buf), "Armed: press Play within %d s", (600 - i) / 10);
+        mlp3_status = mlp3_status_buf;
+    }
+    if (stable < 15)
+    {
+        mlp3_status = "Not run: playback not entered within 60 s";
+        mlp3_busy = 0;
+        return;
+    }
+    beep();
+
     FIO_RemoveFile("ML/LOGS/MLP3.LOG");
     mlog("MLP3 develop test, EOS M 2.0.2. play mode %d, lv %d\n", is_play_mode(), lv);
 
@@ -523,17 +543,12 @@ static MENU_SELECT_FUNC(mlp3_run)
         mlp3_status = "EOS M 2.0.2 only";
         return;
     }
-    if (lv)
-    {
-        mlp3_status = "Run it from playback mode";
-        return;
-    }
     if (!mlp3_checks_ok())
     {
         mlp3_status = "ROM check failed (see MLP3.LOG)";
         return;
     }
-    mlp3_status = "Starting...";
+    mlp3_status = "Armed: press Play";
     task_create("mlp3_test", 0x1e, 0x4000, mlp3_task, 0);
 }
 
@@ -549,8 +564,8 @@ static struct menu_entry mlp3_menu[] =
         .select     = mlp3_run,
         .update     = mlp3_update,
         .icon_type  = IT_ACTION,
-        .help       = "Playback mode only. Runs Canon's photo develop on a test frame (2 runs).",
-        .help2      = "Results in ML/LOGS/MLP3.LOG, MLP3A.YUV, MLP3B.YUV. Takes up to ~20 s.",
+        .help       = "Arm, close the menu, press Play. Runs Canon's photo develop on a test frame.",
+        .help2      = "Beeps when it starts and when done (~20 s). Results in ML/LOGS/MLP3.LOG, MLP3A/B.YUV.",
     },
 };
 

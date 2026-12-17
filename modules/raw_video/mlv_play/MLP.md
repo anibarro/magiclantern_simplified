@@ -169,7 +169,8 @@ wait for the Write1 event flag (5 s timeout), stop, unlock.
 
 ### MLP3 develop test (in mlpprobe.mo, Debug > MLP3 develop test)
 
-Playback mode only. Runs FF42D2DC twice on a synthetic 14-bit Bayer frame
+Armed from the ML menu in Live View; it starts once Canon playback has been
+open for 1.5 s (the ML menu is not available in playback). Runs FF42D2DC twice on a synthetic 14-bit Bayer frame
 (six stripes: grey ramp, each CFA site alone, 64 px bars, flat grey):
 
 - A: the captured job unchanged, 5232x3482 input in an SRM buffer (skipped if
