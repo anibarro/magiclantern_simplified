@@ -1754,6 +1754,11 @@ static int mlpe_blit(frame_buf_t *buffer)
 
     static int16_t col[1024];
     if (words > (int) COUNT(col)) words = COUNT(col);
+    /* black outside the picture: only when the layout changes (MLP4e) */
+    static uint32_t last_key = 0;
+    uint32_t key = (uint32_t) vram->vram ^ (buffer->xRes << 20) ^ (buffer->yRes << 8) ^ y1 ^ (y2 << 12) ^ lv2raw.sy;
+    int clear = (key != last_key);
+    last_key = key;
     int out_words = mlpe.out_w / 2;
     for (int k = 0; k < words; k++)
     {
@@ -1770,7 +1775,7 @@ static int mlpe_blit(frame_buf_t *buffer)
         int yr = LV2RAW_Y(y);
         if (yr < 0 || yr >= buffer->yRes || yr >= mlpe.out_h)
         {
-            memset(d, 0, words * 4);
+            if (clear) memset(d, 0, words * 4);
             continue;
         }
         const uint32_t *s = src + yr * src_pitch_words;
@@ -2494,6 +2499,11 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             {
                 /* hw16: the decoder unpacks to 16 bits per pixel in hardware, the renderer reads plain words */
                 int output_bpp = (raw_twk_available() || (mlv_play_hw16 && !mlp_force_p14)) ? 16 : 14;
+                /* MLP4e: 14-bit LJ92 for the engine: let the decoder write 14-bit packed, the engine reads it in place */
+                if (mlv_play_engine && mlpe.ok >= 0 && rawi_block.raw_info.bits_per_pixel == 14 && !raw_twk_available())
+                {
+                    output_bpp = 14;
+                }
                 uint64_t mlp_t_dec = get_us_clock();
                 int r = lossless_decompress_raw(
                     mlv_play_decomp_suite, buffer->frameBufferAligned,

@@ -400,7 +400,9 @@ static int mlpe_run_job(void)
     start(mlpe.args);
     /* 1728x864 took 13.4 ms on camera; give it 300 ms */
     int done = 0;
-    /* busy wait: msleep would round up to the 10 ms tick */
+    /* MLP4e: sleep through most of the job (~13 ms) so the reader task gets the CPU,
+     * then poll; msleep has a 10 ms tick */
+    msleep(10);
     while (get_us_clock() - t0 < 300000)
     {
         if (edmac_get_state(0x14) != 1) { done = 1; break; }
