@@ -115,6 +115,8 @@ struct mlp_stats
     uint64_t last_shown_us;
     int xres, yres, bpp, lj92, out_bpp, renderer;
     uint64_t eng_pack_us, eng_job_us, eng_blit_us;
+    uint64_t hdr_us, post_us, osd_us, rq_us;   /* MLP4c: block headers, posting to render, OSD, render task waiting for a frame */
+    uint64_t blk_t0;
     uint32_t eng_n, eng_job_max;
 };
 static struct mlp_stats mlp_stats;
@@ -200,6 +202,19 @@ static void mlp_stats_log(char *filename)
         fps10 / 10, fps10 % 10
     );
     FIO_WriteFile(f, line, MIN(len, (int) sizeof(line) - 1));
+
+    {
+        uint64_t total = mlp_stats.last_shown_us - mlp_stats.start_us;
+        len = snprintf(line, sizeof(line),
+            "  MLP4c per frame: reader headers %d.%d ms, waits for render %d.%d ms, posts %d.%d ms | render task idle %d.%d ms, osd %d.%d ms | %d ms per shown frame\n",
+            mlp_avg_ms10(mlp_stats.hdr_us, n) / 10, mlp_avg_ms10(mlp_stats.hdr_us, n) % 10,
+            mlp_avg_ms10(mlp_stats.wait_us, n) / 10, mlp_avg_ms10(mlp_stats.wait_us, n) % 10,
+            mlp_avg_ms10(mlp_stats.post_us, n) / 10, mlp_avg_ms10(mlp_stats.post_us, n) % 10,
+            mlp_avg_ms10(mlp_stats.rq_us, mlp_stats.frames_shown) / 10, mlp_avg_ms10(mlp_stats.rq_us, mlp_stats.frames_shown) % 10,
+            mlp_avg_ms10(mlp_stats.osd_us, mlp_stats.frames_shown) / 10, mlp_avg_ms10(mlp_stats.osd_us, mlp_stats.frames_shown) % 10,
+            mlp_stats.frames_shown ? (int)(total / mlp_stats.frames_shown / 1000) : 0);
+        FIO_WriteFile(f, line, MIN(len, (int) sizeof(line) - 1));
+    }
 
     if (mlv_play_engine)
     {
@@ -1870,10 +1885,13 @@ static void mlv_play_render_task(uint32_t priv)
         }
         
         /* is there something to render? */
+        uint64_t mlp_t_rq = get_us_clock();
         if(msg_queue_receive(mlv_play_queue_render, &buffer, 50))
         {
+            mlp_stats.rq_us += mlp_us_since(mlp_t_rq);
             continue;
         }
+        mlp_stats.rq_us += mlp_us_since(mlp_t_rq);
         
         /* if in pause mode, fetch a buffer for pause display and keep it */
         if(mlv_play_paused)
@@ -1898,6 +1916,7 @@ static void mlv_play_render_task(uint32_t priv)
         }
 
         mlv_play_render_frame(buffer, 1);
+        uint64_t mlp_t_osd = get_us_clock();
         
         /* if info display is requested, paint it. todo: thats OSD stuff, so it should be removed from here */
         if(mlv_play_info)
@@ -1952,6 +1971,8 @@ static void mlv_play_render_task(uint32_t priv)
             redraw_loop = 0;
         }
         
+        mlp_stats.osd_us += mlp_us_since(mlp_t_osd);
+
         /* finished displaying, requeue frame buffer for refilling */
         msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
     }
@@ -2191,6 +2212,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
         /* use the common header structure to get file size */
         mlv_hdr_t buf;
         
+        mlp_stats.blk_t0 = get_us_clock();
         FIO_SeekSkipFile(in_file, position, SEEK_SET);
         if(FIO_ReadFile(in_file, &buf, sizeof(mlv_hdr_t)) != sizeof(mlv_hdr_t))
         {
@@ -2319,6 +2341,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             
             /* now get a buffer from the queue */
             uint64_t mlp_t_wait = get_us_clock();
+            mlp_stats.hdr_us += (uint32_t)(mlp_t_wait - mlp_stats.blk_t0);
             while (msg_queue_receive(mlv_play_queue_empty, &buffer, 100) && !mlv_play_should_stop());
             mlp_stats.wait_us += mlp_us_since(mlp_t_wait);
 
@@ -2539,6 +2562,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 }
                 
                 /* queue frame buffer for rendering, retry if queue is full (happens in pause or for slow rendering) */
+                uint64_t mlp_t_post = get_us_clock();
                 while(1)
                 {
                     if(msg_queue_post(mlv_play_queue_render, (uint32_t) buffer))
@@ -2558,6 +2582,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                         break;
                     }
                 }
+                mlp_stats.post_us += mlp_us_since(mlp_t_post);
             }
         }
         block_xref_pos++;
