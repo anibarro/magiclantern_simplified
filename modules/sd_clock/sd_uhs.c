@@ -582,11 +582,25 @@ static MENU_UPDATE_FUNC(CRC_display)
     MENU_SET_VALUE("%#02x", (CRC << 0x17) >> 0x18);
 }
 
+/* the parent entry has no value of its own: show the frequency in use (was always "OFF") */
+static MENU_UPDATE_FUNC(sd_uhs_parent_update)
+{
+    static const char *f[] = { "OFF", "160MHz", "192MHz", "240MHz" };
+    if (!turned_on)
+        MENU_SET_VALUE("%s", sd_overclock ? "restart to apply" : "OFF");
+    else if (*(uint32_t *)0xC0400614 == 0x1d000601 && !is_camera("5D3", "*"))
+        MENU_SET_VALUE("%s (safe mode!)", f[sd_overclock & 3]);
+    else
+        MENU_SET_VALUE("%s", f[sd_overclock & 3]);
+    MENU_SET_ENABLED(turned_on);
+}
+
 static struct menu_entry sd_uhs_menu[] =
 {
     {
         .name = "SD Overclock",
         .select = menu_open_submenu,
+        .update = sd_uhs_parent_update,
         .children = (struct menu_entry[]){
             {
                 .priv = &sd_overclock,
@@ -681,8 +695,8 @@ static unsigned int sd_uhs_init()
                                                    " \n"
                                                    "(H): Hybrid clock speed. Will use 192MHz for Write, 160MHz for Read.\n"
                                                    "(H): Hybrid clock speed. Will use 240MHz for Write, 160MHz for Read.\n";
-        sd_uhs_menu[0].choices = sd_choices_5d3;
-        sd_uhs_menu[0].help2 = sd_choices_help2_5d3;
+        sd_uhs_menu[0].children[0].choices = sd_choices_5d3;
+        sd_uhs_menu[0].children[0].help2 = sd_choices_help2_5d3;
     }
 
     if (is_camera("EOSM", "*") || is_camera("EOSM2", "*") || is_camera("100D", "*"))
@@ -692,8 +706,8 @@ static unsigned int sd_uhs_init()
                                                       " \n"
                                                       " \n"
                                                       "(H): Hybrid clock speed. Will use 240MHz for Write, 192MHz for Read.\n";
-        sd_uhs_menu[0].choices = sd_choices_others;
-        sd_uhs_menu[0].help2 = sd_choices_help2_others;
+        sd_uhs_menu[0].children[0].choices = sd_choices_others;
+        sd_uhs_menu[0].children[0].help2 = sd_choices_help2_others;
     }
 
     menu_add("Prefs", sd_uhs_menu, COUNT(sd_uhs_menu));

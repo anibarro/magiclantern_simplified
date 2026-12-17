@@ -206,7 +206,7 @@ static void mlp_stats_log(char *filename)
         uint32_t en = mlp_stats.eng_n;
         len = snprintf(line, sizeof(line),
             "  MLP4 engine: %s%s, rd2 %s, %d strips x %d bands, in %dx%d, out %dx%d | %d fr: pack %d.%d ms, job %d.%d ms avg %d max, blit %d.%d ms\n",
-            mlpe.ok > 0 ? "on" : mlpe.ok < 0 ? "OFF: " : "not started", mlpe.ok < 0 ? mlpe.why : "",
+            mlpe.ok < 0 ? "OFF: " : en ? (mlpe.direct ? "on (14-bit in place)" : "on (repacked)") : "not used", mlpe.ok < 0 ? mlpe.why : "",
             mlpe.rd2_from_file ? "PH_RD2.BIN" : "zeros",
             mlpe.strips, mlpe.bands, mlpe.in_w, mlpe.in_h, mlpe.out_w, mlpe.out_h, en,
             mlp_avg_ms10(mlp_stats.eng_pack_us, en) / 10, mlp_avg_ms10(mlp_stats.eng_pack_us, en) % 10,
@@ -1790,7 +1790,7 @@ static void mlv_play_render_frame(frame_buf_t *buffer, int count)
     else
     {
         int engine_done = 0;
-        if (mlv_play_engine && mlpe.ok >= 0 && (buffer->bitDepth == 16 || buffer->bitDepth == 14))
+        if (mlv_play_engine && mlpe.ok >= 0)
         {
             if (mlpe_develop(buffer->frameBufferAligned, buffer->xRes, buffer->yRes, buffer->bitDepth))
             {

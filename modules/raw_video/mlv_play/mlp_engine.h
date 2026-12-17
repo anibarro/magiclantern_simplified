@@ -87,7 +87,7 @@ struct mlpe_state
     uint32_t *rd2;
     int rd2_from_file;
     /* geometry */
-    int w, h;               /* clip */
+    int w, h, direct;       /* clip; direct = engine reads the 14-bit frame in place */
     int strips, bands;
     int in_w, in_h, in_pitch;
     uint8_t *in;
@@ -216,10 +216,11 @@ static void mlpe_shutdown(void)
     if (mlpe.ok > 0) mlpe.ok = 0;
 }
 
-/* tiling for a clip of w x h; returns 0 if it does not fit */
-static int mlpe_setup_geometry(int w, int h)
+/* tiling for a clip of w x h; returns 0 if it does not fit.
+ * direct: no input buffer, Rd1 reads the 14-bit frame (pitch w * 14 / 8) in place */
+static int mlpe_setup_geometry(int w, int h, int direct)
 {
-    if (mlpe.w == w && mlpe.h == h && mlpe.in) return 1;
+    if (mlpe.w == w && mlpe.h == h && mlpe.direct == direct && mlpe.out) return 1;
     mlpe_free_geometry();
 
     /* strips of 288 output px (rounded to nearest), bands of 432 output rows (rounded up) */
@@ -230,9 +231,9 @@ static int mlpe_setup_geometry(int w, int h)
     int in_w = MAX(w, 288 * strips + 48);
     in_w = (in_w + 31) & ~31;
     int in_h = MAX(h + 1, MLPE_TILE_OUT_ROWS * bands + (MLPE_TILE_IN_ROWS - MLPE_TILE_OUT_ROWS)) + 2;
-    int pitch = in_w * 14 / 8;
+    int pitch = direct ? w * 14 / 8 : in_w * 14 / 8;
 
-    mlpe.in  = fio_malloc(pitch * in_h);
+    mlpe.in  = direct ? NULL : fio_malloc(pitch * in_h);
     mlpe.out_w = 288 * strips;
     mlpe.out_h = MLPE_TILE_OUT_ROWS * bands;
     mlpe.out_pitch = MLPE_TILE_OUT_X * strips;
@@ -240,13 +241,13 @@ static int mlpe_setup_geometry(int w, int h)
     mlpe.l8  = mlpe_list_copy((const uint32_t *) MLP3_LIST8_ROM, MLP3_LIST8_PAIRS);
     mlpe.l28 = mlpe_list_copy(mlp3_list28, (COUNT(mlp3_list28) - 1) / 2);
     mlpe.l32 = mlpe_list_copy(mlp3_list32, (COUNT(mlp3_list32) - 1) / 2);
-    if (!mlpe.in || !mlpe.out || !mlpe.l8 || !mlpe.l28 || !mlpe.l32)
+    if ((!direct && !mlpe.in) || !mlpe.out || !mlpe.l8 || !mlpe.l28 || !mlpe.l32)
     {
         mlpe_free_geometry();
         return 0;
     }
     /* padding stays zero (below black: shows as black) */
-    memset(UNCACHEABLE(mlpe.in), 0, pitch * in_h);
+    if (mlpe.in) memset(UNCACHEABLE(mlpe.in), 0, pitch * in_h);
 
     /* same register edits as MLP3 test C (1728x864 out from 1824x960 in, verified on camera) */
     int xn = strips - 1, yn = bands - 1;
@@ -279,11 +280,11 @@ static int mlpe_setup_geometry(int w, int h)
     mlpe.args[MLPE_A_LIST8]    = (uint32_t) mlpe.l8;
     mlpe.args[MLPE_A_LIST28]   = (uint32_t) mlpe.l28;
     mlpe.args[MLPE_A_LIST32]   = (uint32_t) mlpe.l32;
-    mlpe.args[MLPE_A_RD1_ADDR] = (uint32_t) UNCACHEABLE(mlpe.in);
+    mlpe.args[MLPE_A_RD1_ADDR] = mlpe.in ? (uint32_t) UNCACHEABLE(mlpe.in) : 0;   /* direct: set per frame */
     mlpe.args[MLPE_A_RD1_OFF]  = 0;
     mlpe.args[MLPE_A_WR1_ADDR] = (uint32_t) UNCACHEABLE(mlpe.out);
 
-    mlpe.w = w; mlpe.h = h;
+    mlpe.w = w; mlpe.h = h; mlpe.direct = direct;
     mlpe.strips = strips; mlpe.bands = bands;
     mlpe.in_w = in_w; mlpe.in_h = in_h; mlpe.in_pitch = pitch;
     return 1;
@@ -321,12 +322,36 @@ static int mlpe_fill_input(const void *frame, int w, int h, int bpp)
                 mlpe_pack8(p + k, s, 2);
         }
     }
-    else if (bpp == 14)
+    else if (bpp == 12)
     {
-        const uint8_t *src = CACHEABLE(frame);
-        int row = w * 14 / 8;
+        /* ML 12-bit packed: MSB-first bit stream in 16-bit words, 8 px in 6 words; << 2 to 14 bits */
+        const uint16_t *src = CACHEABLE(frame);
+        int blocks = w / 8;
+        int row_words = w * 12 / 16;
         for (int y = 0; y < h; y++)
-            memcpy(dst + y * mlpe.in_pitch, src + y * row, row);
+        {
+            uint16_t *o = (uint16_t *)(dst + y * mlpe.in_pitch);
+            const uint16_t *i = src + y * row_words;
+            for (int k = 0; k < blocks; k++, i += 6, o += 7)
+            {
+                uint32_t w0 = i[0], w1 = i[1], w2 = i[2], w3 = i[3], w4 = i[4], w5 = i[5];
+                uint32_t a = (w0 >> 4) << 2;
+                uint32_t b = (((w0 & 0xF) << 8) | (w1 >> 8)) << 2;
+                uint32_t c = (((w1 & 0xFF) << 4) | (w2 >> 12)) << 2;
+                uint32_t d = (w2 & 0xFFF) << 2;
+                uint32_t e = (w3 >> 4) << 2;
+                uint32_t f = (((w3 & 0xF) << 8) | (w4 >> 8)) << 2;
+                uint32_t g = (((w4 & 0xFF) << 4) | (w5 >> 12)) << 2;
+                uint32_t hh = (w5 & 0xFFF) << 2;
+                o[0] = (a << 2) | (b >> 12);
+                o[1] = ((b & 0xFFF) << 4) | (c >> 10);
+                o[2] = ((c & 0x3FF) << 6) | (d >> 8);
+                o[3] = ((d & 0xFF) << 8) | (e >> 6);
+                o[4] = ((e & 0x3F) << 10) | (f >> 4);
+                o[5] = ((f & 0xF) << 12) | (g >> 2);
+                o[6] = ((g & 0x3) << 14) | hh;
+            }
+        }
     }
     else
     {
@@ -392,10 +417,25 @@ static int mlpe_run_job(void)
 static int mlpe_develop(const void *frame, int w, int h, int bpp)
 {
     if (!mlpe_init()) return 0;
-    if (!mlpe_setup_geometry(w, h)) return 0;
+    if (bpp != 12 && bpp != 14 && bpp != 16) return 0;
+    if (w % 8) return 0;
+    int direct = (bpp == 14);
+    if (!mlpe_setup_geometry(w, h, direct)) return 0;
 
     uint64_t t0 = get_us_clock();
-    if (!mlpe_fill_input(frame, w, h, bpp)) return 0;
+    if (direct)
+    {
+        /* 14-bit: no copy. Rd1 starts at row 1 (the engine wants a green/blue row first)
+         * and column 8 (keeps the address 4-byte aligned: 14 + odd row pitch).
+         * It reads past the right edge and the last row; those output pixels are not shown. */
+        int row = w * 14 / 8;
+        mlpe.args[MLPE_A_RD1_ADDR] = (uint32_t) UNCACHEABLE(frame);
+        mlpe.args[MLPE_A_RD1_OFF]  = row + ((row & 3) ? 14 : 0);
+    }
+    else if (!mlpe_fill_input(frame, w, h, bpp))
+    {
+        return 0;
+    }
     mlpe.t_pack = (uint32_t)(get_us_clock() - t0);
 
     int ok = mlpe_run_job();
