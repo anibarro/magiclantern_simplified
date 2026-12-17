@@ -220,8 +220,9 @@ static void mlp_stats_log(char *filename)
     {
         uint32_t en = mlp_stats.eng_n;
         len = snprintf(line, sizeof(line),
-            "  MLP4 engine: %s%s, rd2 %s, %d strips x %d bands, in %dx%d, out %dx%d | %d fr: pack %d.%d ms, job %d.%d ms avg %d max, blit %d.%d ms\n",
+            "  MLP4 engine: %s%s, gain %d.%02d%s, rd2 %s, %d strips x %d bands, in %dx%d, out %dx%d | %d fr: pack %d.%d ms, job %d.%d ms avg %d max, blit %d.%d ms\n",
             mlpe.ok < 0 ? "OFF: " : en ? (mlpe.direct ? "on (14-bit in place)" : "on (repacked)") : "not used", mlpe.ok < 0 ? mlpe.why : "",
+            mlpe.gain_x100 / 100, mlpe.gain_x100 % 100, mlpe.gain_x100 != 100 ? (mlpe.gain_applied ? " applied" : " NOT applied") : "",
             mlpe.rd2_from_file ? "PH_RD2.BIN" : "zeros",
             mlpe.strips, mlpe.bands, mlpe.in_w, mlpe.in_h, mlpe.out_w, mlpe.out_h, en,
             mlp_avg_ms10(mlp_stats.eng_pack_us, en) / 10, mlp_avg_ms10(mlp_stats.eng_pack_us, en) % 10,
@@ -1812,7 +1813,7 @@ static void mlv_play_render_frame(frame_buf_t *buffer, int count)
         int engine_done = 0;
         if (mlv_play_engine && mlpe.ok >= 0)
         {
-            if (mlpe_develop(buffer->frameBufferAligned, buffer->xRes, buffer->yRes, buffer->bitDepth))
+            if (mlpe_develop(buffer->frameBufferAligned, buffer->xRes, buffer->yRes, buffer->bitDepth, buffer->blackLevel, buffer->whiteLevel))
             {
                 uint64_t tb = get_us_clock();
                 engine_done = mlpe_blit(buffer);
@@ -2500,7 +2501,9 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 /* hw16: the decoder unpacks to 16 bits per pixel in hardware, the renderer reads plain words */
                 int output_bpp = (raw_twk_available() || (mlv_play_hw16 && !mlp_force_p14)) ? 16 : 14;
                 /* MLP4e: 14-bit LJ92 for the engine: let the decoder write 14-bit packed, the engine reads it in place */
-                if (mlv_play_engine && mlpe.ok >= 0 && rawi_block.raw_info.bits_per_pixel == 14 && !raw_twk_available())
+                /* (not for reduced white level clips: those need the level LUT of the 16-bit path, MLP4f) */
+                if (mlv_play_engine && mlpe.ok >= 0 && rawi_block.raw_info.bits_per_pixel == 14 && !raw_twk_available()
+                    && !mlpe_needs_gain(rawi_block.raw_info.black_level, rawi_block.raw_info.white_level))
                 {
                     output_bpp = 14;
                 }

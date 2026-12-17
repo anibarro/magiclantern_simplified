@@ -97,9 +97,12 @@ struct mlpe_state
     /* last frame */
     uint32_t t_pack, t_job, t_total;
     int last_ok;
+    int gain_x100, gain_applied;    /* MLP4f: level correction for reduced white level clips */
 };
 
 static struct mlpe_state mlpe;
+static uint16_t *mlpe_lut = NULL;
+static int mlpe_lut_black = -1, mlpe_lut_white = -1;
 
 static uint32_t mlpe_fnv(const void *p, uint32_t n)
 {
@@ -212,6 +215,7 @@ static void mlpe_shutdown(void)
 {
     mlpe_free_geometry();
     if (mlpe.rd2) { fio_free(mlpe.rd2); mlpe.rd2 = NULL; }
+    if (mlpe_lut) { free(mlpe_lut); mlpe_lut = NULL; mlpe_lut_black = mlpe_lut_white = -1; }
     /* the lock entry is kept by Canon's resource manager; nothing to free here */
     if (mlpe.ok > 0) mlpe.ok = 0;
 }
@@ -306,8 +310,41 @@ static inline void mlpe_pack8(struct raw_pixblock *p, const uint16_t *v, int shi
     o[6] = ((g & 0x3) << 14) | h;
 }
 
+/* MLP4f: level LUT for clips that do not use the full 14-bit range
+ * (mlv_lite's reduced bit depth lossless modes lower the white level, e.g. 3817):
+ * 14-bit value -> black + (v - black) * (16200 - black) / (white - black). */
+#define MLPE_REF_WHITE 16200
+static int mlpe_needs_gain(int black14, int white14)
+{
+    return white14 > black14 && white14 < 12000;
+}
+static const uint16_t *mlpe_get_lut(int black14, int white14)
+{
+    if (!mlpe_needs_gain(black14, white14)) return NULL;
+    if (!mlpe_lut) mlpe_lut = malloc(16384 * 2);
+    if (!mlpe_lut) return NULL;
+    if (mlpe_lut_black != black14 || mlpe_lut_white != white14)
+    {
+        int range = white14 - black14;
+        for (int v = 0; v < 16384; v++)
+        {
+            int o = black14 + (v - black14) * (MLPE_REF_WHITE - black14) / range;
+            mlpe_lut[v] = COERCE(o, 0, 16383);
+        }
+        mlpe_lut_black = black14; mlpe_lut_white = white14;
+    }
+    return mlpe_lut;
+}
+
+static inline void mlpe_pack8_lut(struct raw_pixblock *p, const uint16_t *v, const uint16_t *lut)
+{
+    uint16_t t[8];
+    for (int i = 0; i < 8; i++) t[i] = lut[v[i] >> 2];
+    mlpe_pack8(p, t, 0);
+}
+
 /* frame -> padded engine input; bpp 16 (values in the top bits) or 14 packed */
-static int mlpe_fill_input(const void *frame, int w, int h, int bpp)
+static int mlpe_fill_input(const void *frame, int w, int h, int bpp, const uint16_t *lut)
 {
     uint8_t *dst = CACHEABLE(mlpe.in) + mlpe.in_pitch;   /* row 0 stays dummy */
     if (bpp == 16)
@@ -318,8 +355,12 @@ static int mlpe_fill_input(const void *frame, int w, int h, int bpp)
         {
             struct raw_pixblock *p = (struct raw_pixblock *) (dst + y * mlpe.in_pitch);
             const uint16_t *s = src + y * w;
-            for (int k = 0; k < blocks; k++, s += 8)
-                mlpe_pack8(p + k, s, 2);
+            if (lut)
+                for (int k = 0; k < blocks; k++, s += 8)
+                    mlpe_pack8_lut(p + k, s, lut);
+            else
+                for (int k = 0; k < blocks; k++, s += 8)
+                    mlpe_pack8(p + k, s, 2);
         }
     }
     else if (bpp == 12)
@@ -416,11 +457,17 @@ static int mlpe_run_job(void)
 }
 
 /* develop one frame into mlpe.out; returns 1 on success */
-static int mlpe_develop(const void *frame, int w, int h, int bpp)
+static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int white)
 {
     if (!mlpe_init()) return 0;
     if (bpp != 12 && bpp != 14 && bpp != 16) return 0;
     if (w % 8) return 0;
+    /* levels on the 14-bit scale */
+    int black14 = bpp == 16 ? black >> 2 : bpp == 12 ? black << 2 : black;
+    int white14 = bpp == 16 ? white >> 2 : bpp == 12 ? white << 2 : white;
+    const uint16_t *lut = (bpp == 16) ? mlpe_get_lut(black14, white14) : NULL;
+    mlpe.gain_x100 = mlpe_needs_gain(black14, white14) ? (MLPE_REF_WHITE - black14) * 100 / (white14 - black14) : 100;
+    mlpe.gain_applied = (lut != NULL);
     int direct = (bpp == 14);
     if (!mlpe_setup_geometry(w, h, direct)) return 0;
 
@@ -434,7 +481,7 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp)
         mlpe.args[MLPE_A_RD1_ADDR] = (uint32_t) UNCACHEABLE(frame);
         mlpe.args[MLPE_A_RD1_OFF]  = row + ((row & 3) ? 14 : 0);
     }
-    else if (!mlpe_fill_input(frame, w, h, bpp))
+    else if (!mlpe_fill_input(frame, w, h, bpp, lut))
     {
         return 0;
     }
