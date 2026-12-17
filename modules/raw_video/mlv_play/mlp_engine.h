@@ -95,6 +95,7 @@ struct mlpe_state
     uint8_t *in;
     uint32_t *out;
     int out_w, out_h, out_pitch;
+    int valid_w, valid_h;   /* MLP7b: output pixels made from real clip pixels (the rest read past the frame) */
     uint32_t *l8, *l28, *l32;
     /* last frame */
     uint32_t t_pack, t_job, t_total;
@@ -703,6 +704,22 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
         return 0;
     }
     mlpe.t_pack = (uint32_t)(get_us_clock() - t0);
+
+    /* MLP7b: the engine's filters need input around each output pixel: a strip of
+     * 288 output px reads 336..360 input px, a band of 432 rows reads 458 rows.
+     * The last output columns and rows therefore come from beyond the clip (the next
+     * row's start, or whatever follows the frame): magenta edges. Show only the part
+     * made from real pixels; in place, Rd1 also starts 1 row and maybe 8 px in. */
+    {
+        int col0 = 0;
+        if (direct)
+        {
+            int row = gw * direct / 8;
+            col0 = (row & 3) ? 8 : 0;
+        }
+        mlpe.valid_w = MAX(gw - col0 - (MLPE_TILE_IN_XB * 8 / 14 - 288), 64) & ~1;
+        mlpe.valid_h = MAX(gh - 1 - (MLPE_TILE_IN_ROWS - MLPE_TILE_OUT_ROWS), 32) & ~1;
+    }
 
     int ok = mlpe_run_job();
     mlpe.t_total = (uint32_t)(get_us_clock() - t0);

@@ -1789,6 +1789,7 @@ static int mlpe_blit_hw(frame_buf_t *buffer, struct vram_info *vram, int y1, int
     int vis_w = MIN(buffer->xRes, mlpe.out_w * d);
     int vis_h = MIN(buffer->yRes, mlpe.out_h * d);
     if (d == 2) { vis_w = MIN(vis_w, mlpe.w * 2); vis_h = MIN(vis_h, mlpe.h * 2); }
+    if (mlpe.valid_w) { vis_w = MIN(vis_w, mlpe.valid_w * d); vis_h = MIN(vis_h, mlpe.valid_h * d); }
 
     /* where the picture goes on the LCD; x in steps of 16 px (32 bytes) for the DMA */
     int dx0 = COERCE(RAW2LV_X(0), 0, width);
@@ -1868,7 +1869,7 @@ static int mlpe_blit(frame_buf_t *buffer)
     /* black outside the picture: only when the layout changes (MLP4e) */
     static uint32_t last_key = 0;
     static int last_hw = -1;
-    uint32_t layout = (buffer->xRes << 20) ^ (buffer->yRes << 8) ^ y1 ^ (y2 << 12) ^ lv2raw.sy ^ lv2raw.tx ^ (lv2raw.ty << 4) ^ (mlpe.dec << 28);
+    uint32_t layout = (buffer->xRes << 20) ^ (buffer->yRes << 8) ^ y1 ^ (y2 << 12) ^ lv2raw.sy ^ lv2raw.tx ^ (lv2raw.ty << 4) ^ (mlpe.dec << 28) ^ (mlpe.valid_w << 14) ^ (mlpe.valid_h << 2);
     uint32_t key = (uint32_t) vram->vram ^ layout;
     int clear = (key != last_key);
     last_key = key;
@@ -1891,6 +1892,7 @@ static int mlpe_blit(frame_buf_t *buffer)
     int d = mlpe.dec == 2 ? 2 : 1;
     int out_words = (d == 2 ? mlpe.w : mlpe.out_w) / 2;
     out_words = MIN(out_words, mlpe.out_w / 2);
+    if (mlpe.valid_w) out_words = MIN(out_words, mlpe.valid_w / 2);
     for (int k = 0; k < words; k++)
     {
         int x = LV2RAW_X(2 * k) / 2 / d;
@@ -1905,7 +1907,7 @@ static int mlpe_blit(frame_buf_t *buffer)
         uint32_t *dst_row = (uint32_t *)(vram->vram + y * pitch);
         int yr = LV2RAW_Y(y);
         if (yr >= 0) yr /= d;
-        if (yr < 0 || yr * d >= buffer->yRes || yr >= mlpe.out_h)
+        if (yr < 0 || yr * d >= buffer->yRes || yr >= mlpe.out_h || (mlpe.valid_h && yr >= mlpe.valid_h))
         {
             if (clear) memset(dst_row, 0, words * 4);
             continue;
