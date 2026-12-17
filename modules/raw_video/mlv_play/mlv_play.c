@@ -2242,8 +2242,11 @@ static void mlp_dec_post_render(frame_buf_t *buffer)
     mlp_stats.post_us += mlp_us_since(t);
 }
 
+static volatile int mlp_dec_broken = 0;       /* MLP6b: decoder task failed once: decode in the reader again */
+
 static void mlp_dec_task(void *unused)
 {
+    mlp_dec_task_state = 3;     /* alive */
     while (1)
     {
         uint32_t msg = 0;
@@ -2290,7 +2293,8 @@ static void mlp_dec_task(void *unused)
 /* start once per file; returns 1 if the decoder task runs */
 static int mlp_dec_start(void)
 {
-    if (mlp_dec_task_state == 1) return 1;
+    if (mlp_dec_broken) return 0;
+    if (mlp_dec_task_state == 1 || mlp_dec_task_state == 3) return 1;
     if (!mlp_dec_queue) mlp_dec_queue = msg_queue_create("mlp_dec_q", 4);
     for (int i = 0; i < 2; i++)
         if (!mlp_dec_slot_sem[i]) mlp_dec_slot_sem[i] = create_named_semaphore("mlp_dec_slot", SEM_CREATE_UNLOCKED);
@@ -2299,16 +2303,24 @@ static int mlp_dec_start(void)
     uint32_t m;
     while (!msg_queue_receive(mlp_dec_queue, &m, 1));
     mlp_dec_task_state = 1;
-    task_create("mlp_dec_task", 0x1d, 0x1000, mlp_dec_task, NULL);
+    /* MLP6b: Canon's decoder calls need a real stack (0x1000 was too small) */
+    task_create("mlp_dec_task", 0x1d, 0x4000, mlp_dec_task, NULL);
+    for (int i = 0; i < 50 && mlp_dec_task_state != 3; i++) msleep(10);
+    if (mlp_dec_task_state != 3)
+    {
+        mlp_dec_broken = 1;
+        return 0;
+    }
     return 1;
 }
 
 /* wait until every queued frame is decoded and handed on, then end the task */
 static void mlp_dec_stop(void)
 {
-    if (mlp_dec_task_state != 1) return;
+    if (mlp_dec_task_state != 3) { mlp_dec_task_state = 0; return; }
     msg_queue_post(mlp_dec_queue, 0);
-    for (int i = 0; i < 500 && mlp_dec_task_state == 1; i++) msleep(10);
+    for (int i = 0; i < 300 && mlp_dec_task_state == 3; i++) msleep(10);
+    if (mlp_dec_task_state == 3) mlp_dec_broken = 1;
     mlp_dec_task_state = 0;
 }
 
@@ -2665,7 +2677,15 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 if (mlp_async)
                 {
                     /* wait until the decoder is done with this slot's previous frame */
-                    while (take_semaphore(mlp_dec_slot_sem[mlp_slot], 100) && !mlv_play_should_stop());
+                    int waited = 0;
+                    while (take_semaphore(mlp_dec_slot_sem[mlp_slot], 100) && !mlv_play_should_stop() && ++waited < 30);
+                    if (waited >= 30)
+                    {
+                        /* MLP6b: the decoder stopped working: end this clip, decode in the reader from now on */
+                        mlp_dec_broken = 1;
+                        msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);
+                        break;
+                    }
                     if (mlv_play_should_stop())
                     {
                         give_semaphore(mlp_dec_slot_sem[mlp_slot]);
