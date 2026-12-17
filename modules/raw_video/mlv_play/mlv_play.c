@@ -3015,11 +3015,12 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                     
                     if (fps_timer_started)
                     {
-                        /* wait till it is time to render */
+                        /* wait till it is time to render; MLP10e: not while paused (no ticks
+                         * then since MLP10c: the first frame of a clip opened paused never came) */
                         uint32_t temp = 0;
                         while(msg_queue_receive(mlv_play_queue_fps, &temp, 50))
                         {
-                            if(mlv_play_should_stop())
+                            if(mlv_play_should_stop() || mlv_play_paused)
                             {
                                 break;
                             }
@@ -3289,7 +3290,7 @@ static void mlv_play_raw(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 uint32_t temp = 0;
                 while(msg_queue_receive(mlv_play_queue_fps, &temp, 50))
                 {
-                    if(mlv_play_should_stop())
+                    if(mlv_play_should_stop() || mlv_play_paused)
                     {
                         break;
                     }
