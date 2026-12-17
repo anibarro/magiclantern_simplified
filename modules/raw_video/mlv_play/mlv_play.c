@@ -2729,8 +2729,16 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             /* now get a buffer from the queue */
             uint64_t mlp_t_wait = get_us_clock();
             mlp_stats.hdr_us += (uint32_t)(mlp_t_wait - mlp_stats.blk_t0);
-            while (msg_queue_receive(mlv_play_queue_empty, &buffer, 100) && !mlv_play_should_stop());
+            int mlp_got = 0;
+            while (!(mlp_got = !msg_queue_receive(mlv_play_queue_empty, &buffer, 100)) && !mlv_play_should_stop()
+                   && !mlv_play_seek_frame && !mlv_play_seek_req);
             mlp_stats.wait_us += mlp_us_since(mlp_t_wait);
+
+            /* MLP9d: paused (all buffers held): a seek must not wait for a free buffer */
+            if (!mlp_got && !mlv_play_should_stop())
+            {
+                continue;
+            }
 
             if (mlv_play_should_stop())
             {

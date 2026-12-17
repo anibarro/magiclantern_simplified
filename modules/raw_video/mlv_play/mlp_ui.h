@@ -938,51 +938,29 @@ static int mlpu_th_next(void)
     return -1;
 }
 
-static void mlpu_thumb_task(void *unused)
+/* MLP9d: one piece of thumbnail work (cache, clip info or picture), run by the grid between key polls.
+ * 0: nothing left. (MLP9c ran this in its own task, which never started on the camera.) */
+static int mlpu_th_step(void)
 {
-    mlpu_log("  MLP9 thumbnail task started (%d clips)\n", mlpu_th_n);
-    mlpu_gamma_init();
-    while (!mlpu_th_quit)
+    int k = mlpu_th_next();
+    if (k < 0) return 0;
+    struct mlpu_thumb *t = &mlpu_th[k];
+    if (!t->info)
     {
-        if (take_semaphore(mlpu_th_lock, 100) != 0) continue;
-        int k = mlpu_th_quit ? -1 : mlpu_th_next();
-        if (k < 0)
-        {
-            give_semaphore(mlpu_th_lock);
-            msleep(100);
-            continue;
-        }
-        struct mlpu_thumb *t = &mlpu_th[k];
-        if (!t->info)
-        {
-            uint64_t t0 = get_us_clock();
-            if (mlpu_cache_load(t))
-            {
-                t->info = 1; t->pic = 1;
-            }
-            else
-            {
-                mlpu_read_info(t);
-                t->info = 1;
-            }
-            (void) t0;
-        }
-        else if (!t->pic)
-        {
-            const char *why = "";
-            uint64_t t0 = get_us_clock();
-            int ok = mlpu_build_picture(t, &why);
-            t->pic = ok ? 1 : -1;
-            if (ok) mlpu_cache_save(t);
-            mlpu_log("  MLP9 thumb %s: %s in %d ms\n", mlpu_basename(t->path), why, (int)((get_us_clock() - t0) / 1000));
-        }
-        mlpu_th_done++;
-        give_semaphore(mlpu_th_lock);
-        msleep(5);      /* let the grid and Canon's tasks run */
+        if (mlpu_cache_load(t)) { t->info = 1; t->pic = 1; }
+        else { mlpu_read_info(t); t->info = 1; }
     }
-    mlpu_task_free_buffers();
-    mlpu_log("  MLP9 thumbnail task ended\n");
-    mlpu_th_running = 0;
+    else if (!t->pic)
+    {
+        const char *why = "";
+        uint64_t t0 = get_us_clock();
+        int ok = mlpu_build_picture(t, &why);
+        t->pic = ok ? 1 : -1;
+        if (ok) mlpu_cache_save(t);
+        mlpu_log("  MLP9 thumb %s: %s in %d ms\n", mlpu_basename(t->path), why, (int)((get_us_clock() - t0) / 1000));
+    }
+    mlpu_th_done++;
+    return 1;
 }
 
 static uint8_t *mlpu_vram(void)
@@ -1099,8 +1077,8 @@ static int mlpu_grid_run(char *out, int out_len)
     top = MAX(sel / 3 - 1, 0) * 3;
     mlpu_th_top = top;
     mlpu_th_quit = 0;
-    mlpu_th_running = 1;
-    task_create("mlp_thumbs", 0x1f, 0x4000, mlpu_thumb_task, 0);
+    mlpu_gamma_init();
+    int work = 1;
 
     int full = 1, old_sel = sel;
     uint32_t seen_done = ~0;
@@ -1156,7 +1134,12 @@ static int mlpu_grid_run(char *out, int out_len)
         }
 
         uint32_t key;
-        if (msg_queue_receive(mlpu_grid_queue, &key, 100)) continue;
+        if (msg_queue_receive(mlpu_grid_queue, &key, work ? 10 : 100))
+        {
+            /* no key: make the next thumbnail (each step is short, keys stay responsive) */
+            if (work) work = mlpu_th_step();
+            continue;
+        }
 
         int x, y, dy;
         if (key == MODULE_KEY_TOUCH_1_FINGER || key == MODULE_KEY_UNTOUCH_1_FINGER)
@@ -1238,7 +1221,7 @@ static int mlpu_grid_run(char *out, int out_len)
         if (result) break;
     }
 
-    mlpu_th_stop();
+    mlpu_task_free_buffers();
     mlpu_log("  MLP9 grid: closed, result %d, task still running %d, '%s'\n", result, mlpu_th_running, out);
     if (result && !strlen(out) && n > 0) snprintf(out, out_len, "%s", mlpu_th[COERCE(sel, 0, n - 1)].path);
     if (result && !strlen(out)) result = 0;
