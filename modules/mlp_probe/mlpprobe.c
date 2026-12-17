@@ -90,6 +90,19 @@ static int hooked[3] = {0};
 static const char *status = "Idle";
 static char status_buf[64];
 
+/* Canon's engine register shadow (shamem_read FF2C1730: [0x4C330+8] | (reg & 0x3FFFF)) */
+#define SHAMEM_SIZE 0x40000
+static uint8_t *shadow_buf = NULL;
+static volatile int shadow_taken = 0;
+
+uint32_t mlp_shadow_base()
+{
+    if (MEM(0xFF2C1730) != 0xE59F1120 || MEM(0xFF2C1858) != 0x0004C330) return 0;
+    uint32_t b = MEM(0x4C330 + 8);
+    if (b & (SHAMEM_SIZE - 1)) return 0;
+    return b;
+}
+
 static inline uint32_t now_us()
 {
     return (uint32_t)(get_us_clock() - t_arm);
@@ -276,6 +289,17 @@ static void hook_start(uint32_t *regs, uint32_t *stack, uint32_t pc)
         p = put_block(p, TAG_CHAN, chan_offs[i], &s, sizeof(s));
     }
 
+    /* first develop: snapshot every engine register Canon has written (for MLP3 diffing) */
+    if (shadow_buf && !shadow_taken)
+    {
+        uint32_t sb = mlp_shadow_base();
+        if (sb)
+        {
+            memcpy(shadow_buf, (void *) sb, SHAMEM_SIZE);
+            shadow_taken = 1;
+        }
+    }
+
     n_start++;
     t_last_fod = h->t_us;
 }
@@ -402,6 +426,16 @@ static void log_args(const uint32_t *a)
 
 static void write_output()
 {
+    if (shadow_taken)
+    {
+        FILE *sf = FIO_CreateFile("ML/LOGS/SHAD_PH.BIN");
+        if (sf)
+        {
+            FIO_WriteFile(sf, shadow_buf, SHAMEM_SIZE);
+            FIO_CloseFile(sf);
+        }
+    }
+
     FILE *f = FIO_CreateFile("ML/LOGS/MLP2.BIN");
     if (f)
     {
@@ -412,9 +446,9 @@ static void write_output()
     log_f = FIO_CreateFile("ML/LOGS/MLP2.LOG");
     if (!log_f) return;
 
-    plog("MLP2c develop probe, EOS M 2.0.2 (hooks: FOD GetPathResources, FOD Start, LockEngineResources)\n");
-    plog("records: args %d start %d locks %d, bytes %d, dropped %d\n",
-        n_args, n_start, n_lock, used, dropped);
+    plog("MLP2d develop probe, EOS M 2.0.2 (hooks: FOD GetPathResources, FOD Start, LockEngineResources)\n");
+    plog("records: args %d start %d locks %d, bytes %d, dropped %d; shadow %s (base %08x)\n",
+        n_args, n_start, n_lock, used, dropped, shadow_taken ? "saved to SHAD_PH.BIN" : "not taken", mlp_shadow_base());
 
     uint32_t pos = 0;
     uint32_t engio_shown = 0;
@@ -528,6 +562,8 @@ static void probe_task()
 
     free(buf);
     buf = NULL;
+    if (shadow_buf) free(shadow_buf);
+    shadow_buf = NULL;
     busy = 0;
 }
 
@@ -552,6 +588,8 @@ static MENU_SELECT_FUNC(probe_arm)
         status = "No memory (1 MB)";
         return;
     }
+    shadow_buf = malloc(SHAMEM_SIZE);
+    shadow_taken = 0;
     used = dropped = 0;
     n_args = n_start = n_done = n_engio = n_lock = 0;
     t_last_fod = t_first_fod = 0;

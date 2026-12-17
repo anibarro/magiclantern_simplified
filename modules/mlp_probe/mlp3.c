@@ -32,6 +32,8 @@
 
 #include "mlp3_recipe.h"
 
+uint32_t mlp_shadow_base();   /* mlpprobe.c */
+
 /* ROM, EOS M 2.0.2 */
 #define FOD_STATE       0x55458         /* +0 event flag of a sync job, +4 IsInitialized */
 #define FOD_INIT        0xFF42C298
@@ -375,6 +377,11 @@ static int run_job(const char *tag, uint32_t *args, uint32_t *out, uint32_t out_
     configure(args);
     for (int i = 0; i < 3; i++) log_chan(tag, poll_ch[i]);
 
+    /* engine register shadow after configure: compare with the photo's (SHAD_PH.BIN from MLP2d) */
+    uint32_t sb = mlp_shadow_base();
+    uint8_t *shadow = sb ? malloc(0x40000) : NULL;
+    if (shadow) memcpy(shadow, (void *) sb, 0x40000);
+
     static uint32_t ptr[N_POLL][3];
     static uint8_t  st[N_POLL][3];
     uint32_t clk_run[8];
@@ -401,6 +408,13 @@ static int run_job(const char *tag, uint32_t *args, uint32_t *out, uint32_t out_
     int rr = release(fod_lock);
 
     mlog("%s: %d polls in %d us, release %d\n", tag, n, dt, rr);
+    if (shadow)
+    {
+        char name[32];
+        snprintf(name, sizeof(name), "ML/LOGS/SHAD_%s.BIN", tag);
+        mlog("%s: shadow %08x -> %s %s\n", tag, sb, name, dump_file(name, shadow, 0x40000) ? "saved" : "FAILED");
+        free(shadow);
+    }
     log_clk(tag, "running", clk_run);
     for (int k = 0; k < n; k++)
     {
@@ -555,7 +569,7 @@ static void mlp3_task()
     beep();
 
     FIO_RemoveFile("ML/LOGS/MLP3.LOG");
-    mlog("MLP3c develop test, EOS M 2.0.2. play mode %d, lv %d\n", is_play_mode(), lv);
+    mlog("MLP3d develop test, EOS M 2.0.2. play mode %d, lv %d\n", is_play_mode(), lv);
     if (clk_lv_ok) log_clk("-", "live view", clk_lv);
 
     uint32_t *args = malloc(MLP3_ARGS_WORDS * 4);
