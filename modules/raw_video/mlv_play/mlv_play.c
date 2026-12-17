@@ -52,6 +52,7 @@
 #include <fio-ml.h>
 #include "mlp_engine.h"
 #include "mlp_resize.h"
+#include "mlp_dbuf.h"
 
 /* uncomment for live debug messages */
 //~ #define trace_write(trace, fmt, ...) { printf(fmt, ## __VA_ARGS__); printf("\n"); msleep(500); }
@@ -96,6 +97,7 @@ static CONFIG_INT("play.stats", mlv_play_stats, 1);
 /* MLP4: develop on Canon's image engine (EOS M 2.0.2), CPU renderer otherwise */
 static CONFIG_INT("play.engine", mlv_play_engine, 1);
 static CONFIG_INT("play.hw_resize", mlv_play_hw_resize, 1);
+static CONFIG_INT("play.dbuf", mlv_play_dbuf, 1);   /* MLP7: double buffered LCD (no tearing) */
 
 /* MLP timing, all in microseconds; written by the reader and the render task */
 struct mlp_stats
@@ -133,6 +135,7 @@ static void mlp_stats_reset()
     mlp_stats.start_us = get_us_clock();
     mlpr.n = mlpr.errors = mlpr.busy = 0;
     mlpr.us = 0; mlpr.us_max = 0;
+    mlpd.flips = mlpd.waits = mlpd.timeouts = mlpd.rejects = 0; mlpd.wait_us_max = 0;
     /* MLP5b: after a failure, try the engine and the resizer again on the next clip / pass */
     if (mlpe.ok < 0) { mlpe.ok = 0; mlpe_timeouts = 0; }
     if (mlpr.ok < 0) mlpr.ok = 0;
@@ -253,6 +256,12 @@ static void mlp_stats_log(char *filename)
             mlpr.n, mlp_avg_ms10(mlpr.us, mlpr.n) / 10, mlp_avg_ms10(mlpr.us, mlpr.n) % 10, mlpr.us_max / 1000,
             mlpr.errors, mlpr.last_err, mlpr.busy, mlpr.state_before, mlpr.state_after,
             mlpr.sw, mlpr.sh, mlpr.dw, mlpr.dh);
+        FIO_WriteFile(f, line, MIN(len, (int) sizeof(line) - 1));
+        len = snprintf(line, sizeof(line),
+            "  MLP7 double buffer: %s%s | %d flips, %d waits (max %d.%d ms), %d timeouts, %d refused | Canon buffer %x\n",
+            !mlv_play_dbuf ? "off" : mlpd.ok < 0 ? "OFF: " : mlpd.flips ? "on" : "not used",
+            mlpd.ok < 0 ? mlpd.why : "",
+            mlpd.flips, mlpd.waits, mlpd.wait_us_max / 1000, (mlpd.wait_us_max / 100) % 10, mlpd.timeouts, mlpd.rejects, mlpd.orig);
         FIO_WriteFile(f, line, MIN(len, (int) sizeof(line) - 1));
     }
     FIO_CloseFile(f);
@@ -1767,10 +1776,11 @@ static int mlp_render(frame_buf_t *buffer)
 
 /* MLP5: engine output -> LCD buffer on Canon's resizer (filtered, no CPU pass).
  * Returns 1 if the resizer wrote the picture. */
-static int mlpe_blit_hw(frame_buf_t *buffer, struct vram_info *vram, int y1, int y2, int clear)
+static int mlpe_blit_hw(frame_buf_t *buffer, struct vram_info *vram, int y1, int y2, int clear, uint32_t layout)
 {
     int width = vram->width;
     int pitch = vram->pitch;
+    uint8_t *base = vram->vram;
     if (pitch & 3) return 0;
 
     /* the visible part of the engine output: clip size, cut to whole strips.
@@ -1798,19 +1808,45 @@ static int mlpe_blit_hw(frame_buf_t *buffer, struct vram_info *vram, int y1, int
     sx1 = MIN(sx1, ow); sy1 = MIN(sy1, oh);
     if (sx1 - sx0 < 32 || sy1 - sy0 < 16) return 0;
 
+    /* MLP7: into the buffer that is not on screen, then flip at the display's pace */
+    int dbuf = 0;
+    if (mlv_play_dbuf && mlpd.ok >= 0 && pitch == width * 2)
+    {
+        uint32_t *key = 0;
+        uint8_t *back = mlpd_back(vram->vram, width, vram->height, &key);
+        if (back)
+        {
+            base = back;
+            dbuf = 1;
+            if (!mlpd.active) { mlpd.key[0] = mlpd.key[1] = 0; }
+            clear = (*key != layout) || (layout == 0);
+            *key = layout;
+        }
+    }
+    if (!dbuf) mlpd_stop();
+
     if (clear)
     {
-        /* black around the picture, once per layout; written back before the DMA */
-        for (int y = y1; y < y2; y++)
+        /* black around the picture, once per layout and buffer; written back before the DMA */
+        if (dbuf)
         {
-            memset(vram->vram + y * pitch, 0, width * 2);
+            memset(base, 0, vram->height * pitch);
+        }
+        else for (int y = y1; y < y2; y++)
+        {
+            memset(base + y * pitch, 0, width * 2);
         }
         sync_caches();
     }
 
     uint8_t *src = (uint8_t *) mlpe.out + sy0 * mlpe.out_pitch + sx0 * 2;
-    uint8_t *dst = vram->vram + dy0 * pitch + dx0 * 2;
-    return mlpr_resize(src, mlpe.out_pitch / 2, sx1 - sx0, sy1 - sy0, dst, pitch / 2, dx1 - dx0, dy1 - dy0);
+    uint8_t *dst = base + dy0 * pitch + dx0 * 2;
+    if (!mlpr_resize(src, mlpe.out_pitch / 2, sx1 - sx0, sy1 - sy0, dst, pitch / 2, dx1 - dx0, dy1 - dy0))
+    {
+        return 0;
+    }
+    if (dbuf) mlpd_flip();
+    return 1;
 }
 
 /* MLP4: engine output (UYVY, signed chroma like the LCD) -> LCD buffer;
@@ -1832,18 +1868,21 @@ static int mlpe_blit(frame_buf_t *buffer)
     /* black outside the picture: only when the layout changes (MLP4e) */
     static uint32_t last_key = 0;
     static int last_hw = -1;
-    uint32_t key = (uint32_t) vram->vram ^ (buffer->xRes << 20) ^ (buffer->yRes << 8) ^ y1 ^ (y2 << 12) ^ lv2raw.sy ^ lv2raw.tx ^ (lv2raw.ty << 4);
+    uint32_t layout = (buffer->xRes << 20) ^ (buffer->yRes << 8) ^ y1 ^ (y2 << 12) ^ lv2raw.sy ^ lv2raw.tx ^ (lv2raw.ty << 4) ^ (mlpe.dec << 28);
+    uint32_t key = (uint32_t) vram->vram ^ layout;
     int clear = (key != last_key);
     last_key = key;
 
     if (mlv_play_hw_resize && mlpr.ok >= 0)
     {
-        if (mlpe_blit_hw(buffer, vram, y1, y2, clear || last_hw != 1))
+        if (mlpe_blit_hw(buffer, vram, y1, y2, clear || last_hw != 1, layout))
         {
             last_hw = 1;
             return 1;
         }
     }
+    /* the CPU copy draws into Canon's buffer: show that one again */
+    mlpd_stop();
     if (last_hw != 0) clear = 1;
     last_hw = 0;
 
@@ -1897,6 +1936,7 @@ static void mlv_play_render_frame(frame_buf_t *buffer, int count)
 
     if(raw_twk_available())
     {
+        mlpd_stop();
         raw_twk_render_ex(buffer->frameBufferAligned, buffer->xRes, buffer->yRes, buffer->bitDepth, mlv_play_quality, buffer->blackLevel);
         mlp_stats.renderer = MLP_RENDERER_TWK;
     }
@@ -1924,7 +1964,7 @@ static void mlv_play_render_frame(frame_buf_t *buffer, int count)
         {
             mlp_stats.renderer = MLP_RENDERER_ENGINE;
         }
-        else if (mlp_render(buffer))
+        else if (mlpd_stop(), mlp_render(buffer))
         {
             mlp_stats.renderer = MLP_RENDERER_MLP;
         }
@@ -2084,6 +2124,7 @@ static void mlv_play_render_task(uint32_t priv)
     
     /* only this task uses the MLP tables and the engine buffers */
     mlp_free_tables();
+    mlpd_shutdown();
     mlpe_shutdown();
     mlpr_shutdown();
     mlv_play_rendering = 0;
@@ -3725,5 +3766,6 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(mlv_play_hw16)
     MODULE_CONFIG(mlv_play_engine)
     MODULE_CONFIG(mlv_play_hw_resize)
+    MODULE_CONFIG(mlv_play_dbuf)
     MODULE_CONFIG(mlv_play_stats)
 MODULE_CONFIGS_END()

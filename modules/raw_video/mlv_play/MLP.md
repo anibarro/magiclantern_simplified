@@ -212,3 +212,16 @@ engine hw -> engine cpu -> color -> fast -> color14 -> fast14; MLP.LOG has an
 
 MLP code and documentation were generated with Anthropic Claude (see
 LLM_POLICY.md: not eligible for upstream as is).
+
+## MLP7: double buffering (no tearing)
+
+The resizer wrote each frame into the buffer the LCD was scanning, which tore the
+picture. `mlp_dbuf.h` keeps two 720x480 UYVY buffers; each frame is resized into the
+one that is off screen and the display is pointed at it with Canon's
+SetImageVramParameter wrapper `FF12FC54(addr, -, -, w, h, cbr, arg)` (as ImagePlayer's
+RefreshImageVram does). Event 26 handler `FF128888` stores the address at
+`0x3E650+0x118` and calls the callback when the buffer is in use; a rejected
+parameter calls it at once without storing the address. The next frame waits for
+that callback (200 ms timeout, then single buffer again). `FF12FD4C` waits forever
+and is not used. Other renderers switch back to Canon's buffer first (`mlpd_stop`).
+Config `play.dbuf` (default on); log line "MLP7 double buffer".
