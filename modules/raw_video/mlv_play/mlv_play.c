@@ -2687,6 +2687,22 @@ static void mlv_play(char *filename, FILE **chunk_files, uint32_t chunk_count)
     }
 }
 
+/* MLP: a finished .MLV with exactly one video frame is a silent picture (photo) */
+static int mlv_playlist_is_photo(const char *path)
+{
+    FILE *f = FIO_OpenFile(path, O_RDONLY | O_SYNC);
+    if (!f)
+    {
+        return 0;
+    }
+    mlv_file_hdr_t header;
+    int read = FIO_ReadFile(f, &header, sizeof(header));
+    FIO_CloseFile(f);
+    return read == sizeof(header)
+        && !strncmp((char *) header.fileMagic, "MLVI", 4)
+        && header.videoFrameCount == 1;
+}
+
 static void mlv_playlist_build_path(char *directory)
 {
     struct fio_file *file = alloc_fio_file();
@@ -2722,6 +2738,12 @@ static void mlv_playlist_build_path(char *directory)
         {
             char *suffix = &file_info.name[strlen(file_info.name) - 3];
             
+            /* MLP: full-res silent pictures are single-frame .MLV files; they are photos, not videos */
+            if(!strcmp("MLV", suffix) && mlv_playlist_is_photo(full_path))
+            {
+                continue;
+            }
+
             if(!strcmp("RAW", suffix) || !strcmp("MLV", suffix))
             {
                 playlist_entry_t *entry = malloc(sizeof(playlist_entry_t));
