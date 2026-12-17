@@ -1919,7 +1919,9 @@ static void mlv_play_render_task(uint32_t priv)
         uint64_t mlp_t_osd = get_us_clock();
         
         /* if info display is requested, paint it. todo: thats OSD stuff, so it should be removed from here */
-        if(mlv_play_info)
+        /* MLP4d: the text cost ~28 ms per frame; draw it every 8th frame only */
+        static uint32_t mlp_osd_count = 0;
+        if(mlv_play_info && (mlv_play_info == 2 || (mlp_osd_count++ % 8) == 0))
         {
             /* a simple way of forcing a redraw */
             if(mlv_play_info == 2)
@@ -1966,7 +1968,7 @@ static void mlv_play_render_task(uint32_t priv)
             }
             redraw_loop++;
         }
-        else
+        else if(!mlv_play_info)
         {
             redraw_loop = 0;
         }
@@ -2210,18 +2212,33 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
         FILE *in_file = chunk_files[in_file_num];
         
         /* use the common header structure to get file size */
+        /* MLP4d: read a whole VIDF header with the block header (one seek and one read less per frame) */
+        union { mlv_hdr_t hdr; mlv_vidf_hdr_t vidf; } hb;
         mlv_hdr_t buf;
+        int have_vidf = 0;
         
         mlp_stats.blk_t0 = get_us_clock();
         FIO_SeekSkipFile(in_file, position, SEEK_SET);
-        if(FIO_ReadFile(in_file, &buf, sizeof(mlv_hdr_t)) != sizeof(mlv_hdr_t))
+        if(FIO_ReadFile(in_file, &hb, sizeof(hb)) == sizeof(hb))
         {
-            bmp_printf(FONT_MED, 30, 190, "File ends prematurely during block header");
-            beep();
-            msleep(1000);
-            break;
+            buf = hb.hdr;
+            have_vidf = !memcmp(buf.blockType, "VIDF", 4);
         }
-        FIO_SeekSkipFile(in_file, position, SEEK_SET);
+        else
+        {
+            FIO_SeekSkipFile(in_file, position, SEEK_SET);
+            if(FIO_ReadFile(in_file, &buf, sizeof(mlv_hdr_t)) != sizeof(mlv_hdr_t))
+            {
+                bmp_printf(FONT_MED, 30, 190, "File ends prematurely during block header");
+                beep();
+                msleep(1000);
+                break;
+            }
+        }
+        if (!have_vidf)
+        {
+            FIO_SeekSkipFile(in_file, position, SEEK_SET);
+        }
         
         /* special case: if first block read, reset frame count as all MLVI blocks frame count will get accumulated */
         if(block_xref_pos == 0)
@@ -2327,9 +2344,9 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
         }
         else if(!memcmp(buf.blockType, "VIDF", 4))
         {
-            mlv_vidf_hdr_t vidf_block;
+            mlv_vidf_hdr_t vidf_block = hb.vidf;
             
-            if(FIO_ReadFile(in_file, &vidf_block, sizeof(mlv_vidf_hdr_t)) != sizeof(mlv_vidf_hdr_t))
+            if(!have_vidf && FIO_ReadFile(in_file, &vidf_block, sizeof(mlv_vidf_hdr_t)) != sizeof(mlv_vidf_hdr_t))
             {
                 bmp_printf(FONT_MED, 30, 190, "File ends prematurely during VIDF");
                 beep();
