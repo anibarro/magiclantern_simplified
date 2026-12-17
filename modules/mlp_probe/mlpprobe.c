@@ -106,6 +106,8 @@ static int ptr_ok(uint32_t p, uint32_t len)
     if (p & 1) return 0;
     if (p >= 0x1000 && p + len < 0x20000000) return 1;
     if (p >= 0x40001000 && p + len < 0x60000000) return 1;
+    /* Canon keeps many fixed register lists in ROM */
+    if (p >= 0xF8000000 && p + len > p) return 1;
     return 0;
 }
 
