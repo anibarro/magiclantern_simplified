@@ -229,7 +229,7 @@ static void mlp_stats_log(char *filename)
         len = snprintf(line, sizeof(line),
             "  MLP4 engine: %s%s (bpp %d, failed modes %x), gain %d.%02d%s, rd2 %s, %d strips x %d bands, in %dx%d, out %dx%d | %d fr: pack %d.%d ms, job %d.%d ms avg %d max, blit %d.%d ms\n",
             mlpe.ok < 0 ? "OFF: " : en ? (mlpe.direct ? "on (in place)" : mlpe.dec == 2 ? "on (half size, level LUT)" : "on (repacked)") : "not used", mlpe.ok < 0 ? mlpe.why : "", mlpe.direct, mlpe.bad_direct,
-            mlpe.gain_x100 / 100, mlpe.gain_x100 % 100, mlpe.gain_x100 != 100 ? (mlpe.gain_applied ? " applied" : " NOT applied") : "",
+            mlpe.gain_x100 / 100, mlpe.gain_x100 % 100, mlpe.gain_x100 != 100 ? (mlpe.gain_applied == 2 ? " on engine" : mlpe.gain_applied ? " applied" : " NOT applied") : "",
             mlpe.rd2_from_file ? "PH_RD2.BIN" : "zeros",
             mlpe.strips, mlpe.bands, mlpe.in_w, mlpe.in_h, mlpe.out_w, mlpe.out_h, en,
             mlp_avg_ms10(mlp_stats.eng_pack_us, en) / 10, mlp_avg_ms10(mlp_stats.eng_pack_us, en) % 10,
@@ -237,6 +237,15 @@ static void mlp_stats_log(char *filename)
             mlp_stats.eng_job_max / 1000,
             mlp_avg_ms10(mlp_stats.eng_blit_us, en) / 10, mlp_avg_ms10(mlp_stats.eng_blit_us, en) % 10);
         FIO_WriteFile(f, line, MIN(len, (int) sizeof(line) - 1));
+        if (mlpe_gain_black >= 0)
+        {
+            len = snprintf(line, sizeof(line),
+                "  MLP5d gain check (black %d white %d): %s method %d | mean Y: CPU exact %d, shading x gain %d, flat shading %d, channel gains %d, uncorrected %d\n",
+                mlpe_gain_black, mlpe_gain_white,
+                mlpe_gain_state == 1 ? "hardware gain" : mlpe_gain_state < 0 ? "no match (half size CPU path)" : "not decided",
+                mlpe_gain_method, mlpe_gain_y[0], mlpe_gain_y[1], mlpe_gain_y[2], mlpe_gain_y[3], mlpe_gain_y[4]);
+            FIO_WriteFile(f, line, MIN(len, (int) sizeof(line) - 1));
+        }
         len = snprintf(line, sizeof(line),
             "  MLP5 resize: %s%s%s | %d fr on hw, %d.%d ms avg %d max | refused %d (err %x), busy %d | state %d -> %d | %dx%d -> %dx%d\n",
             !mlv_play_hw_resize ? "off (cpu copy selected)" : mlpr.ok < 0 ? "OFF: " : mlpr.n ? "on" : "not used",
@@ -2587,7 +2596,8 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 /* MLP4e: 14-bit LJ92 for the engine: let the decoder write 14-bit packed, the engine reads it in place */
                 /* (not for reduced white level clips: those need the level LUT of the 16-bit path, MLP4f) */
                 if (mlv_play_engine && mlpe.ok >= 0 && rawi_block.raw_info.bits_per_pixel == 14 && !raw_twk_available()
-                    && !mlpe_needs_gain(rawi_block.raw_info.black_level, rawi_block.raw_info.white_level))
+                    && (!mlpe_needs_gain(rawi_block.raw_info.black_level, rawi_block.raw_info.white_level)
+                        || mlpe_hw_gain_ready(rawi_block.raw_info.black_level, rawi_block.raw_info.white_level)))
                 {
                     output_bpp = 14;
                 }
