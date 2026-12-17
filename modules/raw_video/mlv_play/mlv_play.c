@@ -397,7 +397,7 @@ static void mlv_play_next()
     {
         strncpy(mlv_play_next_filename, next.fullPath, sizeof(mlv_play_next_filename));
         mlv_play_stopfile = 1;
-        mlv_play_paused = 0;
+        /* MLP10b: stays paused, so clips can be browsed and played when found */
     }
 }
 
@@ -414,7 +414,7 @@ static void mlv_play_prev()
     {
         strncpy(mlv_play_next_filename, next.fullPath, sizeof(mlv_play_next_filename));
         mlv_play_stopfile = 1;
-        mlv_play_paused = 0;
+        /* MLP10b: stays paused, so clips can be browsed and played when found */
     }
 }
 
@@ -3314,6 +3314,10 @@ static void mlv_play_raw(char *filename, FILE **chunk_files, uint32_t chunk_coun
 static void mlv_play(char *filename, FILE **chunk_files, uint32_t chunk_count)
 {
     mlv_play_stopfile = 0;
+    /* MLP10b: a frame of the previous clip held while paused is let go, and
+     * the paused view shows this clip's first frame with its info */
+    mlv_play_seek_gen++;
+    if (mlv_play_paused && mlv_play_info == 1) mlv_play_info = 2;
     
     if(mlv_play_is_mlv(chunk_files[0]))
     {
