@@ -120,6 +120,8 @@ static void mlpu_log(const char *fmt, ...);
 static volatile uint32_t mlpu_cur_frame = 0, mlpu_total_frames = 0, mlpu_fps1000 = 0;
 static volatile uint32_t mlv_play_seek_req = 0;     /* 1 + position in 1/1000 of the clip */
 static volatile uint32_t mlv_play_seek_gen = 0;
+static volatile uint32_t mlv_play_seek_frame = 0;   /* MLP9c: 1 + video frame to show */
+static int mlpu_seek_mode = 0;                      /* MLP9c: Up selected the timeline handle */
 static volatile int mlpu_grid_active = 0;           /* grid view owns the screen and the engine */
 static volatile int mlpu_render_parked = 0;
 static volatile int mlv_play_grid_req = 0;
@@ -284,7 +286,13 @@ static void mlpu_bar_draw_timeline(void)
     bmp_fill(COLOR_GRAY(40), MLPU_TL_X0, ty, tw, 6);
     int px = total ? (int)((uint64_t) tw * cur / total) : 0;
     if (px > 0) bmp_fill(COLOR_WHITE, MLPU_TL_X0, ty, px, 6);
-    bmp_fill(COLOR_ORANGE, MLPU_TL_X0 + px - 4, ty - 5, 8, 16);
+    if (mlpu_seek_mode)
+    {
+        /* selected handle: bigger, with a blue frame */
+        bmp_fill(COLOR_BLUE, MLPU_TL_X0 + px - 8, ty - 9, 16, 24);
+        bmp_fill(COLOR_ORANGE, MLPU_TL_X0 + px - 5, ty - 6, 10, 18);
+    }
+    else bmp_fill(COLOR_ORANGE, MLPU_TL_X0 + px - 4, ty - 5, 8, 16);
     mlpu_bar_drawn_frame = cur;
 }
 
@@ -297,9 +305,10 @@ static void mlpu_bar_draw(void)
         const char *name; char sub[32];
         mlpu_btn_label(b, &name, sub, sizeof(sub));
         int x = b * MLPU_BTN_W;
-        int bg = (b == mlpu_bar_sel) ? COLOR_BLUE : COLOR_BG;
+        int hl = (b == mlpu_bar_sel) && !mlpu_seek_mode;
+        int bg = hl ? COLOR_BLUE : COLOR_BG;
         int fg = !mlpu_btn_enabled(b) ? COLOR_GRAY(35) : (b == MLPU_B_DEL) ? COLOR_RED : COLOR_WHITE;
-        if (b == mlpu_bar_sel) bmp_fill(COLOR_BLUE, x + 2, MLPU_BTN_Y, MLPU_BTN_W - 4, MLPU_BTN_H);
+        if (hl) bmp_fill(COLOR_BLUE, x + 2, MLPU_BTN_Y, MLPU_BTN_W - 4, MLPU_BTN_H);
         bmp_printf(FONT(FONT_MED, fg, bg) | FONT_ALIGN_CENTER, x + MLPU_BTN_W / 2, MLPU_BTN_Y + (sub[0] ? 2 : 10), "%s", name);
         if (sub[0])
         {
@@ -312,6 +321,7 @@ static void mlpu_bar_hide(void)
 {
     if (!mlpu_bar_shown) return;
     mlpu_bar_shown = 0;
+    mlpu_seek_mode = 0;
     bmp_fill(COLOR_EMPTY, 0, MLPU_BAR_Y, 720, MLPU_BAR_H);
 }
 
@@ -390,6 +400,20 @@ static int mlpu_bar_tap(int x, int y)
     return 1;
 }
 
+/* MLP9c: move the timeline handle by some frames (paused: 1 frame, playing: 1 second) */
+static void mlpu_seek_step(int dir, int big)
+{
+    uint32_t total = mlpu_total_frames;
+    if (!total) return;
+    int step = 1;
+    if (big || !mlv_play_paused) step = MAX((int)((mlpu_fps1000 + 500) / 1000), 1);
+    int f = (int) mlpu_cur_frame + dir * step;
+    f = COERCE(f, 0, (int) total - 1);
+    mlpu_cur_frame = f;
+    mlv_play_seek_frame = 1 + f;
+    mlpu_bar_draw_timeline();
+}
+
 /* the OSD task: keys and touch while a clip plays */
 static void mlpu_osd_task(void *priv)
 {
@@ -440,6 +464,30 @@ static void mlpu_osd_task(void *priv)
                         mlpu_bar_show();
                     }
                 }
+                continue;
+            }
+
+            /* MLP9c: Up selects the timeline handle; Left/Right (or wheel) move it */
+            if (mlpu_seek_mode && mlpu_bar_shown)
+            {
+                int handled = 1;
+                switch (key)
+                {
+                    case MODULE_KEY_PRESS_LEFT:  mlpu_seek_step(-1, 0); break;
+                    case MODULE_KEY_PRESS_RIGHT: mlpu_seek_step(1, 0); break;
+                    case MODULE_KEY_WHEEL_UP: case MODULE_KEY_WHEEL_LEFT:   mlpu_seek_step(-1, 1); break;
+                    case MODULE_KEY_WHEEL_DOWN: case MODULE_KEY_WHEEL_RIGHT: mlpu_seek_step(1, 1); break;
+                    case MODULE_KEY_PRESS_UP: break;
+                    case MODULE_KEY_PRESS_DOWN: case MODULE_KEY_PRESS_SET: case MODULE_KEY_JOY_CENTER:
+                        mlpu_seek_mode = 0; mlpu_bar_draw(); break;
+                    default: handled = 0; mlpu_seek_mode = 0; break;
+                }
+                if (handled) continue;
+            }
+            if (key == MODULE_KEY_PRESS_UP && !mlv_play_zoom && mlpu_total_frames)
+            {
+                mlpu_seek_mode = 1;
+                if (!mlpu_bar_shown) mlpu_bar_show(); else mlpu_bar_draw();
                 continue;
             }
 
@@ -1022,7 +1070,7 @@ static int mlpu_grid_run(char *out, int out_len)
     if (!mlpu_th_lock) mlpu_th_lock = create_named_semaphore("mlp_thumbs", SEM_CREATE_UNLOCKED);
     mlpu_log("MLP9 grid: queue %x lock %x task running %d, %d clips\n", mlpu_grid_queue, mlpu_th_lock, mlpu_th_running, mlv_playlist_entries);
     if (!mlpu_grid_queue || !mlpu_th_lock || mlpu_th_running) return 0;
-    { uint32_t k; while (!msg_queue_receive(mlpu_grid_queue, &k, 0)); }
+    mlv_play_flush_queue(mlpu_grid_queue);   /* DryOS: a 0 timeout waits forever */
 
     int n = mlv_playlist_entries;
     if (n <= 0) return 0;

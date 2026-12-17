@@ -2503,6 +2503,24 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             mlv_play_paused = 1;
         }
 
+        /* MLP9c: seek to a video frame (timeline handle moved with the keys) */
+        if (mlv_play_seek_frame)
+        {
+            uint32_t want = mlv_play_seek_frame - 1, n = 0, target = block_xref->entryCount;
+            mlv_play_seek_frame = 0;
+            for (uint32_t i = 0; i < block_xref->entryCount; i++)
+            {
+                if (xrefs[i].frameType != MLV_FRAME_VIDF) continue;
+                if (n++ == want) { target = i; break; }
+            }
+            if (target < block_xref->entryCount)
+            {
+                block_xref_pos = target;
+                mlv_play_seek_gen++;
+                mlv_play_flush_queue(mlv_play_queue_fps);
+            }
+        }
+
         /* MLP8: seek from the timeline: next video frame at or after that point */
         if (mlv_play_seek_req)
         {
