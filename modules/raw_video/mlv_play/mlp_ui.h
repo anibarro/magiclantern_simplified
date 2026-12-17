@@ -125,8 +125,27 @@ static int mlpu_seek_mode = 0;                      /* MLP9c: Up selected the ti
 static volatile int mlpu_grid_active = 0;           /* grid view owns the screen and the engine */
 static volatile int mlpu_render_parked = 0;
 static volatile int mlv_play_grid_req = 0;
-static int mlpu_info_shown = 0;                     /* info text is on screen (render task) */
+static int mlpu_info_shown = 0;                     /* height of the info panel on screen (OSD task) */
+/* MLP10d: the render task only publishes what is on screen; the OSD task alone draws
+ * text and bar over it, so they never fight over the overlay */
+static screen_msg_t mlpu_info_msg;
+static volatile uint32_t mlpu_info_gen = 0;
+static volatile int mlpu_video_dirty = 0;           /* screen cleared: the paused frame is drawn again */
+static void mlp_draw_info(const screen_msg_t *m);
+static void mlp_clear_info(void);
 static struct msg_queue *mlpu_grid_queue = 0;
+
+static void mlpu_publish(frame_buf_t *b)
+{
+    mlpu_cur_frame = b->frameNo;
+    mlpu_total_frames = b->frameTotal;
+    mlpu_fps1000 = b->fps1000;
+    if (memcmp(&mlpu_info_msg, &b->messages, sizeof(screen_msg_t)))
+    {
+        memcpy(&mlpu_info_msg, &b->messages, sizeof(screen_msg_t));
+        mlpu_info_gen++;
+    }
+}
 
 static void mlpu_fmt_time(char *s, int len, uint32_t frames, uint32_t fps1000)
 {
@@ -414,6 +433,29 @@ static void mlpu_seek_step(int dir, int big)
     mlpu_bar_draw_timeline();
 }
 
+/* MLP10d: the whole overlay follows one rule, checked by the OSD task before every key wait:
+ * paused = info panel (if enabled) + bar; playing = nothing, except the bar for 3 s after a key */
+static uint32_t mlpu_info_drawn_gen = 0;
+static void mlpu_overlay_update(void)
+{
+    if (mlv_play_render_abort || mlv_play_grid_req || mlpu_grid_active) return;
+    int want_info = mlv_play_info && mlv_play_paused && mlpu_info_gen;
+    if (want_info)
+    {
+        if (mlv_play_info == 2 || !mlpu_info_shown || mlpu_info_drawn_gen != mlpu_info_gen)
+        {
+            if (mlv_play_info == 2) mlv_play_info = 1;
+            mlp_draw_info(&mlpu_info_msg);
+            mlpu_info_drawn_gen = mlpu_info_gen;
+        }
+    }
+    else if (mlpu_info_shown)
+    {
+        mlp_clear_info();
+    }
+    if (mlv_play_paused && !mlpu_bar_shown) mlpu_bar_show();
+}
+
 /* the OSD task: keys and touch while a clip plays */
 static void mlpu_osd_task(void *priv)
 {
@@ -427,6 +469,7 @@ static void mlpu_osd_task(void *priv)
     TASK_LOOP
     {
         uint32_t key;
+        mlpu_overlay_update();
         int got = !msg_queue_receive(mlv_play_queue_osd, &key, 100);
         if (mlv_play_render_abort) break;
 
@@ -439,10 +482,11 @@ static void mlpu_osd_task(void *priv)
         }
 
         /* MLP10c: a new clip cleared the screen: the bar comes back (always while paused) */
-        if (got && !key && (mlpu_bar_shown || mlv_play_paused) && !mlv_play_grid_req)
+        if (got && !key)
         {
-            mlpu_bar_show();
-            last_paused = mlv_play_paused;
+            /* the screen was cleared: nothing of ours is on it any more */
+            mlpu_info_shown = 0;
+            if ((mlpu_bar_shown || mlv_play_paused) && !mlv_play_grid_req) { mlpu_bar_show(); last_paused = mlv_play_paused; }
             continue;
         }
 

@@ -2052,17 +2052,17 @@ static void mlv_play_render_frame(frame_buf_t *buffer, int count)
 }
 
 /* MLP8: clip info text; only drawn while paused (it cost frames while playing) */
-static void mlp_draw_info(frame_buf_t *buffer)
+static void mlp_draw_info(const screen_msg_t *m)
 {
     /* MLP9: a panel at the top: clip name large, date right; format and lens below in grey */
     int h1 = fontspec_height(FONT_LARGE), h2 = fontspec_height(FONT_MED);
     int ph = 10 + h1 + 4 + h2 + 10 + (mlv_play_stats ? h2 + 4 : 0);
     bmp_fill(COLOR_BG, 0, 0, 720, ph);
     bmp_fill(COLOR_ORANGE, 0, ph - 2, 720, 2);
-    bmp_printf(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BG), 16, 8, "%s", buffer->messages.topLeft);
-    bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG) | FONT_ALIGN_RIGHT, 704, 8 + (h1 - h2) / 2, "%s", buffer->messages.topRight);
-    bmp_printf(FONT(FONT_MED, COLOR_GRAY(75), COLOR_BG), 16, 10 + h1 + 4, "%s", buffer->messages.botLeft);
-    bmp_printf(FONT(FONT_MED, COLOR_GRAY(75), COLOR_BG) | FONT_ALIGN_RIGHT, 704, 10 + h1 + 4, "%s", buffer->messages.botRight);
+    bmp_printf(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BG), 16, 8, "%s", m->topLeft);
+    bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG) | FONT_ALIGN_RIGHT, 704, 8 + (h1 - h2) / 2, "%s", m->topRight);
+    bmp_printf(FONT(FONT_MED, COLOR_GRAY(75), COLOR_BG), 16, 10 + h1 + 4, "%s", m->botLeft);
+    bmp_printf(FONT(FONT_MED, COLOR_GRAY(75), COLOR_BG) | FONT_ALIGN_RIGHT, 704, 10 + h1 + 4, "%s", m->botRight);
     if (mlv_play_stats)
     {
         char stats[96];
@@ -2082,7 +2082,8 @@ static void mlp_clear_info(void)
 static void mlv_play_render_task(uint32_t priv)
 {
     frame_buf_t *buffer_paused = NULL;
-    uint32_t paused_info_drawn = 0;
+    frame_buf_t *paused_shown = NULL;      /* MLP10d: buffer_paused is on screen */
+    uint32_t paused_t = 0;
     
     TASK_LOOP
     {
@@ -2109,7 +2110,7 @@ static void mlv_play_render_task(uint32_t priv)
                 buffer_paused = NULL;
             }
             mlpd_stop();
-            mlpu_info_shown = 0;
+            paused_shown = NULL;
             mlpu_render_parked = 1;
             msleep(20);
             continue;
@@ -2125,17 +2126,16 @@ static void mlv_play_render_task(uint32_t priv)
         
         if(mlv_play_paused && !mlv_play_should_stop() && buffer_paused)
         {
-            mlv_play_render_frame(buffer_paused, 0);
-            mlpu_cur_frame = buffer_paused->frameNo;
-            mlpu_total_frames = buffer_paused->frameTotal;
-            mlpu_fps1000 = buffer_paused->fps1000;
-            if (mlv_play_info && (mlv_play_info == 2 || !mlpu_info_shown || paused_info_drawn != buffer_paused->frameNo + 1))
+            /* MLP10d: drawn once (again only if the screen was cleared); the OSD task draws all text */
+            if (paused_shown != buffer_paused || mlpu_video_dirty || get_ms_clock() - paused_t > 1000)
             {
-                if (mlv_play_info == 2) mlv_play_info = 1;
-                mlp_draw_info(buffer_paused);
-                paused_info_drawn = buffer_paused->frameNo + 1;
+                mlpu_video_dirty = 0;
+                mlv_play_render_frame(buffer_paused, 0);
+                mlpu_publish(buffer_paused);
+                paused_shown = buffer_paused;
+                paused_t = get_ms_clock();
             }
-            msleep(100);
+            msleep(20);
             continue;
         }
         
@@ -2158,8 +2158,11 @@ static void mlv_play_render_task(uint32_t priv)
         /* if in pause mode, fetch a buffer for pause display and keep it */
         if(mlv_play_paused)
         {
+            /* MLP10d: give back the one held so far (it leaked when frames
+             * arrived while switching clips paused: buffers ran out, playback died) */
+            if (buffer_paused) msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer_paused);
             buffer_paused = buffer;
-            paused_info_drawn = 0;
+            paused_shown = NULL;
             continue;
         }
         else if(buffer_paused)
@@ -2179,14 +2182,8 @@ static void mlv_play_render_task(uint32_t priv)
         }
 
         mlv_play_render_frame(buffer, 1);
-        mlpu_cur_frame = buffer->frameNo;
-        mlpu_total_frames = buffer->frameTotal;
-        mlpu_fps1000 = buffer->fps1000;
         uint64_t mlp_t_osd = get_us_clock();
-        
-        /* MLP8: no text while playing */
-        mlp_clear_info();
-        
+        mlpu_publish(buffer);
         mlp_stats.osd_us += mlp_us_since(mlp_t_osd);
 
         /* finished displaying, requeue frame buffer for refilling */
@@ -2247,11 +2244,9 @@ static void mlv_play_clear_screen()
     vram_clear_lv();
     clrscr();
     
-    /* update OSD */
+    /* MLP10d: the OSD task redraws text and bar, the render task the paused frame */
+    mlpu_video_dirty = 1;
     msg_queue_post(mlv_play_queue_osd, (uint32_t) 0);
-    
-    /* force redraw of info lines */
-    mlv_play_info = mlv_play_info ? 2 : 0;
 }
 
 static void mlv_play_fps_tick(int expiry_value, void *priv)
