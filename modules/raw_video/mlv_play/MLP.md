@@ -81,6 +81,49 @@ Use playback mode `all` (not `exact`), so frames are not dropped on purpose.
 - Uncompressed clips: engine unpack (DSUNPACK -> PACK16, as `raw_twk` does on
   the 5D3), once the EOS M register set and free channels are confirmed.
 
+## ROM findings (EOS M 2.0.2, ROM1 at 0xFF000000)
+
+Canon's still develop (RAW in memory -> YUV) runs on the engine through
+`./DevelopPath/FourIn3OutDevelopPath.c`. This is the same driver family as
+`DecodeLosslessRawPath` and `TwoInTwoOutJpegPath`, which ML already drives
+from `silent/lossless.c`.
+
+| Address | Function (from its log strings) |
+| --- | --- |
+| FF42C3C0 | RegisterFourIn3OutDevelopPathCompleteCBR(id, cbr, arg) (ids 0, 1, 4) |
+| FF42C468 | UnregisterFourIn3OutDevelopPathCompleteCBR |
+| FF42D430 | GetPathResources (locks the engine resources) |
+| FF42D58C | start |
+| FF42D5C4 | stop |
+| FF42C5D0 / FF42C5E0 | release / UnLockEngineResources |
+| FF42CBA4 | programs the EDMACs: RD1..RD4 in, WR1..WR3 out, PPR tables, obinteg (C0F0E000), C0F1A000, Lucky (C0F20000/C0F21000) |
+| 0x55458 | driver state (RAM) |
+
+Callers: `Exe SmallMem1ToYuv` (FF16F0C0) and `Exec Mem1ToYuv` (FF16F4F0) in
+the still develop sequence. Both first look up Canon's develop parameter
+objects `JPEG_OBWB`, `LUCKY_ANGEL`, `CORRECT_DATA`, `VARIABLE_DATA` (and
+`ENABLE_FLAG`, `LUCKY` for Mem1ToYuv), then call GetPathResources -> register
+CBR -> start. `SmallMem1ToYuv` is the reduced-size develop (quick review
+size), which is what a player needs: debayer + colour + downscale in one engine pass.
+
+Other paths found, possibly useful for scaling YUV after a CPU or engine
+step: `EekoResizeLittleYuvPath`, `EekoFilteringResizePath`,
+`EekoResizeYuvPathCore`, `DecodeJpegToResizeYuvPath`. Ruled out:
+`VramDevelopPath` (FF3FCFD8) is Live View's display path (VramDianaDev),
+and `TwoInOneOutDevelopPath` (state 0x54F0C) is the two-input engine family
+that livecomp's max job belongs to.
+
+### Plan for the engine develop
+
+- MLP2 (probe): a module that hooks the FourIn3Out calls (fingerprinted, as
+  in livecomp). It logs and dumps the argument block, the engio command
+  lists and the parameter objects while the camera develops one normal RAW
+  photo. Nothing is driven yet, so it is low risk.
+- MLP3: replay that recipe from mlv_play with the MLV frame as RD1 (geometry
+  and black/white adjusted, reduced output size), output written into a YUV
+  buffer and copied (EDMAC) to the LCD buffer. Fall back to the MLP1 renderer
+  on any refusal.
+
 ## Provenance
 
 MLP code and documentation were generated with Anthropic Claude (see
