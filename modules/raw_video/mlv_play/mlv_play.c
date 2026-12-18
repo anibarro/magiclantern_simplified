@@ -2488,6 +2488,10 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
     mlp_stats_reset();
     if (mlpa.ok >= 0) { snprintf(mlpa.why, sizeof(mlpa.why), "clip has no sound"); mlpa.starts = mlpa.buffers = 0; }
     
+    /* The index is time-sorted: WAVI need not precede the first VIDF. */
+    if (mlv_play_sound)
+        mlpa_prepare(filename, chunk_files, chunk_count, xrefs, block_xref->entryCount);
+
     uint32_t block_xref_pos = 0;
     while(1)
     {
@@ -2553,8 +2557,8 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             break;
         }
 
-        /* if in exact playback and this is a skippable VIDF frame (MLP11: also while sound plays) */
-        if(mlv_play_exact_fps || mlpa.playing)
+        /* Pace audio clips even before SoundDev starts, so the first pass cannot outrun it. */
+        if(mlv_play_exact_fps || (mlv_play_sound && mlpa.clip && mlpa_phase == 2))
         {
             if (xrefs[block_xref_pos].frameType == MLV_FRAME_VIDF)
             {
@@ -3015,7 +3019,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 }
                 
                 
-                if (mlv_play_exact_fps || mlpa.playing)
+                if (mlv_play_exact_fps || (mlv_play_sound && mlpa.clip && mlpa_phase == 2))
                 {
                     if (!fps_timer_started)
                     {
