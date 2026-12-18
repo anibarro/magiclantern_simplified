@@ -182,6 +182,7 @@ static void mlp_stats_line(char *buf, int len)
 
 /* one summary line per played file in ML/LOGS/MLP.LOG */
 static int mlpu_log_line(char *line, int len);
+static int mlpa_log_line(char *line, int len);
 
 static void mlp_stats_log(char *filename)
 {
@@ -267,6 +268,8 @@ static void mlp_stats_log(char *filename)
             mlpd.ok < 0 ? mlpd.why : "",
             mlpd.flips, mlpd.flip_cbrs, mlpd.waits, mlpd.wait_us_max / 1000, (mlpd.wait_us_max / 100) % 10, mlpd.timeouts, mlpd.rejects,
             mlpd.enable_retries, mlpd.enable_fails, mlpd.orig);
+        FIO_WriteFile(f, line, MIN(len, (int) sizeof(line) - 1));
+        len = mlpa_log_line(line, sizeof(line));
         FIO_WriteFile(f, line, MIN(len, (int) sizeof(line) - 1));
         len = mlpu_log_line(line, sizeof(line));
         FIO_WriteFile(f, line, MIN(len, (int) sizeof(line) - 1));
@@ -2439,6 +2442,8 @@ static void mlp_dec_stop(void)
     mlp_dec_task_state = 0;
 }
 
+#include "mlp_audio.h"
+
 static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_count)
 {
     uint32_t fps_timer_started = 0;
@@ -2481,6 +2486,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
     /* index building would print on screen */
     mlv_play_clear_screen();
     mlp_stats_reset();
+    if (mlpa.ok >= 0) { snprintf(mlpa.why, sizeof(mlpa.why), "clip has no sound"); mlpa.starts = mlpa.buffers = 0; }
     
     uint32_t block_xref_pos = 0;
     while(1)
@@ -2547,8 +2553,8 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             break;
         }
 
-        /* if in exact playback and this is a skippable VIDF frame */
-        if(mlv_play_exact_fps)
+        /* if in exact playback and this is a skippable VIDF frame (MLP11: also while sound plays) */
+        if(mlv_play_exact_fps || mlpa.playing)
         {
             if (xrefs[block_xref_pos].frameType == MLV_FRAME_VIDF)
             {
@@ -2706,6 +2712,8 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 msleep(1000);
                 break;
             }
+            /* MLP11: the clip has sound */
+            if (!mlpa.clip) mlpa_clip_open(filename, xrefs, block_xref->entryCount, &wavi_block);
         }
         else if(!memcmp(buf.blockType, "AUDF", 4))
         {
@@ -2807,6 +2815,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                     {
                         bmp_printf(FONT_MED, 20, 100, "failed to alloc mlv_play_decomp_buf");
                         msleep(10000);
+                        mlpa_clip_close();
                         return;
                     }
                     
@@ -2815,6 +2824,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                     {
                         bmp_printf(FONT_MED, 20, 100, "(failed inSuite)");
                         msleep(10000);
+                        mlpa_clip_close();
                         return;
                     }
                 }
@@ -3005,7 +3015,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 }
                 
                 
-                if (mlv_play_exact_fps)
+                if (mlv_play_exact_fps || mlpa.playing)
                 {
                     if (!fps_timer_started)
                     {
@@ -3082,6 +3092,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
     if (mlp_decomp_suite2) { DeleteMemorySuite(mlp_decomp_suite2); mlp_decomp_suite2 = NULL; }
     if (mlp_decomp_buf2) { fio_free(mlp_decomp_buf2); mlp_decomp_buf2 = NULL; }
 
+    mlpa_clip_close();
     mlp_stats_log(filename);
     free(block_xref);
     
@@ -3932,6 +3943,8 @@ MODULE_PROPHANDLERS_END()
 MODULE_CONFIGS_START()
     MODULE_CONFIG(mlv_play_quality)
     MODULE_CONFIG(mlv_play_exact_fps)
+    MODULE_CONFIG(mlv_play_sound)
+    MODULE_CONFIG(mlv_play_volume)
     MODULE_CONFIG(mlv_play_hw16)
     MODULE_CONFIG(mlv_play_engine)
     MODULE_CONFIG(mlv_play_hw_resize)

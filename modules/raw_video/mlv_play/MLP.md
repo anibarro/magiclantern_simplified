@@ -250,3 +250,17 @@ block and stores the callback at 0x3E650+0x80, which the vsync handler calls.
 ImagePlayer (FF400494) does exactly this pair. MLP10 posts both and waits for
 the vsync callback before drawing into the other buffer. Config `play.dbuf3`
 (default on); log line "MLP10 double buffer".
+
+## MLP11: sound
+
+ML's direct ASIF calls hang the EOS M (CONFIG_BEEP is off there). Canon's
+players use the SoundDev driver instead; the sound effect player (FF1111xx) and
+the movie player (mvpSoundOutPre FF1FCE68) give the sequence used in
+mlp_audio.h: SoundDevLock FF10D108, SetSpeaker FF10D6F0, SamplingParamOut
+FF10D4A8(rate, bits, channels), SetVolumeOut FF10D51C, ActiveOut FF10D174,
+AddBufferOut FF10D434(buf, len), StartOut FF10D204(cbr, arg) with
+cbr(arg, ?, done_bytes), StopOut FF10D264, StandbyOut FF10D3E0, UnLock
+FF10D12C. A task keeps 3 buffers of 1/8 s queued from the AUDF blocks; video
+uses the real-time clock while sound plays; sound restarts at the frame on
+screen after pause/seek. Config `play.sound`, `play.volume` (0-10, default 5).
+Log line "MLP11 sound".

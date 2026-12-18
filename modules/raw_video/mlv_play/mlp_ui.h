@@ -130,7 +130,8 @@ static int mlpu_info_shown = 0;                     /* height of the info panel 
  * text and bar over it, so they never fight over the overlay */
 static screen_msg_t mlpu_info_msg;
 static volatile uint32_t mlpu_info_gen = 0;
-static volatile int mlpu_video_dirty = 0;           /* screen cleared: the paused frame is drawn again */
+static volatile int mlpu_video_dirty = 0;
+static volatile uint32_t mlpu_shown_gen = 0;        /* MLP11: seek generation of the frame on screen */           /* screen cleared: the paused frame is drawn again */
 static void mlp_draw_info(const screen_msg_t *m);
 static void mlp_clear_info(void);
 static struct msg_queue *mlpu_grid_queue = 0;
@@ -140,6 +141,7 @@ static void mlpu_publish(frame_buf_t *b)
     mlpu_cur_frame = b->frameNo;
     mlpu_total_frames = b->frameTotal;
     mlpu_fps1000 = b->fps1000;
+    mlpu_shown_gen = b->seekGen;
     if (memcmp(&mlpu_info_msg, &b->messages, sizeof(screen_msg_t)))
     {
         memcpy(&mlpu_info_msg, &b->messages, sizeof(screen_msg_t));
