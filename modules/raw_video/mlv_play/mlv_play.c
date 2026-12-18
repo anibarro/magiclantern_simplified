@@ -299,7 +299,7 @@ static uint32_t mlv_play_idle_timestep = 1000;
 static uint32_t mlv_play_osd_force_redraw = 0;
 static uint32_t mlv_play_osd_idle = 1000;
 static uint32_t mlv_play_osd_item = 0;
-static uint32_t mlv_play_paused = 0;
+static volatile uint32_t mlv_play_paused = 0;
 static uint32_t mlv_play_info = 1;
 static uint32_t mlv_play_timer_stop = 1;
 static uint32_t mlv_play_frames_skipped = 0;
@@ -2057,20 +2057,51 @@ static void mlv_play_render_frame(frame_buf_t *buffer, int count)
 /* MLP8: clip info text; only drawn while paused (it cost frames while playing) */
 static void mlp_draw_info(const screen_msg_t *m)
 {
-    /* MLP9: a panel at the top: clip name large, date right; format and lens below in grey */
-    int h1 = fontspec_height(FONT_LARGE), h2 = fontspec_height(FONT_MED);
-    int ph = 10 + h1 + 4 + h2 + 10 + (mlv_play_stats ? h2 + 4 : 0);
-    bmp_fill(COLOR_BG, 0, 0, 720, ph);
-    bmp_fill(COLOR_ORANGE, 0, ph - 2, 720, 2);
-    bmp_printf(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BG), 16, 8, "%s", m->topLeft);
-    bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG) | FONT_ALIGN_RIGHT, 704, 8 + (h1 - h2) / 2, "%s", m->topRight);
-    bmp_printf(FONT(FONT_MED, COLOR_GRAY(75), COLOR_BG), 16, 10 + h1 + 4, "%s", m->botLeft);
-    bmp_printf(FONT(FONT_MED, COLOR_GRAY(75), COLOR_BG) | FONT_ALIGN_RIGHT, 704, 10 + h1 + 4, "%s", m->botRight);
+    const int left = 25, right = 696, width = right - left;
+    const int meta_step = fontspec_height(FONT_MED) + 3;
+    const int stats_step = fontspec_height(FONT_MONO_20) + 3;
+    int meta_y = 43;
+    int split_metadata = bmp_string_width(FONT_MED, m->botLeft) +
+                         bmp_string_width(FONT_MED, m->botRight) + 16 > width;
+    int next_y = meta_y + meta_step * (split_metadata ? 2 : 1);
+    char stats[96] = "";
+    const char *stats_tail = NULL;
     if (mlv_play_stats)
     {
-        char stats[96];
         mlp_stats_line(stats, sizeof(stats));
-        bmp_printf(FONT(FONT_SMALL, COLOR_GRAY(60), COLOR_BG), 16, 10 + h1 + 4 + h2 + 6, "%s", stats);
+        int end = bmp_strlen_clipped(FONT_MONO_20, stats, width);
+        if (end > 0 && stats[end])
+        {
+            /* Wrap at a word boundary instead of losing performance data. */
+            int cut = end;
+            while (cut > 0 && stats[cut] != ' ') cut--;
+            if (cut > 0)
+            {
+                stats[cut] = 0;
+                stats_tail = stats + cut + 1;
+                while (*stats_tail == ' ') stats_tail++;
+                if (!*stats_tail) stats_tail = NULL;
+            }
+        }
+        next_y += stats_step * (stats_tail ? 2 : 1);
+    }
+    int ph = next_y + 7;
+    /* A long lens name or stats row can make this card taller only on one clip. */
+    if (mlpu_info_shown > ph) bmp_fill(COLOR_EMPTY, 0, ph, 720, mlpu_info_shown - ph);
+    mlpu_card(MLPU_SURFACE, 12, 5, 696, ph - 5);
+    mlpu_card(MLPU_ACCENT, 24, 15, 70, 24);
+    bmp_printf(FONT(FONT_SMALL, COLOR_BLACK, MLPU_ACCENT) | FONT_ALIGN_CENTER, 59, 21, "PAUSED");
+    mlpu_print_clipped(FONT(FONT_MED, COLOR_WHITE, MLPU_SURFACE), 106, 14, 333, m->topLeft);
+    mlpu_print_clipped(FONT(FONT_MONO_20, MLPU_MUTED, MLPU_SURFACE) | FONT_ALIGN_RIGHT, right, 15, 246, m->topRight);
+    mlpu_print_clipped(FONT(FONT_MED, COLOR_WHITE, MLPU_SURFACE), left, meta_y, width, m->botLeft);
+    mlpu_print_clipped(FONT(FONT_MED, COLOR_WHITE, MLPU_SURFACE) | FONT_ALIGN_RIGHT,
+                       right, meta_y + (split_metadata ? meta_step : 0), width, m->botRight);
+    if (mlv_play_stats)
+    {
+        int stats_y = meta_y + meta_step * (split_metadata ? 2 : 1);
+        mlpu_print_clipped(FONT(FONT_MONO_20, COLOR_GRAY(85), MLPU_SURFACE), left, stats_y, width, stats);
+        if (stats_tail)
+            mlpu_print_clipped(FONT(FONT_MONO_20, COLOR_GRAY(85), MLPU_SURFACE), left, stats_y + stats_step, width, stats_tail);
     }
     mlpu_info_shown = ph;
 }
@@ -3205,7 +3236,8 @@ static void mlv_play_raw(char *filename, FILE **chunk_files, uint32_t chunk_coun
         
         frame_buf_t *buffer = NULL;
         
-        while(mlv_play_paused && !mlv_play_should_stop())
+        /* A paused RAW clip still needs its first frame on screen. */
+        while(i != 0 && mlv_play_paused && !mlv_play_should_stop())
         {
             msleep(100);
         }
@@ -3285,6 +3317,10 @@ static void mlv_play_raw(char *filename, FILE **chunk_files, uint32_t chunk_coun
         /* update dimensions */
         buffer->xRes = res_x;
         buffer->yRes = res_y;
+        buffer->seekGen = mlv_play_seek_gen;
+        buffer->frameNo = i;
+        buffer->frameTotal = frame_count - 1;
+        buffer->fps1000 = fps1000;
         buffer->aspectX = 1;
         buffer->aspectY = 1;
         buffer->bitDepth = 14;
@@ -3566,7 +3602,7 @@ static void mlv_play_leave_playback()
     exit_play_qr_mode();
 }
 
-static void mlv_play_enter_playback()
+static void mlv_play_enter_playback(int start_paused)
 {
     /* prepare display */
     NotifyBoxHide();
@@ -3574,6 +3610,9 @@ static void mlv_play_enter_playback()
     
     /* render task is slave and controlled via these variables */
     mlv_play_render_abort = 0;
+    /* Set the initial state before either playback task can consume it. */
+    mlv_play_paused = start_paused;
+    mlv_play_flush_queue(mlv_play_queue_fps);
     mlv_play_rendering = 1;
     /* MLP4g: render below the reader (0x1e). The reader only needs the CPU to start each card read
      * (then DMA runs), so it starts the next read before a frame is rendered: reading and
@@ -3638,8 +3677,8 @@ static void mlv_play_task(void *priv)
         }
     }
 
-    /* get into Canon's PLAY mode */
-    mlv_play_enter_playback();
+    /* The camera PLAY button opens the last clip without autoplay. */
+    mlv_play_enter_playback(priv == NULL);
 
     /* create playlist */
     mlv_play_show_dlg(0, "Building playlist...");
@@ -3816,6 +3855,10 @@ static unsigned int mlv_play_keypress_cbr(unsigned int key)
                 return 0;
             }
 
+            case MODULE_KEY_PLAY:
+                mlv_play_render_abort = 1;
+                return 0;
+
             case MODULE_KEY_PRESS_SET:
             case MODULE_KEY_WHEEL_UP:
             case MODULE_KEY_WHEEL_DOWN:
@@ -3838,7 +3881,6 @@ static unsigned int mlv_play_keypress_cbr(unsigned int key)
             case MODULE_KEY_UNPRESS_DP:
             case MODULE_KEY_RATE:
             case MODULE_KEY_TRASH:
-            case MODULE_KEY_PLAY:
             case MODULE_KEY_MENU:
             case MODULE_KEY_PRESS_ZOOMIN:
             case MODULE_KEY_TOUCH_1_FINGER:

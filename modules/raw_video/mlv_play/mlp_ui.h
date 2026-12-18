@@ -138,6 +138,7 @@ static volatile int mlpu_video_dirty = 0;
 static volatile uint32_t mlpu_shown_gen = 0;        /* MLP11: seek generation of the frame on screen */           /* screen cleared: the paused frame is drawn again */
 static void mlp_draw_info(const screen_msg_t *m);
 static void mlpa_service(void);
+static void mlpa_release(void);
 static volatile int mlpa_active_hint = 0;
 static void mlp_clear_info(void);
 static struct msg_queue *mlpu_grid_queue = 0;
@@ -188,6 +189,58 @@ static int mlpu_log_line(char *line, int len)
         mlpu_touch_events, mlpu_tap_x, mlpu_tap_y, mlpu_touch_raw, mlv_play_fullscreen);
 }
 
+/* LVGL menu-inspired palette, using only portable Canon BMP indices.
+ * Keep the playback overlay independent of the optional lvgl_ui module. */
+#define MLPU_SURFACE  COLOR_GRAY(5)
+#define MLPU_CARD     COLOR_GRAY(15)
+#define MLPU_FOCUS    COLOR_GRAY(23)
+#define MLPU_TRACK    COLOR_GRAY(33)
+#define MLPU_MUTED    COLOR_GRAY(67)
+#define MLPU_ACCENT   COLOR_ORANGE
+
+/* Small rounded corners without allocating a surface or changing the palette. */
+static void mlpu_card(int color, int x, int y, int w, int h)
+{
+    static const uint8_t inset[] = { 5, 3, 2, 1, 1 };
+    const int r = COUNT(inset);
+    bmp_fill(color, x, y + r, w, h - 2 * r);
+    for (int i = 0; i < r; i++)
+    {
+        int pad = inset[i];
+        bmp_fill(color, x + pad, y + i, w - 2 * pad, 1);
+        bmp_fill(color, x + pad, y + h - i - 1, w - 2 * pad, 1);
+    }
+}
+
+/* DryOS's formatter prints %.Ns literally. Fit the string using the loaded
+ * camera font, then use an ordinary %s for the bitmap text renderer. */
+static void mlpu_print_clipped(uint32_t font, int x, int y, int width, const char *text)
+{
+    char clipped[96];
+    int n = MIN(bmp_strlen_clipped(font, text, width), (int) sizeof(clipped) - 1);
+    if (text[n])
+    {
+        const int dots_width = bmp_string_width(font, "...");
+        if (width >= dots_width)
+        {
+            n = MIN(bmp_strlen_clipped(font, text, width - dots_width), (int) sizeof(clipped) - 4);
+            memcpy(clipped, text, n);
+            memcpy(clipped + n, "...", 4);
+        }
+        else
+        {
+            memcpy(clipped, text, n);
+            clipped[n] = 0;
+        }
+    }
+    else
+    {
+        memcpy(clipped, text, n);
+        clipped[n] = 0;
+    }
+    bmp_printf(font, x, y, "%s", clipped);
+}
+
 /* ---------------------------------------------------------------- confirmation dialog */
 
 #define MLPU_DLG_W 460
@@ -198,17 +251,17 @@ static int mlpu_log_line(char *line, int len)
 static void mlpu_dialog_draw(const char *title, const char *line, int choice)
 {
     int x = MLPU_DLG_X, y = MLPU_DLG_Y;
-    bmp_fill(COLOR_BLACK, x, y, MLPU_DLG_W, MLPU_DLG_H);
-    bmp_draw_rect(COLOR_ORANGE, x, y, MLPU_DLG_W, MLPU_DLG_H);
-    bmp_draw_rect(COLOR_ORANGE, x + 1, y + 1, MLPU_DLG_W - 2, MLPU_DLG_H - 2);
-    bmp_printf(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BLACK) | FONT_ALIGN_CENTER, 360, y + 14, "%s", title);
-    bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BLACK) | FONT_ALIGN_CENTER, 360, y + 60, "%s", line);
+    mlpu_card(MLPU_SURFACE, x, y, MLPU_DLG_W, MLPU_DLG_H);
+    bmp_printf(FONT(FONT_MED_LARGE, COLOR_WHITE, MLPU_SURFACE) | FONT_ALIGN_CENTER, 360, y + 15, "%s", title);
+    mlpu_print_clipped(FONT(FONT_SMALL, MLPU_MUTED, MLPU_SURFACE) | FONT_ALIGN_CENTER, 360, y + 60, 420, line);
     int bw = 160, bh = 44, by = y + MLPU_DLG_H - bh - 14;
     int bx0 = 360 - bw - 20, bx1 = 360 + 20;
-    bmp_fill(choice == 0 ? COLOR_WHITE : COLOR_GRAY(30), bx0, by, bw, bh);
-    bmp_printf(FONT(FONT_MED, choice == 0 ? COLOR_BLACK : COLOR_WHITE, choice == 0 ? COLOR_WHITE : COLOR_GRAY(30)) | FONT_ALIGN_CENTER, bx0 + bw / 2, by + 10, "Cancel");
-    bmp_fill(choice == 1 ? COLOR_RED : COLOR_GRAY(30), bx1, by, bw, bh);
-    bmp_printf(FONT(FONT_MED, COLOR_WHITE, choice == 1 ? COLOR_RED : COLOR_GRAY(30)) | FONT_ALIGN_CENTER, bx1 + bw / 2, by + 10, "Delete");
+    int cancel_bg = choice == 0 ? MLPU_ACCENT : MLPU_CARD;
+    int delete_bg = choice == 1 ? COLOR_RED : MLPU_CARD;
+    mlpu_card(cancel_bg, bx0, by, bw, bh);
+    mlpu_card(delete_bg, bx1, by, bw, bh);
+    bmp_printf(FONT(FONT_MED, choice == 0 ? COLOR_BLACK : COLOR_WHITE, cancel_bg) | FONT_ALIGN_CENTER, bx0 + bw / 2, by + 10, "Cancel");
+    bmp_printf(FONT(FONT_MED, COLOR_WHITE, delete_bg) | FONT_ALIGN_CENTER, bx1 + bw / 2, by + 10, "Delete");
 }
 
 /* blocks on the given key queue; 1 = confirmed */
@@ -217,11 +270,12 @@ static int mlpu_confirm(struct msg_queue *queue, const char *title, const char *
     int choice = 0;
     int result = -1;
     mlpu_dialog_draw(title, line, choice);
-    for (int t = 0; t < 600 && result < 0; t++)    /* 60 s, then cancel */
+    for (int t = 0; t < 600 && result < 0 && !mlv_play_render_abort; t++)    /* 60 s, then cancel */
     {
         uint32_t key;
         mlpa_service();
         if (msg_queue_receive(queue, &key, mlpa_active_hint ? 20 : 100)) { if (mlv_play_render_abort) break; continue; }
+        if (mlv_play_render_abort) break;
         int x, y, dy;
         if (mlpu_touch_key(key, &x, &y, &dy))
         {
@@ -246,7 +300,7 @@ static int mlpu_confirm(struct msg_queue *queue, const char *title, const char *
                 choice = 1; mlpu_dialog_draw(title, line, choice); break;
             case MODULE_KEY_PRESS_SET: case MODULE_KEY_JOY_CENTER:
                 result = choice; break;
-            case MODULE_KEY_Q: case MODULE_KEY_MENU: case MODULE_KEY_PICSTYLE: case MODULE_KEY_PLAY:
+            case MODULE_KEY_Q: case MODULE_KEY_MENU: case MODULE_KEY_PICSTYLE:
                 result = 0; break;
         }
     }
@@ -256,37 +310,93 @@ static int mlpu_confirm(struct msg_queue *queue, const char *title, const char *
 
 /* ---------------------------------------------------------------- control bar */
 
-#define MLPU_BAR_H    84
+#define MLPU_BAR_H    94
 #define MLPU_BAR_Y    (480 - MLPU_BAR_H)
-#define MLPU_TL_Y     (MLPU_BAR_Y + 4)       /* timeline row: times and track */
-#define MLPU_TL_X0    96
-#define MLPU_TL_X1    560
-#define MLPU_VOL_X    652                    /* MLP11b: volume box, right of the timeline */
-#define MLPU_BTN_Y    (MLPU_BAR_Y + 36)
-#define MLPU_BTN_H    (MLPU_BAR_H - 38)
-#define MLPU_BTN_N    8
-#define MLPU_BTN_W    (720 / MLPU_BTN_N)
+#define MLPU_BAR_X    12
+#define MLPU_BAR_W    (720 - 2 * MLPU_BAR_X)
+#define MLPU_TL_Y     (MLPU_BAR_Y + 14)
+#define MLPU_TL_X0    112
+#define MLPU_TL_X1    546
+#define MLPU_VOL_X    650
+#define MLPU_VOL_W    54
+#define MLPU_BTN_Y    (MLPU_BAR_Y + 39)
+#define MLPU_BTN_H    45
+#define MLPU_BTN_GAP  4
 
-enum { MLPU_B_PREV, MLPU_B_PAUSE, MLPU_B_NEXT, MLPU_B_COLOR, MLPU_B_ALL, MLPU_B_DEL, MLPU_B_GRID, MLPU_B_EXIT };
+enum { MLPU_B_PREV, MLPU_B_PAUSE, MLPU_B_NEXT, MLPU_B_COLOR, MLPU_B_ALL, MLPU_B_DEL, MLPU_B_GRID, MLPU_B_EXIT, MLPU_BTN_N };
+
+static const uint8_t mlpu_btn_width[MLPU_BTN_N] = { 56, 88, 56, 128, 124, 68, 76, 64 };
+
+static int mlpu_btn_x(int b)
+{
+    int x = MLPU_BAR_X + 4;
+    for (int i = 0; i < b; i++) x += mlpu_btn_width[i] + MLPU_BTN_GAP;
+    return x;
+}
+
+static int mlpu_btn_at(int x)
+{
+    for (int b = 0; b < MLPU_BTN_N; b++)
+    {
+        int left = mlpu_btn_x(b);
+        if (x >= left && x < left + mlpu_btn_width[b]) return b;
+    }
+    return -1;
+}
 
 static int mlpu_bar_shown = 0;
 static int mlpu_bar_sel = MLPU_B_PAUSE;
 static uint32_t mlpu_bar_drawn_frame = 0xFFFFFFFF;
 
-static void mlpu_btn_label(int b, const char **name, char *sub, int sub_len)
+#include "mlp_icons.h"
+
+static void mlpu_paint_icon(const uint8_t *mask, int side, int cx, int cy, int enabled, int focused)
 {
-    sub[0] = 0;
+    static const uint8_t normal[]   = { 0, COLOR_GRAY(37), COLOR_GRAY(68), COLOR_WHITE };
+    static const uint8_t selected[] = { 0, COLOR_GRAY(34), COLOR_GRAY(17), COLOR_BLACK };
+    static const uint8_t disabled[] = { 0, COLOR_GRAY(17), COLOR_GRAY(28), COLOR_GRAY(45) };
+    const uint8_t *pal = !enabled ? disabled : focused ? selected : normal;
+    for (int y = 0; y < side; y++)
+    {
+        const uint8_t *row = mask + y * (side / 4);
+        int start = 0, level = 0;
+        for (int x = 0; x <= side; x++)
+        {
+            int next = x == side ? 0 : (row[x / 4] >> (2 * (x & 3))) & 3;
+            if (next == level) continue;
+            if (level) bmp_fill(pal[level], cx - side / 2 + start, cy - side / 2 + y, x - start, 1);
+            start = x;
+            level = next;
+        }
+    }
+}
+
+static void mlpu_draw_icon(int b, int cx, int cy, int enabled, int focused)
+{
+    const uint8_t *mask;
+    int side = 32;
     switch (b)
     {
-        case MLPU_B_PREV:  *name = "Prev"; break;
-        case MLPU_B_PAUSE: *name = mlv_play_paused ? "Play" : "Pause"; break;
-        case MLPU_B_NEXT:  *name = "Next"; break;
-        case MLPU_B_COLOR: *name = "Color"; mlv_play_osd_quality(sub, sub_len, 0); break;
-        case MLPU_B_ALL:   *name = mlv_play_exact_fps ? "Exact" : "All"; snprintf(sub, sub_len, "%s", mlv_play_exact_fps ? "real time" : "every frame"); break;
-        case MLPU_B_DEL:   *name = "Del"; break;
-        case MLPU_B_GRID:  *name = "Grid"; break;
-        default:           *name = "Exit"; break;
+        case MLPU_B_PREV:  mask = &mlpu_icon_prev[0][0]; break;
+        case MLPU_B_PAUSE: side = 36; mask = mlv_play_paused ? &mlpu_icon_play[0][0] : &mlpu_icon_pause[0][0]; break;
+        case MLPU_B_NEXT:  mask = &mlpu_icon_next[0][0]; break;
+        case MLPU_B_DEL:   mask = &mlpu_icon_trash[0][0]; break;
+        case MLPU_B_GRID:  mask = &mlpu_icon_clips[0][0]; break;
+        default:           mask = &mlpu_icon_exit[0][0]; break;
     }
+    mlpu_paint_icon(mask, side, cx, cy, enabled, focused);
+}
+
+static const char *mlpu_image_mode(void)
+{
+    if (mlv_play_engine)
+    {
+        if (mlpe.ok < 0) return "Engine off";
+        if (!mlv_play_hw_resize) return "Engine CPU";
+        return mlpr.ok < 0 ? "Resize off" : "Engine HW";
+    }
+    if (mlv_play_quality) return mlv_play_hw16 ? "Fast" : "Fast 14";
+    return mlv_play_hw16 ? "Color" : "Color 14";
 }
 
 /* MLP9: Prev/Next only when there is a clip before/after this one */
@@ -302,23 +412,31 @@ static int mlpu_btn_enabled(int b)
     return b == MLPU_B_PREV ? pos > 0 : pos + 1 < (int) mlv_playlist_entries;
 }
 
+static void mlpu_btn_move(int direction)
+{
+    for (int b = mlpu_bar_sel + direction; b >= 0 && b < MLPU_BTN_N; b += direction)
+    {
+        if (mlpu_btn_enabled(b)) { mlpu_bar_sel = b; break; }
+    }
+}
+
 /* MLP11b: volume slider, a vertical bar above the volume box (drag it, or Up/Down) */
-#define MLPU_VS_X   652
-#define MLPU_VS_W   64
-#define MLPU_VS_Y   150
-#define MLPU_VS_H   236
+#define MLPU_VS_X   MLPU_VOL_X
+#define MLPU_VS_W   MLPU_VOL_W
+#define MLPU_VS_Y   146
+#define MLPU_VS_H   (MLPU_BAR_Y - MLPU_VS_Y - 6)
 #define MLPU_VS_T0  (MLPU_VS_Y + 34)            /* track top / bottom */
 #define MLPU_VS_T1  (MLPU_VS_Y + MLPU_VS_H - 12)
 static void mlpu_vol_draw(void)
 {
-    bmp_fill(COLOR_BG, MLPU_VS_X, MLPU_VS_Y, MLPU_VS_W, MLPU_VS_H);
-    bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG) | FONT_ALIGN_CENTER, MLPU_VS_X + MLPU_VS_W / 2, MLPU_VS_Y + 6,
-               mlv_play_volume ? "%d" : "mute", mlv_play_volume);
+    mlpu_card(MLPU_SURFACE, MLPU_VS_X, MLPU_VS_Y, MLPU_VS_W, MLPU_VS_H);
+    bmp_printf(FONT(FONT_MONO_20, COLOR_WHITE, MLPU_SURFACE) | FONT_ALIGN_CENTER, MLPU_VS_X + MLPU_VS_W / 2, MLPU_VS_Y + 6,
+               mlv_play_volume ? "%d" : "0", mlv_play_volume);
     int th = MLPU_VS_T1 - MLPU_VS_T0, cx = MLPU_VS_X + MLPU_VS_W / 2;
     int fill = th * COERCE(mlv_play_volume, 0, 10) / 10;
-    bmp_fill(COLOR_GRAY(40), cx - 5, MLPU_VS_T0, 10, th - fill);
-    if (fill) bmp_fill(COLOR_ORANGE, cx - 5, MLPU_VS_T1 - fill, 10, fill);
-    bmp_fill(COLOR_WHITE, cx - 16, MLPU_VS_T1 - fill - 4, 32, 8);
+    if (fill < th) bmp_fill(MLPU_TRACK, cx - 4, MLPU_VS_T0, 8, th - fill);
+    if (fill) bmp_fill(MLPU_ACCENT, cx - 4, MLPU_VS_T1 - fill, 8, fill);
+    mlpu_card(COLOR_WHITE, cx - 12, MLPU_VS_T1 - fill - 5, 24, 10);
 }
 
 static void mlpu_bar_draw_timeline(void);
@@ -365,49 +483,46 @@ static void mlpu_bar_draw_timeline(void)
     uint32_t total = mlpu_total_frames, cur = MIN(mlpu_cur_frame, total);
     mlpu_fmt_time(t0, sizeof(t0), cur, mlpu_fps1000);
     mlpu_fmt_time(t1, sizeof(t1), total, mlpu_fps1000);
-    bmp_fill(COLOR_BG, 0, MLPU_BAR_Y, 720, 34);
-    bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG), 10, MLPU_TL_Y, "%s", t0);
-    bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG) | FONT_ALIGN_RIGHT, 640, MLPU_TL_Y, "%s", t1);
-    /* MLP11b: volume box */
-    bmp_fill(mlpu_vol_open ? COLOR_BLUE : COLOR_GRAY(25), MLPU_VOL_X, MLPU_BAR_Y + 2, 720 - MLPU_VOL_X - 4, 30);
-    if (mlv_play_volume)
-        bmp_printf(FONT(FONT_SMALL, COLOR_WHITE, mlpu_vol_open ? COLOR_BLUE : COLOR_GRAY(25)) | FONT_ALIGN_CENTER,
-                   (MLPU_VOL_X + 716) / 2, MLPU_BAR_Y + 10, "Vol %d", mlv_play_volume);
-    else
-        bmp_printf(FONT(FONT_SMALL, COLOR_WHITE, mlpu_vol_open ? COLOR_BLUE : COLOR_GRAY(25)) | FONT_ALIGN_CENTER,
-                   (MLPU_VOL_X + 716) / 2, MLPU_BAR_Y + 10, "Mute");
-    int ty = MLPU_TL_Y + 11, tw = MLPU_TL_X1 - MLPU_TL_X0;
-    bmp_fill(COLOR_GRAY(40), MLPU_TL_X0, ty, tw, 6);
+    bmp_fill(MLPU_SURFACE, MLPU_BAR_X, MLPU_BAR_Y + 5, MLPU_BAR_W, MLPU_BTN_Y - MLPU_BAR_Y - 5);
+    bmp_printf(FONT(FONT_MONO_20, COLOR_WHITE, MLPU_SURFACE), 22, MLPU_TL_Y - 4, "%s", t0);
+    bmp_printf(FONT(FONT_MONO_20, MLPU_MUTED, MLPU_SURFACE) | FONT_ALIGN_RIGHT, 640, MLPU_TL_Y - 4, "%s", t1);
+    int vol_bg = mlpu_vol_open ? MLPU_FOCUS : MLPU_CARD;
+    mlpu_card(vol_bg, MLPU_VOL_X, MLPU_BAR_Y + 6, MLPU_VOL_W, 28);
+    const uint8_t *volume_icon = mlv_play_volume ? &mlpu_icon_volume[0][0] : &mlpu_icon_mute[0][0];
+    mlpu_paint_icon(volume_icon, 24, MLPU_VOL_X + MLPU_VOL_W / 2, MLPU_BAR_Y + 20, 1, 0);
+    int ty = MLPU_TL_Y + 4, tw = MLPU_TL_X1 - MLPU_TL_X0;
     int px = total ? (int)((uint64_t) tw * cur / total) : 0;
-    if (px > 0) bmp_fill(COLOR_WHITE, MLPU_TL_X0, ty, px, 6);
+    bmp_fill(MLPU_TRACK, MLPU_TL_X0, ty, tw, 5);
+    if (px) bmp_fill(MLPU_ACCENT, MLPU_TL_X0, ty, px, 5);
     if (mlpu_seek_mode)
-    {
-        /* selected handle: bigger, with a blue frame */
-        bmp_fill(COLOR_BLUE, MLPU_TL_X0 + px - 8, ty - 9, 16, 24);
-        bmp_fill(COLOR_ORANGE, MLPU_TL_X0 + px - 5, ty - 6, 10, 18);
-    }
-    else bmp_fill(COLOR_ORANGE, MLPU_TL_X0 + px - 4, ty - 5, 8, 16);
+        mlpu_card(MLPU_ACCENT, MLPU_TL_X0 + px - 9, ty - 7, 18, 19);
+    mlpu_card(COLOR_WHITE, MLPU_TL_X0 + px - 6, ty - 4, 12, 13);
     mlpu_bar_drawn_frame = cur;
 }
 
 static void mlpu_bar_draw(void)
 {
+    mlpu_card(MLPU_SURFACE, MLPU_BAR_X, MLPU_BAR_Y, MLPU_BAR_W, MLPU_BAR_H - 4);
     mlpu_bar_draw_timeline();
-    bmp_fill(COLOR_BG, 0, MLPU_BTN_Y - 2, 720, 480 - MLPU_BTN_Y + 2);
     for (int b = 0; b < MLPU_BTN_N; b++)
     {
-        const char *name; char sub[32];
-        mlpu_btn_label(b, &name, sub, sizeof(sub));
-        int x = b * MLPU_BTN_W;
-        int hl = (b == mlpu_bar_sel) && !mlpu_seek_mode;
-        int bg = hl ? COLOR_BLUE : COLOR_BG;
-        int fg = !mlpu_btn_enabled(b) ? COLOR_GRAY(35) : (b == MLPU_B_DEL) ? COLOR_RED : COLOR_WHITE;
-        if (hl) bmp_fill(COLOR_BLUE, x + 2, MLPU_BTN_Y, MLPU_BTN_W - 4, MLPU_BTN_H);
-        bmp_printf(FONT(FONT_MED, fg, bg) | FONT_ALIGN_CENTER, x + MLPU_BTN_W / 2, MLPU_BTN_Y + (sub[0] ? 2 : 10), "%s", name);
-        if (sub[0])
+        int x = mlpu_btn_x(b), w = mlpu_btn_width[b];
+        int enabled = mlpu_btn_enabled(b);
+        int focused = enabled && b == mlpu_bar_sel && !mlpu_seek_mode;
+        int bg = !enabled ? MLPU_SURFACE : focused ? MLPU_ACCENT : MLPU_CARD;
+        int fg = focused ? COLOR_BLACK : COLOR_WHITE;
+        mlpu_card(bg, x, MLPU_BTN_Y, w, MLPU_BTN_H);
+        if (b == MLPU_B_COLOR || b == MLPU_B_ALL)
         {
-            bmp_printf(FONT(FONT_SMALL, COLOR_WHITE, bg) | FONT_ALIGN_CENTER, x + MLPU_BTN_W / 2, MLPU_BTN_Y + 28, "%s", sub);
+            const char *label = b == MLPU_B_COLOR ? "Image" : "Timing";
+            const char *value = b == MLPU_B_COLOR ? mlpu_image_mode() : mlv_play_exact_fps ? "Real time" : "All frames";
+            bmp_printf(FONT(FONT_SMALL, focused ? COLOR_BLACK : MLPU_MUTED, bg) | FONT_ALIGN_CENTER,
+                       x + w / 2, MLPU_BTN_Y + 4, "%s", label);
+            bmp_printf(FONT(FONT_MED, fg, bg) | FONT_ALIGN_CENTER,
+                       x + w / 2, MLPU_BTN_Y + 17, "%s", value);
         }
+        else
+            mlpu_draw_icon(b, x + w / 2, MLPU_BTN_Y + MLPU_BTN_H / 2, enabled, focused);
     }
 }
 
@@ -478,13 +593,13 @@ static void mlv_play_delete_confirmed(void)
 /* tap on the bar: 1 if handled */
 static int mlpu_bar_tap(int x, int y)
 {
-    if (y < MLPU_BAR_Y) return 0;
-    if (y < MLPU_BTN_Y - 2 && x >= MLPU_VOL_X - 8)
+    if (x < MLPU_BAR_X || x >= MLPU_BAR_X + MLPU_BAR_W || y < MLPU_BAR_Y || y >= 480 - 4) return 0;
+    if (y < MLPU_BTN_Y && x >= MLPU_VOL_X - 4)
     {
         if (mlpu_vol_open) mlpu_vol_close(); else mlpu_vol_show();
         return 1;
     }
-    if (y < MLPU_BTN_Y - 2)
+    if (y < MLPU_BTN_Y)
     {
         if (x >= MLPU_TL_X0 - 16 && x < MLPU_TL_X1 + 16 && mlpu_total_frames)
         {
@@ -494,7 +609,9 @@ static int mlpu_bar_tap(int x, int y)
         }
         return 1;
     }
-    int b = COERCE(x / MLPU_BTN_W, 0, MLPU_BTN_N - 1);
+    int b = mlpu_btn_at(x);
+    if (b < 0 || y >= MLPU_BTN_Y + MLPU_BTN_H) return 0;
+    if (!mlpu_btn_enabled(b)) return 1;
     mlpu_bar_sel = b;
     mlpu_bar_act(b);
     return 1;
@@ -542,10 +659,10 @@ static void mlpu_osd_task(void *priv)
 {
     mlpu_bar_shown = 0;
     mlpu_bar_sel = MLPU_B_PAUSE;
-    mlv_play_paused = 0;
     uint32_t last_activity = get_ms_clock();
     uint32_t last_timeline = 0;
-    int last_paused = -1, last_exact = -1, last_engine = -1;
+    int last_paused = -1, last_exact = -1;
+    const char *last_mode = NULL;
 
     TASK_LOOP
     {
@@ -575,10 +692,10 @@ static void mlpu_osd_task(void *priv)
 
         if (got && key)
         {
-            last_activity = get_ms_clock();
             int x, y, dy;
             if (key == MODULE_KEY_TOUCH_1_FINGER || key == MODULE_KEY_UNTOUCH_1_FINGER)
             {
+                if (mlpu_vol_open) last_activity = get_ms_clock();
                 /* MLP11b: the volume slider follows the finger while it is down */
                 if (mlpu_vol_open && key == MODULE_KEY_TOUCH_1_FINGER)
                 {
@@ -588,7 +705,7 @@ static void mlpu_osd_task(void *priv)
                         mlpu_vol_at(mlpu_ty);
                         uint32_t k2 = 0;
                         int up = 0;
-                        for (int n = 0; n < 500 && !up; n++)     /* at most 15 s */
+                        for (int n = 0; n < 500 && !up && !mlv_play_render_abort; n++)     /* at most 15 s */
                         {
                             mlpa_service();
                             if (!msg_queue_receive(mlv_play_queue_osd, &k2, 30))
@@ -614,23 +731,19 @@ static void mlpu_osd_task(void *priv)
                 {
                     if (mlpu_bar_shown && x >= 0 && mlpu_bar_tap(x, y))
                     {
+                        last_activity = get_ms_clock();
                         if (!mlv_play_render_abort && !mlv_play_grid_req) mlpu_bar_draw();
                     }
-                    else if (x < 0)
+                    else if (!mlpu_bar_shown)
                     {
-                        /* no coordinates: a tap only toggles the bar */
-                        if (mlpu_bar_shown && !mlv_play_paused) mlpu_bar_hide(); else mlpu_bar_show();
-                    }
-                    else
-                    {
-                        /* MLP10c: a tap on the picture pauses, or plays when paused */
-                        mlv_play_paused = !mlv_play_paused;
+                        last_activity = get_ms_clock();
                         mlpu_bar_show();
-                        last_paused = mlv_play_paused;
                     }
                 }
                 continue;
             }
+
+            last_activity = get_ms_clock();
 
             /* MLP11b: keys of the volume slider */
             if (mlpu_vol_open)
@@ -678,10 +791,6 @@ static void mlpu_osd_task(void *priv)
                 case MODULE_KEY_WHEEL_LEFT:  mlv_play_prev(); break;
                 case MODULE_KEY_WHEEL_RIGHT: mlv_play_next(); break;
                 case MODULE_KEY_TRASH:       mlv_play_delete_confirmed(); break;
-                case MODULE_KEY_PLAY:
-                    mlv_play_paused = !mlv_play_paused;
-                    if (!mlpu_bar_shown) mlpu_bar_show();
-                    break;
                 case MODULE_KEY_PRESS_SET:
                 case MODULE_KEY_JOY_CENTER:
                     if (mlpu_bar_shown) { mlpu_bar_act(mlpu_bar_sel); if (!mlv_play_render_abort && !mlv_play_grid_req) mlpu_bar_draw(); }
@@ -694,13 +803,13 @@ static void mlpu_osd_task(void *priv)
                     break;
                 case MODULE_KEY_PRESS_LEFT:
                 case MODULE_KEY_WHEEL_UP:
-                    if (mlpu_bar_shown) { mlpu_bar_sel = MAX(mlpu_bar_sel - 1, 0); mlpu_bar_draw(); }
+                    if (mlpu_bar_shown) { mlpu_btn_move(-1); mlpu_bar_draw(); }
                     else if (mlv_play_zoom) { mlv_play_zoom_x_pct = MAX(0, mlv_play_zoom_x_pct - 10); raw_twk_set_zoom(mlv_play_zoom, mlv_play_zoom_x_pct, mlv_play_zoom_y_pct); }
                     else mlpu_bar_show();
                     break;
                 case MODULE_KEY_PRESS_RIGHT:
                 case MODULE_KEY_WHEEL_DOWN:
-                    if (mlpu_bar_shown) { mlpu_bar_sel = MIN(mlpu_bar_sel + 1, MLPU_BTN_N - 1); mlpu_bar_draw(); }
+                    if (mlpu_bar_shown) { mlpu_btn_move(1); mlpu_bar_draw(); }
                     else if (mlv_play_zoom) { mlv_play_zoom_x_pct = MIN(100, mlv_play_zoom_x_pct + 10); raw_twk_set_zoom(mlv_play_zoom, mlv_play_zoom_x_pct, mlv_play_zoom_y_pct); }
                     else mlpu_bar_show();
                     break;
@@ -733,9 +842,10 @@ static void mlpu_osd_task(void *priv)
         if (!mlpu_bar_shown) { last_paused = -1; continue; }
 
         /* the labels changed (end of clip pauses, Color cycles...) */
-        if (last_paused != (int) mlv_play_paused || last_exact != (int) mlv_play_exact_fps || last_engine != (int)(mlv_play_engine * 2 + mlv_play_hw_resize))
+        const char *mode = mlpu_image_mode();
+        if (last_paused != (int) mlv_play_paused || last_exact != (int) mlv_play_exact_fps || !last_mode || strcmp(last_mode, mode))
         {
-            last_paused = mlv_play_paused; last_exact = mlv_play_exact_fps; last_engine = mlv_play_engine * 2 + mlv_play_hw_resize;
+            last_paused = mlv_play_paused; last_exact = mlv_play_exact_fps; last_mode = mode;
             mlpu_bar_draw();
         }
         else if (get_ms_clock() - last_timeline > 500 && mlpu_cur_frame != mlpu_bar_drawn_frame)
@@ -753,6 +863,7 @@ static void mlpu_osd_task(void *priv)
             mlpu_bar_hide();
         }
     }
+    mlpa_release();  /* OSD owns SoundDev, including when playback is aborted. */
     mlpu_bar_hide();
 }
 
@@ -1187,15 +1298,25 @@ static void mlpu_tile_draw(int col, int row, struct mlpu_thumb *t)
         }
         sync_caches();
     }
-    /* text over the picture: clear the old one first */
-    int fh = fontspec_height(FONT_MED);
-    bmp_fill(COLOR_EMPTY, x, y, MLPU_TW, MLPU_TH);
+    /* Only these rounded windows expose the real video plane. */
+    bmp_fill(COLOR_BLACK, x, y, MLPU_TW, MLPU_TH);
+    mlpu_card(COLOR_EMPTY, x, y, MLPU_TW, MLPU_TH);
     if (!t) return;
     char a[16] = "", b[16] = "";
     if (t->info && t->frames && t->fps1000) mlpu_fmt_time(a, sizeof(a), t->frames, t->fps1000);
     if (t->info && t->bytes) mlpu_fmt_size(b, sizeof(b), t->bytes);
-    if (a[0]) bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG), x + 4, y + MLPU_TH - fh - 2, "%s", a);
-    if (b[0]) bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG) | FONT_ALIGN_RIGHT, x + MLPU_TW - 4, y + MLPU_TH - fh - 2, "%s", b);
+    if (a[0])
+    {
+        mlpu_card(MLPU_SURFACE, x + 7, y + MLPU_TH - 22, 58, 17);
+        bmp_printf(FONT(FONT_SMALL, COLOR_WHITE, MLPU_SURFACE) | FONT_ALIGN_CENTER,
+                   x + 36, y + MLPU_TH - 19, "%s", a);
+    }
+    if (b[0])
+    {
+        mlpu_card(MLPU_SURFACE, x + MLPU_TW - 72, y + MLPU_TH - 22, 65, 17);
+        bmp_printf(FONT(FONT_SMALL, COLOR_WHITE, MLPU_SURFACE) | FONT_ALIGN_CENTER,
+                   x + MLPU_TW - 40, y + MLPU_TH - 19, "%s", b);
+    }
     if (t->pic != 1)
     {
         char name[32];
@@ -1209,20 +1330,36 @@ static void mlpu_tile_draw(int col, int row, struct mlpu_thumb *t)
 static void mlpu_tile_frame(int col, int row, int color)
 {
     int x = MLPU_GX(col), y = MLPU_GY(row);
-    for (int k = 2; k <= 4; k++)
-        bmp_draw_rect(color, x - k, y - k, MLPU_TW + 2 * k - 1, MLPU_TH + 2 * k - 1);
+    /* Draw the outline outside the thumbnail so badge repainting cannot cover it. */
+    static const uint8_t inset[] = { 5, 3, 2, 1, 1 };
+    for (int i = 0; i < 3; i++)
+    {
+        int pad = inset[i];
+        bmp_fill(color, x - 3 + pad, y - 3 + i, MLPU_TW + 6 - 2 * pad, 1);
+        bmp_fill(color, x - 3 + pad, y + MLPU_TH + 2 - i, MLPU_TW + 6 - 2 * pad, 1);
+    }
+    for (int i = 0; i < 2; i++)
+    {
+        int pad = inset[i + 3];
+        bmp_fill(color, x - 3 + pad, y + i, 3 - pad, 1);
+        bmp_fill(color, x + MLPU_TW, y + i, 3 - pad, 1);
+        bmp_fill(color, x - 3 + pad, y + MLPU_TH - 1 - i, 3 - pad, 1);
+        bmp_fill(color, x + MLPU_TW, y + MLPU_TH - 1 - i, 3 - pad, 1);
+    }
+    bmp_fill(color, x - 3, y + 2, 3, MLPU_TH - 4);
+    bmp_fill(color, x + MLPU_TW, y + 2, 3, MLPU_TH - 4);
 }
 
 static void mlpu_grid_header(int sel, int n)
 {
-    bmp_fill(COLOR_BLACK, 0, 0, 720, MLPU_HDR_H);
-    bmp_printf(FONT(FONT_MED, COLOR_ORANGE, COLOR_BLACK), 12, 8, "Clips");
+    mlpu_card(MLPU_SURFACE, 12, 2, 696, MLPU_HDR_H - 5);
+    bmp_printf(FONT(FONT_MED, COLOR_WHITE, MLPU_SURFACE), 26, 7, "Clip library");
     if (n)
     {
         char name[64];
         mlpu_fmt_name(name, sizeof(name), mlpu_th[sel].path);
-        bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BLACK) | FONT_ALIGN_CENTER, 360, 8, "%s", name);
-        bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BLACK) | FONT_ALIGN_RIGHT, 708, 8, "%d / %d", sel + 1, n);
+        mlpu_print_clipped(FONT(FONT_MED, COLOR_WHITE, MLPU_SURFACE) | FONT_ALIGN_CENTER, 386, 7, 330, name);
+        bmp_printf(FONT(FONT_MONO_20, MLPU_MUTED, MLPU_SURFACE) | FONT_ALIGN_RIGHT, 694, 9, "%d / %d", sel + 1, n);
     }
 }
 
@@ -1293,7 +1430,9 @@ static int mlpu_grid_run(char *out, int out_len)
 
         if (full)
         {
-            clrscr();
+            bmp_fill(COLOR_BLACK, 0, 0, 720, 480);
+            bmp_printf(FONT(FONT_SMALL, MLPU_MUTED, COLOR_BLACK) | FONT_ALIGN_CENTER,
+                       360, 463, "Tap or SET to open  /  Q to go back");
             uint8_t *vr = mlpu_vram();
             if (vr) { memset(vr, 0, 1440 * 480); sync_caches(); }
             for (int i = 0; i < n; i++) mlpu_th[i].drawn = -1;
@@ -1318,7 +1457,7 @@ static int mlpu_grid_run(char *out, int out_len)
         }
         if (old_sel != sel)
         {
-            if (old_sel >= top && old_sel < top + 9) mlpu_tile_frame((old_sel - top) % 3, (old_sel - top) / 3, COLOR_EMPTY);
+            if (old_sel >= top && old_sel < top + 9) mlpu_tile_frame((old_sel - top) % 3, (old_sel - top) / 3, COLOR_BLACK);
             mlpu_tile_frame((sel - top) % 3, (sel - top) / 3, COLOR_ORANGE);
             mlpu_grid_header(sel, n);
             old_sel = sel;
@@ -1364,7 +1503,6 @@ static int mlpu_grid_run(char *out, int out_len)
             case MODULE_KEY_PRESS_DOWN:  case MODULE_KEY_WHEEL_DOWN:  if (sel + 3 < n) sel += 3; else if (sel / 3 < rows - 1) sel = n - 1; break;
             case MODULE_KEY_PRESS_SET:
             case MODULE_KEY_JOY_CENTER:
-            case MODULE_KEY_PLAY:
                 snprintf(out, out_len, "%s", mlpu_th[sel].path);
                 result = 1;
                 break;

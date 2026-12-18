@@ -1,19 +1,14 @@
 MLV Player
 ==========
 
-Plays Magic Lantern video files (both MLV and RAW).
-You can select videos for playback in the file_man module,
-or you can press the PLAY key in LV to play the most recent recording.
+Plays MLV and RAW. Open a file through file_man, or press the camera's
+PLAY button in Live View to open the latest recording in pause.
 
-* "all": play every video frame
-* "exact": drop video frames to match recorded FPS
-
-Keys:
-
-* SET: use the on-screen menu
-* PLAY: pause or resume playback
-* INFO: toggle display of video information
-* wheel: switch to previous or next video
+* Tap the picture to show controls without pausing.
+* On-screen Play/Pause controls playback; camera PLAY exits.
+* Use the time bar to seek, or Clips to browse thumbnails.
+* Timing: Real time drops frames if needed; All frames plays them all.
+* SET activates the focused control; INFO toggles clip details.
 
 :License: GPL
 :Summary: Play MLV/RAW

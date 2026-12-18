@@ -277,7 +277,7 @@ static void mlpa_service(void)
     }
     if (mlpa_phase != 2) return;
 
-    int want = mlv_play_sound && !mlv_play_paused && !mlv_play_should_stop() && !mlpu_grid_active
+    int want = !mlv_play_render_abort && mlv_play_sound && !mlv_play_paused && !mlv_play_should_stop() && !mlpu_grid_active
                && mlpu_fps1000 && mlpu_shown_gen == mlv_play_seek_gen;
     if (!want)
     {
@@ -339,7 +339,7 @@ static void mlpa_service(void)
 /* reader: the clip is open and its WAVI block was read */
 static void mlpa_clip_open(const char *filename, mlv_xref_t *xrefs, uint32_t n, mlv_wavi_hdr_t *wavi)
 {
-    if (mlpa.clip || !mlv_play_sound || !mlpa_check()) return;
+    if (mlv_play_render_abort || mlpa.clip || !mlv_play_sound || !mlpa_check()) return;
     if (wavi->format != 1 || wavi->bitsPerSample != 16 || !wavi->channels || wavi->channels > 2
         || wavi->samplingRate < 8000 || wavi->samplingRate > 48000)
     {
@@ -403,8 +403,8 @@ static void mlpa_clip_close(void)
     mlpa.clip = 0;
     mlpa_active_hint = 0;
     mlpa_close_req = 1;
-    for (int i = 0; i < 200 && mlpa_close_req; i++) msleep(10);
-    if (mlpa_close_req) { mlpa_close_req = 0; mlpa.stop_timeouts++; }
+    for (int i = 0; i < 200 && mlpa_close_req && !(mlv_play_render_abort && !mlpa_phase); i++) msleep(10);
+    if (mlpa_close_req) { mlpa_close_req = 0; if (mlpa_phase) mlpa.stop_timeouts++; }
 }
 
 static int mlpa_log_line(char *line, int len)
