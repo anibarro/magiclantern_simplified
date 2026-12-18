@@ -50,7 +50,6 @@ static const struct { uint32_t addr, instr, fnv; } mlpd_fp[] = {
 struct mlpd_state
 {
     int ok;                 /* 1 = usable, -1 = disabled */
-    char why[48];
     int active;             /* the display shows one of our buffers */
     void *raw[2];
     uint8_t *buf[2];        /* CACHEABLE, 4 KB aligned */
@@ -61,10 +60,7 @@ struct mlpd_state
     int w, h;
     struct semaphore *sem;
     int pending;            /* flip requested, callback not seen yet */
-    /* stats */
-    uint32_t flips, waits, timeouts, rejects;
-    uint32_t wait_us_max;
-    uint32_t enable_retries, enable_fails, flip_cbrs;
+    uint32_t flips;         /* first-flip confirmation used by the fallback */
 };
 
 static struct mlpd_state mlpd;
@@ -77,13 +73,11 @@ static void mlpd_cbr(int arg)
 
 static void mlpd_flip_cbr(int arg)
 {
-    mlpd.flip_cbrs++;
 }
 
-static void mlpd_disable(const char *why)
+static void mlpd_disable(void)
 {
     mlpd.ok = -1;
-    snprintf(mlpd.why, sizeof(mlpd.why), "%s", why);
 }
 
 static int mlpd_set(uint32_t addr)
@@ -99,10 +93,8 @@ static int mlpd_set(uint32_t addr)
             mlpd.pending = 1;
             return 1;
         }
-        mlpd.enable_retries++;
         msleep(2);
     }
-    mlpd.enable_fails++;
     return 0;
 }
 
@@ -110,14 +102,9 @@ static int mlpd_set(uint32_t addr)
 static int mlpd_wait(void)
 {
     if (!mlpd.pending) return 1;
-    uint64_t t0 = get_us_clock();
     int r = take_semaphore(mlpd.sem, 200);
-    uint32_t dt = (uint32_t)(get_us_clock() - t0);
-    if (dt > 1000) mlpd.waits++;
-    mlpd.wait_us_max = MAX(mlpd.wait_us_max, dt);
     if (r != 0)
     {
-        mlpd.timeouts++;
         return 0;
     }
     mlpd.pending = 0;
@@ -127,23 +114,23 @@ static int mlpd_wait(void)
 static int mlpd_init(int w, int h)
 {
     if (mlpd.ok) return mlpd.ok > 0 && mlpd.w == w && mlpd.h == h;
-    if (!is_camera("EOSM", "2.0.2")) { mlpd_disable("not EOS M 2.0.2"); return 0; }
+    if (!is_camera("EOSM", "2.0.2")) { mlpd_disable(); return 0; }
     for (uint32_t i = 0; i < COUNT(mlpd_fp); i++)
     {
         if (MEM(mlpd_fp[i].addr) != mlpd_fp[i].instr || mlpe_fnv((void *) mlpd_fp[i].addr, 64) != mlpd_fp[i].fnv)
         {
-            mlpd_disable("ROM fingerprint mismatch");
+            mlpd_disable();
             return 0;
         }
     }
     /* the LCD only (FF128888 limits); HDMI keeps the single buffer */
-    if (w != 720 || h != 480) { mlpd_disable("not the LCD layout"); return 0; }
+    if (w != 720 || h != 480) { mlpd_disable(); return 0; }
     if (!mlpd.sem) mlpd.sem = create_named_semaphore("mlp_flip", 0);
-    if (!mlpd.sem) { mlpd_disable("no semaphore"); return 0; }
+    if (!mlpd.sem) { mlpd_disable(); return 0; }
     for (int i = 0; i < 2; i++)
     {
         if (!mlpd.raw[i]) mlpd.raw[i] = fio_malloc(w * h * 2 + 0x1000);
-        if (!mlpd.raw[i]) { mlpd_disable("no memory"); return 0; }
+        if (!mlpd.raw[i]) { mlpd_disable(); return 0; }
         mlpd.buf[i] = CACHEABLE((uint8_t *)(((uintptr_t) mlpd.raw[i] + 0xFFF) & ~0xFFF));
         mlpd.key[i] = 0;
     }
@@ -159,13 +146,13 @@ static uint8_t *mlpd_back(void *canon_vram, int w, int h, uint32_t **key)
     if (!mlpd_init(w, h)) return 0;
     if (!mlpd_wait())
     {
-        mlpd_disable("flip not confirmed");
+        mlpd_disable();
         return 0;
     }
     if (!mlpd.active)
     {
         mlpd.orig = MLPD_DISP_ADDR;
-        if (!mlpd.orig) { mlpd_disable("no display buffer"); return 0; }
+        if (!mlpd.orig) { mlpd_disable(); return 0; }
         mlpd.canon_vram = canon_vram;
         mlpd.cur = 1;   /* so the first frame goes to buffer 0 */
     }
@@ -181,7 +168,7 @@ static int mlpd_flip(void)
     uint32_t addr = (uint32_t) UNCACHEABLE(mlpd.buf[b]);
     if (!mlpd_set(addr) && !mlpd.flips)
     {
-        mlpd_disable("display busy");
+        mlpd_disable();
         return 0;
     }
     mlpd.active = 1;
@@ -190,9 +177,8 @@ static int mlpd_flip(void)
         /* the first time: check the display took it */
         if (!mlpd_wait() || MLPD_DISP_ADDR != addr)
         {
-            mlpd.rejects++;
             mlpd.active = 0;
-            mlpd_disable("display refused our buffer");
+            mlpd_disable();
             /* MLP8d: it may still switch later: point it back at Canon's buffer */
             mlpd_set(mlpd.orig);
             mlpd_wait();
@@ -225,8 +211,7 @@ static void mlpd_stop(void)
     if (!ok || MLPD_DISP_ADDR != mlpd.orig)
     {
         /* the display may still read our buffers: keep them */
-        mlpd.timeouts++;
-        mlpd_disable("restore not confirmed");
+        mlpd_disable();
         for (int i = 0; i < 2; i++) mlpd.raw[i] = 0;
     }
 }
