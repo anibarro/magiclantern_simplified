@@ -125,6 +125,10 @@ static int mlpu_seek_mode = 0;                      /* MLP9c: Up selected the ti
 static volatile int mlpu_grid_active = 0;           /* grid view owns the screen and the engine */
 static volatile int mlpu_render_parked = 0;
 static volatile int mlv_play_grid_req = 0;
+static CONFIG_INT("play.sound", mlv_play_sound, 1);
+static CONFIG_INT("play.volume", mlv_play_volume, 5);
+static int mlpu_vol_open = 0;                       /* MLP11b: volume slider shown */
+static uint32_t mlpu_vol_t = 0;
 static int mlpu_info_shown = 0;                     /* height of the info panel on screen (OSD task) */
 /* MLP10d: the render task only publishes what is on screen; the OSD task alone draws
  * text and bar over it, so they never fight over the overlay */
@@ -253,7 +257,8 @@ static int mlpu_confirm(struct msg_queue *queue, const char *title, const char *
 #define MLPU_BAR_Y    (480 - MLPU_BAR_H)
 #define MLPU_TL_Y     (MLPU_BAR_Y + 4)       /* timeline row: times and track */
 #define MLPU_TL_X0    96
-#define MLPU_TL_X1    624
+#define MLPU_TL_X1    560
+#define MLPU_VOL_X    652                    /* MLP11b: volume box, right of the timeline */
 #define MLPU_BTN_Y    (MLPU_BAR_Y + 36)
 #define MLPU_BTN_H    (MLPU_BAR_H - 38)
 #define MLPU_BTN_N    8
@@ -294,6 +299,63 @@ static int mlpu_btn_enabled(int b)
     return b == MLPU_B_PREV ? pos > 0 : pos + 1 < (int) mlv_playlist_entries;
 }
 
+/* MLP11b: volume slider, a vertical bar above the volume box (drag it, or Up/Down) */
+#define MLPU_VS_X   652
+#define MLPU_VS_W   64
+#define MLPU_VS_Y   150
+#define MLPU_VS_H   236
+#define MLPU_VS_T0  (MLPU_VS_Y + 34)            /* track top / bottom */
+#define MLPU_VS_T1  (MLPU_VS_Y + MLPU_VS_H - 12)
+static void mlpu_vol_draw(void)
+{
+    bmp_fill(COLOR_BG, MLPU_VS_X, MLPU_VS_Y, MLPU_VS_W, MLPU_VS_H);
+    bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG) | FONT_ALIGN_CENTER, MLPU_VS_X + MLPU_VS_W / 2, MLPU_VS_Y + 6,
+               mlv_play_volume ? "%d" : "mute", mlv_play_volume);
+    int th = MLPU_VS_T1 - MLPU_VS_T0, cx = MLPU_VS_X + MLPU_VS_W / 2;
+    int fill = th * COERCE(mlv_play_volume, 0, 10) / 10;
+    bmp_fill(COLOR_GRAY(40), cx - 5, MLPU_VS_T0, 10, th - fill);
+    if (fill) bmp_fill(COLOR_ORANGE, cx - 5, MLPU_VS_T1 - fill, 10, fill);
+    bmp_fill(COLOR_WHITE, cx - 16, MLPU_VS_T1 - fill - 4, 32, 8);
+}
+
+static void mlpu_bar_draw_timeline(void);
+static void mlpu_vol_show(void)
+{
+    mlpu_vol_open = 1;
+    mlpu_vol_t = get_ms_clock();
+    mlpu_vol_draw();
+    mlpu_bar_draw_timeline();
+}
+
+static void mlpu_vol_close(void)
+{
+    if (!mlpu_vol_open) return;
+    mlpu_vol_open = 0;
+    bmp_fill(COLOR_EMPTY, MLPU_VS_X, MLPU_VS_Y, MLPU_VS_W, MLPU_VS_H);
+    if (mlpu_bar_shown) mlpu_bar_draw_timeline();
+}
+
+static int mlpu_vol_hit(int x, int y)
+{
+    return mlpu_vol_open && x >= MLPU_VS_X - 16 && x < MLPU_VS_X + MLPU_VS_W + 8 && y >= MLPU_VS_Y && y < MLPU_VS_Y + MLPU_VS_H;
+}
+
+static void mlpu_vol_set(int v)
+{
+    v = COERCE(v, 0, 10);
+    mlpu_vol_t = get_ms_clock();
+    if (v == (int) mlv_play_volume) return;
+    mlv_play_volume = v;
+    mlpu_vol_draw();
+    mlpu_bar_draw_timeline();
+}
+
+static void mlpu_vol_at(int y)
+{
+    int th = MLPU_VS_T1 - MLPU_VS_T0;
+    mlpu_vol_set((MLPU_VS_T1 - y) * 10 / th + ((MLPU_VS_T1 - y) * 10 % th > th / 2));
+}
+
 static void mlpu_bar_draw_timeline(void)
 {
     char t0[16], t1[16];
@@ -302,7 +364,15 @@ static void mlpu_bar_draw_timeline(void)
     mlpu_fmt_time(t1, sizeof(t1), total, mlpu_fps1000);
     bmp_fill(COLOR_BG, 0, MLPU_BAR_Y, 720, 34);
     bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG), 10, MLPU_TL_Y, "%s", t0);
-    bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG) | FONT_ALIGN_RIGHT, 710, MLPU_TL_Y, "%s", t1);
+    bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BG) | FONT_ALIGN_RIGHT, 640, MLPU_TL_Y, "%s", t1);
+    /* MLP11b: volume box */
+    bmp_fill(mlpu_vol_open ? COLOR_BLUE : COLOR_GRAY(25), MLPU_VOL_X, MLPU_BAR_Y + 2, 720 - MLPU_VOL_X - 4, 30);
+    if (mlv_play_volume)
+        bmp_printf(FONT(FONT_SMALL, COLOR_WHITE, mlpu_vol_open ? COLOR_BLUE : COLOR_GRAY(25)) | FONT_ALIGN_CENTER,
+                   (MLPU_VOL_X + 716) / 2, MLPU_BAR_Y + 10, "Vol %d", mlv_play_volume);
+    else
+        bmp_printf(FONT(FONT_SMALL, COLOR_WHITE, mlpu_vol_open ? COLOR_BLUE : COLOR_GRAY(25)) | FONT_ALIGN_CENTER,
+                   (MLPU_VOL_X + 716) / 2, MLPU_BAR_Y + 10, "Mute");
     int ty = MLPU_TL_Y + 11, tw = MLPU_TL_X1 - MLPU_TL_X0;
     bmp_fill(COLOR_GRAY(40), MLPU_TL_X0, ty, tw, 6);
     int px = total ? (int)((uint64_t) tw * cur / total) : 0;
@@ -343,6 +413,7 @@ static void mlpu_bar_hide(void)
     if (!mlpu_bar_shown) return;
     mlpu_bar_shown = 0;
     mlpu_seek_mode = 0;
+    mlpu_vol_close();
     bmp_fill(COLOR_EMPTY, 0, MLPU_BAR_Y, 720, MLPU_BAR_H);
 }
 
@@ -405,6 +476,11 @@ static void mlv_play_delete_confirmed(void)
 static int mlpu_bar_tap(int x, int y)
 {
     if (y < MLPU_BAR_Y) return 0;
+    if (y < MLPU_BTN_Y - 2 && x >= MLPU_VOL_X - 8)
+    {
+        if (mlpu_vol_open) mlpu_vol_close(); else mlpu_vol_show();
+        return 1;
+    }
     if (y < MLPU_BTN_Y - 2)
     {
         if (x >= MLPU_TL_X0 - 16 && x < MLPU_TL_X1 + 16 && mlpu_total_frames)
@@ -489,6 +565,7 @@ static void mlpu_osd_task(void *priv)
             /* the screen was cleared: nothing of ours is on it any more */
             mlpu_info_shown = 0;
             if ((mlpu_bar_shown || mlv_play_paused) && !mlv_play_grid_req) { mlpu_bar_show(); last_paused = mlv_play_paused; }
+            if (mlpu_vol_open) mlpu_vol_draw();
             continue;
         }
 
@@ -498,6 +575,36 @@ static void mlpu_osd_task(void *priv)
             int x, y, dy;
             if (key == MODULE_KEY_TOUCH_1_FINGER || key == MODULE_KEY_UNTOUCH_1_FINGER)
             {
+                /* MLP11b: the volume slider follows the finger while it is down */
+                if (mlpu_vol_open && key == MODULE_KEY_TOUCH_1_FINGER)
+                {
+                    mlpu_touch_key(key, &x, &y, &dy);
+                    if (mlpu_vol_hit(mlpu_tx, mlpu_ty))
+                    {
+                        mlpu_vol_at(mlpu_ty);
+                        uint32_t k2 = 0;
+                        int up = 0;
+                        for (int n = 0; n < 500 && !up; n++)     /* at most 15 s */
+                        {
+                            if (!msg_queue_receive(mlv_play_queue_osd, &k2, 30))
+                            {
+                                if (k2 == MODULE_KEY_UNTOUCH_1_FINGER) { mlpu_touch_key(k2, &x, &y, &dy); up = 1; }
+                                else continue;
+                            }
+                            else mlpu_touch_read();
+                            if (mlpu_vol_hit(mlpu_tx, mlpu_ty) || (mlpu_tx >= MLPU_VS_X - 40 && mlpu_tx < 720)) mlpu_vol_at(mlpu_ty);
+                        }
+                        last_activity = get_ms_clock();
+                        continue;
+                    }
+                    continue;
+                }
+                if (mlpu_vol_open && key == MODULE_KEY_UNTOUCH_1_FINGER && mlpu_touch_key(key, &x, &y, &dy))
+                {
+                    /* a tap elsewhere closes the slider (the volume box toggles it) */
+                    if (!(mlpu_bar_shown && x >= 0 && y >= MLPU_BAR_Y && mlpu_bar_tap(x, y))) mlpu_vol_close();
+                    continue;
+                }
                 if (mlpu_touch_key(key, &x, &y, &dy))
                 {
                     if (mlpu_bar_shown && x >= 0 && mlpu_bar_tap(x, y))
@@ -518,6 +625,23 @@ static void mlpu_osd_task(void *priv)
                     }
                 }
                 continue;
+            }
+
+            /* MLP11b: keys of the volume slider */
+            if (mlpu_vol_open)
+            {
+                int handled = 1;
+                switch (key)
+                {
+                    case MODULE_KEY_PRESS_UP: case MODULE_KEY_WHEEL_UP: case MODULE_KEY_WHEEL_RIGHT:
+                        mlpu_vol_set(mlv_play_volume + 1); break;
+                    case MODULE_KEY_PRESS_DOWN: case MODULE_KEY_WHEEL_DOWN: case MODULE_KEY_WHEEL_LEFT:
+                        mlpu_vol_set((int) mlv_play_volume - 1); break;
+                    case MODULE_KEY_PRESS_SET: case MODULE_KEY_JOY_CENTER: case MODULE_KEY_Q: case MODULE_KEY_MENU:
+                        mlpu_vol_close(); break;
+                    default: handled = 0; mlpu_vol_close(); break;
+                }
+                if (handled) continue;
             }
 
             /* MLP9c: Up selects the timeline handle; Left/Right (or wheel) move it */
@@ -614,6 +738,9 @@ static void mlpu_osd_task(void *priv)
             last_timeline = get_ms_clock();
             mlpu_bar_draw_timeline();
         }
+
+        /* MLP11b: the volume slider closes by itself */
+        if (mlpu_vol_open && get_ms_clock() - mlpu_vol_t > 4000) mlpu_vol_close();
 
         /* hides itself while playing */
         if (!mlv_play_paused && get_ms_clock() - last_activity > 3000)

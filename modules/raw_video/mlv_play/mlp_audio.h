@@ -31,8 +31,6 @@
 #ifndef _mlp_audio_h_
 #define _mlp_audio_h_
 
-static CONFIG_INT("play.sound", mlv_play_sound, 1);
-static CONFIG_INT("play.volume", mlv_play_volume, 5);
 
 static const struct { uint32_t addr, instr, fnv; } mlpa_fp[] = {
     { 0xFF10D108, 0xE92D4010, 0xF10B4E65 },   /* SoundDevLock */
@@ -69,6 +67,7 @@ static struct
     uint32_t rate, channels, bits, align;
     /* task */
     volatile int task_state;    /* 0 none, 1 running, 2 asked to stop */
+    volatile int task_seen;
     struct semaphore *done_sem, *stop_sem;
     volatile uint32_t done_bytes[MLPA_NBUF];
     volatile int playing;       /* output started */
@@ -220,18 +219,33 @@ static void mlpa_stop(void)
 
 static void mlpa_task(void *unused)
 {
+    mlpa.task_seen = 1;
     uint32_t nfiles = 0;
     FILE **files = mlv_play_load_chunks(mlpa.filename, &nfiles);
     int ok = files && nfiles;
     if (ok) ok = mlpa_scan(files, nfiles);
     if (!ok) snprintf(mlpa.why, sizeof(mlpa.why), "%s", files ? "no sound blocks" : "cannot open the clip");
 
+    mlpu_log("  MLP11b sound task: files %d, %d sound blocks, %d bytes, %s\n", nfiles, mlpa.audf_n, mlpa.total, ok ? "ok" : mlpa.why);
+
     uint32_t gen = ~0;
-    int next = MLPA_QUEUED;
+    int next = MLPA_QUEUED, vol = -1, logged = 0;
+    uint32_t t0 = get_ms_clock();
     while (ok && mlpa.task_state == 1)
     {
         int want = mlv_play_sound && !mlv_play_paused && !mlv_play_should_stop() && !mlpu_grid_active
                    && mlpu_fps1000 && mlpu_shown_gen == mlv_play_seek_gen;
+        if (!want && !logged && get_ms_clock() - t0 > 2000)
+        {
+            logged = 1;
+            mlpu_log("  MLP11b sound waits: paused %d, stop %d, grid %d, fps %d, shown gen %d / %d\n",
+                     mlv_play_paused, mlv_play_should_stop(), mlpu_grid_active, mlpu_fps1000, mlpu_shown_gen, mlv_play_seek_gen);
+        }
+        if (mlpa.playing && vol != (int) mlv_play_volume)
+        {
+            vol = mlv_play_volume;
+            MLPA_CALL1(0xFF10D51C, COERCE(vol, 0, 10));
+        }
         if (mlpa.playing && (!want || gen != mlv_play_seek_gen))
         {
             mlpa_stop();
@@ -241,7 +255,9 @@ static void mlpa_task(void *unused)
         {
             gen = mlv_play_seek_gen;
             if (!mlpa_start(files, mlpu_cur_frame, mlpu_fps1000)) { msleep(200); continue; }
+            vol = mlv_play_volume;
             next = MLPA_QUEUED;
+            if (mlpa.starts <= 3) mlpu_log("  MLP11b sound start %d at frame %d, byte %d\n", mlpa.starts, mlpu_cur_frame, mlpa.cursor);
         }
         /* refill each buffer the driver has finished */
         if (take_semaphore(mlpa.done_sem, 20) != 0) continue;
@@ -294,8 +310,13 @@ static void mlpa_clip_open(const char *filename, mlv_xref_t *xrefs, uint32_t n, 
     mlpa.why[0] = 0;
     mlpa.starts = mlpa.buffers = mlpa.underruns = mlpa.lock_fail = mlpa.stop_timeouts = mlpa.read_errors = 0;
     mlpa.task_state = 1;
+    mlpa.task_seen = 0;
     mlpa.clip = 1;
-    task_create("mlp_sound", 0x17, 0x2000, mlpa_task, 0);
+    int r = task_create("mlp_snd_task", 0x17, 0x4000, mlpa_task, 0);
+    mlpu_log("  MLP11b sound: %d Hz %d ch, task_create %x\n", mlpa.rate, mlpa.channels, r);
+    /* make sure it runs (MLP9's thumbnail task never did) */
+    for (int i = 0; i < 50 && mlpa.task_state == 1 && !mlpa.task_seen; i++) msleep(10);
+    if (!mlpa.task_seen) { mlpu_log("  MLP11b sound task did not start\n"); mlpa.task_state = 0; mlpa.clip = 0; snprintf(mlpa.why, sizeof(mlpa.why), "task did not start"); }
 }
 
 /* reader: before the index is freed */
