@@ -81,11 +81,9 @@ static const struct { uint32_t addr, instr, fnv; } mlpe_fp[] = {
 struct mlpe_state
 {
     int ok;                 /* 1 = usable, -1 = disabled after a failure */
-    char why[64];
     void *lock;
     uint32_t args[MLP3_ARGS_WORDS];
     uint32_t *rd2;
-    int rd2_from_file;
     /* geometry */
     int dec;                /* MLP5c: 2 = the engine works on a half size picture (output coordinates = clip / 2) */
     int w, h, direct;       /* clip; direct = bit depth the engine reads the frame in place at (0: padded 14-bit copy) */
@@ -98,9 +96,7 @@ struct mlpe_state
     int valid_w, valid_h;   /* MLP7b: output pixels made from real clip pixels (the rest read past the frame) */
     uint32_t *l8, *l28, *l32;
     /* last frame */
-    uint32_t t_pack, t_job, t_total;
-    int last_ok;
-    int gain_x100, gain_applied;    /* MLP4f: level correction for reduced white level clips */
+    int gain_x100;    /* MLP4f: level correction for reduced white level clips */
 };
 
 static struct mlpe_state mlpe;
@@ -135,10 +131,9 @@ static uint32_t mlpe_shadow_base(void)
     return b;
 }
 
-static void mlpe_disable(const char *why)
+static void mlpe_disable(void)
 {
     mlpe.ok = -1;
-    snprintf(mlpe.why, sizeof(mlpe.why), "%s", why);
 }
 
 static uint32_t *mlpe_list_copy(const uint32_t *src, int pairs)
@@ -161,12 +156,12 @@ static int mlpe_init(void)
 {
     if (mlpe.ok) return mlpe.ok > 0;
 
-    if (!is_camera("EOSM", "2.0.2")) { mlpe_disable("not EOS M 2.0.2"); return 0; }
+    if (!is_camera("EOSM", "2.0.2")) { mlpe_disable(); return 0; }
     for (uint32_t i = 0; i < COUNT(mlpe_fp); i++)
     {
         if (MEM(mlpe_fp[i].addr) != mlpe_fp[i].instr || mlpe_fnv((void *) mlpe_fp[i].addr, 64) != mlpe_fp[i].fnv)
         {
-            mlpe_disable("ROM fingerprint mismatch");
+            mlpe_disable();
             return 0;
         }
     }
@@ -174,10 +169,10 @@ static int mlpe_init(void)
         mlpe_fnv((void *) MLP3_LIST16_ROM, MLP3_LIST16_PAIRS * 8 + 4) != MLP3_LIST16_FNV ||
         mlpe_fnv((void *) MLP3_LIST20_ROM, MLP3_LIST20_PAIRS * 8 + 4) != MLP3_LIST20_FNV)
     {
-        mlpe_disable("ROM register lists differ");
+        mlpe_disable();
         return 0;
     }
-    if (!mlpe_shadow_base()) { mlpe_disable("no engine register shadow"); return 0; }
+    if (!mlpe_shadow_base()) { mlpe_disable(); return 0; }
 
     if (!MEM(MLPE_FOD_STATE + 4))
     {
@@ -185,16 +180,16 @@ static int mlpe_init(void)
     }
 
     if (!mlpe.lock) mlpe.lock = CreateResLockEntry((uint32_t *) mlp3_args[0], mlp3_args[1]);
-    if (!mlpe.lock) { mlpe_disable("CreateResLockEntry failed"); return 0; }
+    if (!mlpe.lock) { mlpe_disable(); return 0; }
 
     if (!mlpe.rd2) mlpe.rd2 = fio_malloc(MLPE_RD2_SIZE);
-    if (!mlpe.rd2) { mlpe_disable("no memory (rd2)"); return 0; }
+    if (!mlpe.rd2) { mlpe_disable(); return 0; }
     memset(UNCACHEABLE(mlpe.rd2), 0, MLPE_RD2_SIZE);
     /* the table the photo used (saved by the mlp_probe module); zeros otherwise */
     FILE *f = FIO_OpenFile("ML/LOGS/PH_RD2.BIN", O_RDONLY | O_SYNC);
     if (f)
     {
-        mlpe.rd2_from_file = (FIO_ReadFile(f, UNCACHEABLE(mlpe.rd2), MLPE_RD2_SIZE) == MLPE_RD2_SIZE);
+        FIO_ReadFile(f, UNCACHEABLE(mlpe.rd2), MLPE_RD2_SIZE);
         FIO_CloseFile(f);
     }
 
@@ -515,7 +510,6 @@ static int mlpe_run_job(void)
     {
         if (edmac_get_state(0x14) != 1) { done = 1; break; }
     }
-    mlpe.t_job = (uint32_t)(get_us_clock() - t0);
 
     stop(mlpe.args);
     engio_write(old_path);
@@ -651,27 +645,16 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
     /* MLP5d: hardware gain (tables) when it was verified for these levels */
     int hw_gain = needs_gain && mlpe_gain_state == 1;
     mlpe_set_tables(hw_gain ? mlpe_gain_method : 0, mlpe.gain_x100 * 10);
-    if (hw_gain && bpp != 16)
-    {
-        /* frames decoded straight to 14-bit: same fast path as every other clip */
-        mlpe.gain_applied = 2;
-    }
     if (needs_gain && bpp == 16 && mlpe_gain_state == 0)
     {
         const uint16_t *l = mlpe_get_lut(black14, white14);
         if (l && w <= 4096 && h <= 3000)
         {
-            uint64_t tc = get_us_clock();
             int ok = mlpe_check_gain(frame, w, h, black14, white14, l);
-            mlpe.t_job = mlpe.t_total = (uint32_t)(get_us_clock() - tc);
-            mlpe.t_pack = 0;
-            mlpe.gain_applied = 1;
-            mlpe.last_ok = ok;
             if (ok) return 1;
         }
     }
     const uint16_t *lut = (bpp == 16 && !hw_gain) ? mlpe_get_lut(black14, white14) : NULL;
-    if (!(hw_gain && bpp != 16)) mlpe.gain_applied = (lut != NULL);
     /* MLP4g: every bit depth in place (no CPU copy), unless it needs the level LUT
      * or its in-place mode failed before; then the padded 14-bit copy (12/16 only) */
     int direct = (!lut && !(mlpe.bad_direct & (1 << bpp))) ? bpp : 0;
@@ -685,7 +668,6 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
     if (!mlpe_setup_geometry(gw, gh, direct)) return 0;
     mlpe.dec = dec;
 
-    uint64_t t0 = get_us_clock();
     if (direct)
     {
         /* 14-bit: no copy. Rd1 starts at row 1 (the engine wants a green/blue row first)
@@ -703,7 +685,6 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
     {
         return 0;
     }
-    mlpe.t_pack = (uint32_t)(get_us_clock() - t0);
 
     /* MLP7b: the engine's filters need input around each output pixel: a strip of
      * 288 output px reads 336..360 input px, a band of 432 rows reads 458 rows.
@@ -722,8 +703,6 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
     }
 
     int ok = mlpe_run_job();
-    mlpe.t_total = (uint32_t)(get_us_clock() - t0);
-    mlpe.last_ok = ok;
     if (!ok)
     {
         if (direct && direct != 14)
@@ -735,7 +714,7 @@ static int mlpe_develop(const void *frame, int w, int h, int bpp, int black, int
         else if (++mlpe_timeouts >= 3)
         {
             /* three in a row: give up for this clip (tried again on the next one) */
-            mlpe_disable("engine job timed out");
+            mlpe_disable();
         }
     }
     else

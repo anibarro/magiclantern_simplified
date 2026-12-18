@@ -46,25 +46,16 @@ static const struct { uint32_t addr, instr, fnv; } mlpr_fp[] = {
 struct mlpr_state
 {
     int ok;                 /* 1 = usable, -1 = disabled */
-    char why[48];
     void *entry;
     struct semaphore *sem;
     int pending;            /* a lock request that timed out and may still be granted */
-    /* stats */
-    uint32_t n, errors, busy;
-    uint64_t us;
-    uint32_t us_max;
-    int last_err;
-    int state_before, state_after;
-    int sw, sh, dw, dh;
 };
 
 static struct mlpr_state mlpr;
 
-static void mlpr_disable(const char *why)
+static void mlpr_disable(void)
 {
     mlpr.ok = -1;
-    snprintf(mlpr.why, sizeof(mlpr.why), "%s", why);
 }
 
 static void mlpr_lock_cbr(int arg)
@@ -78,33 +69,33 @@ static int mlpr_init(void)
     if (mlpr.pending)
     {
         /* an old lock request: release it if it was granted meanwhile */
-        if (take_semaphore(mlpr.sem, 10) != 0) { mlpr_disable("resizer resources busy"); return 0; }
+        if (take_semaphore(mlpr.sem, 10) != 0) { mlpr_disable(); return 0; }
         ((int (*)(void *)) MLPR_UNLOCK)(mlpr.entry);
         mlpr.pending = 0;
     }
-    if (!is_camera("EOSM", "2.0.2")) { mlpr_disable("not EOS M 2.0.2"); return 0; }
+    if (!is_camera("EOSM", "2.0.2")) { mlpr_disable(); return 0; }
     for (uint32_t i = 0; i < COUNT(mlpr_fp); i++)
     {
         if (MEM(mlpr_fp[i].addr) != mlpr_fp[i].instr || mlpe_fnv((void *) mlpr_fp[i].addr, 64) != mlpr_fp[i].fnv)
         {
-            mlpr_disable("ROM fingerprint mismatch");
+            mlpr_disable();
             return 0;
         }
     }
     if (mlpe_fnv((void *) MLPR_RES_LIST, MLPR_RES_COUNT * 4) != 0x6942C6BB)
     {
-        mlpr_disable("ROM resource list differs");
+        mlpr_disable();
         return 0;
     }
     /* set up at boot: semaphores Resize1/Resize2 and the driver's lock entry */
     if (!MEM(MLPR_DRV + 36) || !MEM(MLPR_DRV + 40) || !MEM(MLPR_DRV + 108))
     {
-        mlpr_disable("driver not initialized");
+        mlpr_disable();
         return 0;
     }
     if (!mlpr.sem) mlpr.sem = create_named_semaphore("mlp_rsz", 0);
     if (!mlpr.entry) mlpr.entry = CreateResLockEntry((uint32_t *) MLPR_RES_LIST, MLPR_RES_COUNT);
-    if (!mlpr.sem || !mlpr.entry) { mlpr_disable("no lock entry"); return 0; }
+    if (!mlpr.sem || !mlpr.entry) { mlpr_disable(); return 0; }
     mlpr.ok = 1;
     return 1;
 }
@@ -134,17 +125,14 @@ static int mlpr_resize(void *src, int src_line_px, int sw, int sh, void *dst, in
 {
     if (!mlpr_init()) return 0;
     int state = MEM(MLPR_DRV + 12);
-    mlpr.state_before = state;
     if (state == 3 || state == 4)
     {
         /* aborted by someone; the driver refuses new jobs in this state */
-        mlpr.busy++;
         return 0;
     }
     if (!mlpr_resources_free())
     {
-        mlpr.busy++;
-        if (mlpr.pending) mlpr_disable("resizer resources busy");
+        if (mlpr.pending) mlpr_disable();
         return 0;
     }
 
@@ -156,24 +144,17 @@ static int mlpr_resize(void *src, int src_line_px, int sw, int sh, void *dst, in
     uint64_t t0 = get_us_clock();
     int r = ((int (*)(uint32_t *)) MLPR_SYNC)(p);
     uint32_t t = (uint32_t)(get_us_clock() - t0);
-    mlpr.state_after = MEM(MLPR_DRV + 12);
-    mlpr.sw = sw; mlpr.sh = sh; mlpr.dw = dw; mlpr.dh = dh;
     if (r)
     {
         /* rate calculation refused this geometry */
-        mlpr.errors++;
-        mlpr.last_err = r;
         return 0;
     }
     if (t > 1500000)
     {
         /* waited the full 2 s: nothing came out */
-        mlpr_disable("resize timed out");
+        mlpr_disable();
         return 0;
     }
-    mlpr.n++;
-    mlpr.us += t;
-    mlpr.us_max = MAX(mlpr.us_max, t);
     return 1;
 }
 

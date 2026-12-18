@@ -30,15 +30,14 @@ static CONFIG_INT("play.fullscreen", mlv_play_fullscreen, 1);
 typedef void (*mlpu_touch_fn)(int, int, int, int);
 static mlpu_touch_fn mlpu_touch_old = 0;
 static volatile int mlpu_tx = -1, mlpu_ty = -1;        /* last reported position */
-static volatile uint32_t mlpu_touch_calls = 0;
+static volatile int mlpu_touch_seen = 0;
 static int mlpu_down_x = -1, mlpu_down_y = -1;          /* where the finger went down */
-static int mlpu_tap_x = -1, mlpu_tap_y = -1;            /* last tap, for the log */
 
 static void mlpu_touch_cbr(int x, int y, int flag, int id)
 {
     mlpu_tx = x & 0xFFFF;
     mlpu_ty = y & 0xFFFF;
-    mlpu_touch_calls++;
+    mlpu_touch_seen = 1;
     if (mlpu_touch_old) mlpu_touch_old(x, y, flag, id);
 }
 
@@ -65,23 +64,21 @@ static void mlpu_touch_remove(void)
 
 static int mlpu_touch_valid(int x, int y)
 {
-    return mlpu_touch_calls && x >= 0 && x < 720 && y >= 0 && y < 480;
+    return mlpu_touch_seen && x >= 0 && x < 720 && y >= 0 && y < 480;
 }
 
 /* MLP8b: the hook above was never called in playback (log: 0 reports). The driver
  * also keeps the first finger's position at 0x4D3B0+0x58 = 0x4D408 (x, y halfwords;
  * FF33578C stores it, FF3352EC reads it for the handler; 0x2CF = 719 clamp nearby). */
 #define MLPU_TOUCH_POS 0x4D408
-static uint32_t mlpu_touch_events = 0, mlpu_touch_raw = 0;
 
 static void mlpu_touch_read(void)
 {
     if (!is_camera("EOSM", "2.0.2")) return;
     uint32_t v = MEM(MLPU_TOUCH_POS);
-    mlpu_touch_raw = v;
     mlpu_tx = v & 0xFFFF;
     mlpu_ty = v >> 16;
-    mlpu_touch_calls++;
+    mlpu_touch_seen = 1;
 }
 
 /* key -> 1 if it completed a tap (coordinates in *x, *y; -1 if unknown) */
@@ -89,7 +86,6 @@ static int mlpu_touch_key(uint32_t key, int *x, int *y, int *dy)
 {
     if (key == MODULE_KEY_TOUCH_1_FINGER || key == MODULE_KEY_UNTOUCH_1_FINGER)
     {
-        mlpu_touch_events++;
         mlpu_touch_read();
     }
     if (key == MODULE_KEY_TOUCH_1_FINGER)
@@ -105,7 +101,6 @@ static int mlpu_touch_key(uint32_t key, int *x, int *y, int *dy)
         *x = ux; *y = uy;
         *dy = (mlpu_touch_valid(ux, uy) && mlpu_touch_valid(mlpu_down_x, mlpu_down_y)) ? uy - mlpu_down_y : 0;
         if (!mlpu_touch_valid(*x, *y)) { *x = -1; *y = -1; }
-        mlpu_tap_x = *x; mlpu_tap_y = *y;
         mlpu_down_x = mlpu_down_y = -1;
         return 1;
     }
@@ -114,7 +109,6 @@ static int mlpu_touch_key(uint32_t key, int *x, int *y, int *dy)
 
 /* ---------------------------------------------------------------- shared state */
 
-static void mlpu_log(const char *fmt, ...);
 
 /* what is on screen (set by the render task) */
 static volatile uint32_t mlpu_cur_frame = 0, mlpu_total_frames = 0, mlpu_fps1000 = 0;
@@ -181,12 +175,6 @@ static const char *mlpu_basename(const char *path)
 {
     const char *b = strrchr(path, '/');
     return b ? b + 1 : path;
-}
-
-static int mlpu_log_line(char *line, int len)
-{
-    return snprintf(line, len, "  MLP8 ui: %d touch events, last tap %d,%d (raw %x) | full screen %d\n",
-        mlpu_touch_events, mlpu_tap_x, mlpu_tap_y, mlpu_touch_raw, mlv_play_fullscreen);
 }
 
 /* LVGL menu-inspired palette, using only portable Canon BMP indices.
@@ -555,7 +543,6 @@ static void mlpu_bar_act(int b)
         case MLPU_B_ALL:   mlv_play_exact_fps = !mlv_play_exact_fps; break;
         case MLPU_B_DEL:   mlv_play_delete_confirmed(); break;
         case MLPU_B_GRID:
-            mlpu_log("MLP9 Grid pressed (%s)\n", mlv_play_current_filename);
             mlv_play_grid_req = 1;
             mlv_play_paused = 0;
             strcpy(mlv_play_next_filename, "");
@@ -913,17 +900,6 @@ static uint32_t mlpu_fbuf_size = 0, mlpu_cbuf_size = 0;
 static struct memSuite *mlpu_csuite = 0;
 static uint8_t mlpu_gamma[1024];
 
-static void mlpu_log(const char *fmt, ...)
-{
-    char line[200];
-    va_list ap;
-    va_start(ap, fmt);
-    int len = vsnprintf(line, sizeof(line), fmt, ap);
-    va_end(ap);
-    FILE *f = FIO_CreateFileOrAppend("ML/LOGS/MLP.LOG");
-    if (f) { FIO_WriteFile(f, line, MIN(len, (int) sizeof(line) - 1)); FIO_CloseFile(f); }
-}
-
 static void *mlpu_need(void **buf, uint32_t *have, uint32_t size)
 {
     if (*buf && *have >= size) return *buf;
@@ -1061,9 +1037,8 @@ static void mlpu_make_picture(uint8_t *img, const void *frame, int w, int h, int
 }
 
 /* first video frame of the clip -> t->img; 1 if done */
-static int mlpu_build_picture(struct mlpu_thumb *t, const char **why)
+static int mlpu_build_picture(struct mlpu_thumb *t)
 {
-    *why = "not MLV";
     if (!mlpu_is_mlv(t->path)) return 0;
     int ok = 0;
     mlv_file_hdr_t fh;
@@ -1072,10 +1047,8 @@ static int mlpu_build_picture(struct mlpu_thumb *t, const char **why)
     int have_rawi = 0, ax = 1, ay = 1;
     uint32_t data_pos = 0, data_size = 0;
     void *hb = fio_malloc(sizeof(mlv_rawi_hdr_t) + sizeof(mlv_file_hdr_t) + 256);
-    *why = "open";
     FILE *f = hb ? FIO_OpenFile(t->path, O_RDONLY | O_SYNC) : 0;
     if (!f) goto done;
-    *why = "headers";
     if (FIO_ReadFile(f, hb, sizeof(fh)) != sizeof(fh)) goto done;
     memcpy(&fh, UNCACHEABLE(hb), sizeof(fh));
     if (memcmp(fh.fileMagic, "MLVI", 4)) goto done;
@@ -1109,30 +1082,25 @@ static int mlpu_build_picture(struct mlpu_thumb *t, const char **why)
         }
         pos += h.blockSize;
     }
-    *why = "no frame";
     if (!have_rawi || !data_pos || (fh.videoClass & 0x0F) != MLV_VIDEO_CLASS_RAW) goto done;
 
     int w = rawi.xRes, h = rawi.yRes, bpp = rawi.raw_info.bits_per_pixel;
     int black = rawi.raw_info.black_level, white = rawi.raw_info.white_level;
-    *why = "size";
     if (w < 16 || h < 16 || w > 6000 || h > 4000 || (bpp != 10 && bpp != 12 && bpp != 14)) goto done;
     uint32_t frame_size = (uint32_t) w * h * bpp / 8;
     void *frame;
-    *why = "memory";
     if (fh.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)
     {
         uint32_t csize = (frame_size + 0xFFF) & ~0xFFF;
-        if (data_size > csize) { *why = "LJ92 size"; goto done; }
+        if (data_size > csize) goto done;
         if (mlpu_cbuf_size < csize && mlpu_csuite) { DeleteMemorySuite(mlpu_csuite); mlpu_csuite = 0; }
         if (!mlpu_need(&mlpu_cbuf, &mlpu_cbuf_size, csize)) goto done;
         if (!mlpu_csuite) mlpu_csuite = CreateMemorySuite(MLPU_ALIGN(mlpu_cbuf), mlpu_cbuf_size, 0);
         if (!mlpu_csuite) goto done;
         if (!mlpu_need(&mlpu_fbuf, &mlpu_fbuf_size, (uint32_t) w * h * 2)) goto done;
-        *why = "read";
         FIO_SeekSkipFile(f, data_pos, SEEK_SET);
         if (FIO_ReadFile(f, MLPU_ALIGN(mlpu_cbuf), data_size) != (int) data_size) goto done;
         FIO_CloseFile(f); f = 0;
-        *why = "decode";
         /* Canon's decoder shares registers with the engine: same lock as playback */
         int locked = mlp_hw_sem && take_semaphore(mlp_hw_sem, 2000) == 0;
         if (!locked) goto done;
@@ -1144,20 +1112,17 @@ static int mlpu_build_picture(struct mlpu_thumb *t, const char **why)
     }
     else
     {
-        if (data_size < frame_size) { *why = "short frame"; goto done; }
+        if (data_size < frame_size) goto done;
         if (!mlpu_need(&mlpu_fbuf, &mlpu_fbuf_size, frame_size + 0x100)) goto done;
-        *why = "read";
         FIO_SeekSkipFile(f, data_pos, SEEK_SET);
         if (FIO_ReadFile(f, MLPU_ALIGN(mlpu_fbuf), frame_size) != (int) frame_size) goto done;
         frame = UNCACHEABLE(MLPU_ALIGN(mlpu_fbuf));
     }
     /* the card and the decoder wrote by DMA: the CPU reads the frame uncached */
-    *why = "memory";
     if (!t->img) t->img = malloc(MLPU_TW * MLPU_TH * 2);
     if (!t->img) goto done;
     mlpu_make_picture(t->img, frame, w, h, bpp, black, white, ax, ay);
     ok = 1;
-    *why = "made";
 
 done:
     if (f) FIO_CloseFile(f);
@@ -1254,12 +1219,9 @@ static int mlpu_th_step(void)
     }
     else if (!t->pic)
     {
-        const char *why = "";
-        uint64_t t0 = get_us_clock();
-        int ok = mlpu_build_picture(t, &why);
+        int ok = mlpu_build_picture(t);
         t->pic = ok ? 1 : -1;
         if (ok) mlpu_cache_save(t);
-        mlpu_log("  MLP9 thumb %s: %s in %d ms\n", mlpu_basename(t->path), why, (int)((get_us_clock() - t0) / 1000));
     }
     mlpu_th_done++;
     return 1;
@@ -1374,7 +1336,6 @@ static int mlpu_grid_run(char *out, int out_len)
 {
     if (!mlpu_grid_queue) mlpu_grid_queue = (struct msg_queue *) msg_queue_create("mlp_grid_queue", 20);
     if (!mlpu_th_lock) mlpu_th_lock = create_named_semaphore("mlp_thumbs", SEM_CREATE_UNLOCKED);
-    mlpu_log("MLP9 grid: queue %x lock %x task running %d, %d clips\n", mlpu_grid_queue, mlpu_th_lock, mlpu_th_running, mlv_playlist_entries);
     if (!mlpu_grid_queue || !mlpu_th_lock || mlpu_th_running) return 0;
     mlv_play_flush_queue(mlpu_grid_queue);   /* DryOS: a 0 timeout waits forever */
 
@@ -1395,7 +1356,6 @@ static int mlpu_grid_run(char *out, int out_len)
     /* take the screen from the render task */
     mlpu_grid_active = 1;
     for (int i = 0; i < 100 && !mlpu_render_parked && mlv_play_rendering; i++) msleep(20);
-    mlpu_log("  MLP9 grid: render parked %d, rendering %d, gui_state %d, vram %x\n", mlpu_render_parked, mlv_play_rendering, gui_state, mlpu_vram());
 
     int sel = 0, top = 0, result = 0;
     for (int i = 0; i < n; i++)
@@ -1415,7 +1375,6 @@ static int mlpu_grid_run(char *out, int out_len)
     {
         if (gui_state != GUISTATE_PLAYMENU || ml_shutdown_requested || mlv_play_render_abort || !mlv_play_rendering)
         {
-            mlpu_log("  MLP9 grid: left (gui_state %d, shutdown %d, abort %d, rendering %d)\n", gui_state, ml_shutdown_requested, mlv_play_render_abort, mlv_play_rendering);
             result = 0;
             break;
         }
@@ -1551,7 +1510,6 @@ static int mlpu_grid_run(char *out, int out_len)
     }
 
     mlpu_task_free_buffers();
-    mlpu_log("  MLP9 grid: closed, result %d, task still running %d, '%s'\n", result, mlpu_th_running, out);
     if (result && !strlen(out) && n > 0) snprintf(out, out_len, "%s", mlpu_th[COERCE(sel, 0, n - 1)].path);
     if (result && !strlen(out)) result = 0;
     if (!mlpu_th_running)
