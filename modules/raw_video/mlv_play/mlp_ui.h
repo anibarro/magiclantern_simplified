@@ -137,6 +137,8 @@ static volatile uint32_t mlpu_info_gen = 0;
 static volatile int mlpu_video_dirty = 0;
 static volatile uint32_t mlpu_shown_gen = 0;        /* MLP11: seek generation of the frame on screen */           /* screen cleared: the paused frame is drawn again */
 static void mlp_draw_info(const screen_msg_t *m);
+static void mlpa_service(void);
+static volatile int mlpa_active_hint = 0;
 static void mlp_clear_info(void);
 static struct msg_queue *mlpu_grid_queue = 0;
 
@@ -218,7 +220,8 @@ static int mlpu_confirm(struct msg_queue *queue, const char *title, const char *
     for (int t = 0; t < 600 && result < 0; t++)    /* 60 s, then cancel */
     {
         uint32_t key;
-        if (msg_queue_receive(queue, &key, 100)) { if (mlv_play_render_abort) break; continue; }
+        mlpa_service();
+        if (msg_queue_receive(queue, &key, mlpa_active_hint ? 20 : 100)) { if (mlv_play_render_abort) break; continue; }
         int x, y, dy;
         if (mlpu_touch_key(key, &x, &y, &dy))
         {
@@ -548,7 +551,8 @@ static void mlpu_osd_task(void *priv)
     {
         uint32_t key;
         mlpu_overlay_update();
-        int got = !msg_queue_receive(mlv_play_queue_osd, &key, 100);
+        mlpa_service();     /* MLP11c: sound runs in this task */
+        int got = !msg_queue_receive(mlv_play_queue_osd, &key, mlpa_active_hint ? 20 : 100);
         if (mlv_play_render_abort) break;
 
         if (mlpu_grid_active)
@@ -586,6 +590,7 @@ static void mlpu_osd_task(void *priv)
                         int up = 0;
                         for (int n = 0; n < 500 && !up; n++)     /* at most 15 s */
                         {
+                            mlpa_service();
                             if (!msg_queue_receive(mlv_play_queue_osd, &k2, 30))
                             {
                                 if (k2 == MODULE_KEY_UNTOUCH_1_FINGER) { mlpu_touch_key(k2, &x, &y, &dy); up = 1; }
