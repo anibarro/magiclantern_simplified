@@ -233,7 +233,8 @@ static void mlpa_stop(void)
  * task calls this every 20 ms while a clip with sound is open. */
 static FILE **mlpa_files = 0;
 static uint32_t mlpa_nfiles = 0, mlpa_gen = ~0;
-static int mlpa_vol = -1, mlpa_logged = 0, mlpa_phase = 0;   /* phase 0 idle, 1 to open, 2 ready, 3 failed */
+static int mlpa_vol = -1, mlpa_logged = 0;
+static volatile int mlpa_phase = 0;   /* phase 0 idle, 1 to open, 2 ready, 3 failed */
 static volatile int mlpa_close_req = 0;
 static uint32_t mlpa_t0 = 0;
 
@@ -372,6 +373,27 @@ static void mlpa_clip_open(const char *filename, mlv_xref_t *xrefs, uint32_t n, 
     /* the OSD task scans the sound blocks while the index still exists */
     for (int i = 0; i < 300 && mlpa_phase == 1; i++) msleep(10);
     if (mlpa_phase == 1) { mlpa_active_hint = 0; mlpa.clip = 0; mlpa_phase = 0; mlpa.xrefs = 0; snprintf(mlpa.why, sizeof(mlpa.why), "scan timeout"); }
+}
+
+/* Probe only metadata, and only for clips with indexed audio payloads. */
+static void mlpa_prepare(const char *filename, FILE **files, uint32_t nfiles, mlv_xref_t *xrefs, uint32_t n)
+{
+    if (!is_camera("EOSM", "2.0.2") || mlpa.ok < 0) return;
+    uint32_t i = 0;
+    while (i < n && xrefs[i].frameType != MLV_FRAME_AUDF) i++;
+    if (i == n) return;
+    for (i = 0; i < n; i++)
+    {
+        const mlv_xref_t *x = &xrefs[i];
+        mlv_wavi_hdr_t wavi;
+        if (x->frameType != MLV_FRAME_UNSPECIFIED || x->fileNumber >= nfiles) continue;
+        FILE *f = files[x->fileNumber];
+        if (FIO_SeekSkipFile(f, x->frameOffset, SEEK_SET) < 0) continue;
+        if (FIO_ReadFile(f, &wavi, sizeof(wavi)) != sizeof(wavi) ||
+            memcmp(wavi.blockType, "WAVI", 4) || wavi.blockSize < sizeof(wavi)) continue;
+        mlpa_clip_open(filename, xrefs, n, &wavi);
+        if (mlpa.clip) break;
+    }
 }
 
 /* reader: before the index is freed */
