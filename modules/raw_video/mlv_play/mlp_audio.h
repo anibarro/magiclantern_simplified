@@ -82,8 +82,11 @@ static struct
     uint32_t added, t_start;    /* buffers handed to the driver since start, start time */
     uint32_t by_time;           /* refills decided by the clock (no callback yet) */
     char wait_why[24];          /* why it is not playing right now */
-    uint32_t svc_t, svc_gap;    /* longest pause between two services while playing (ms) */
+    uint32_t svc_t, svc_gap;
+    uint32_t svc_osd, svc_render; /* service calls per task */    /* longest pause between two services while playing (ms) */
 } mlpa;
+
+static struct semaphore *mlpa_svc_sem = 0;
 
 static void mlpa_disable(const char *why)
 {
@@ -106,6 +109,8 @@ static int mlpa_check(void)
     mlpa.done_sem = create_named_semaphore("mlp_snd_done", 0);
     mlpa.stop_sem = create_named_semaphore("mlp_snd_stop", 0);
     if (!mlpa.done_sem || !mlpa.stop_sem) { mlpa_disable("no semaphore"); return 0; }
+    mlpa_svc_sem = create_named_semaphore("mlp_snd_svc", 1);
+    if (!mlpa_svc_sem) { mlpa_disable("no semaphore"); return 0; }
     mlpa.ok = 1;
     return 1;
 }
@@ -245,7 +250,22 @@ static void mlpa_release(void)
     mlpa_phase = 0;
 }
 
-static void mlpa_service(void)
+static void mlpa_service_body(void);
+/* MLP11e: on its first play a clip got no sound until the end: the OSD task did not get to
+ * the service while it played (it did on replays). The render task now calls it after
+ * every frame too; a semaphore lets one caller in at a time. */
+static void mlpa_service_from(int who)
+{
+    if (!mlpa_svc_sem) return;
+    if (take_semaphore(mlpa_svc_sem, 1) != 0) return;   /* never 0: that waits forever */
+    if (who) mlpa.svc_render++; else mlpa.svc_osd++;
+    mlpa_service_body();
+    give_semaphore(mlpa_svc_sem);
+}
+static void mlpa_service(void) { mlpa_service_from(0); }
+static void mlpa_render_hook(void) { if (mlpa.clip) mlpa_service_from(1); }
+
+static void mlpa_service_body(void)
 {
     if (mlpa.playing)
     {
@@ -269,7 +289,7 @@ static void mlpa_service(void)
         if (ok) ok = mlpa_scan(mlpa_files, mlpa_nfiles);
         mlpa.xrefs = 0;     /* the reader frees them; only mlpa.audf is used from now on */
         if (!ok) snprintf(mlpa.why, sizeof(mlpa.why), "%s", mlpa_files ? "no sound blocks" : "cannot open the clip");
-        mlpu_log("  MLP11d sound: files %d, %d sound blocks, %d bytes, %s\n", mlpa_nfiles, mlpa.audf_n, mlpa.total, ok ? "ok" : mlpa.why);
+        mlpu_log("  MLP11e sound: files %d, %d sound blocks, %d bytes, %s\n", mlpa_nfiles, mlpa.audf_n, mlpa.total, ok ? "ok" : mlpa.why);
         mlpa_phase = ok ? 2 : 3;
         mlpa_gen = ~0; mlpa_vol = -1; mlpa_logged = 0; mlpa_t0 = get_ms_clock();
         return;
@@ -287,7 +307,7 @@ static void mlpa_service(void)
     if (!want && !mlpa_logged && get_ms_clock() - mlpa_t0 > 2000)
     {
         mlpa_logged = 1;
-        mlpu_log("  MLP11d sound waits: paused %d, stop %d, grid %d, fps %d, shown gen %d / %d\n",
+        mlpu_log("  MLP11e sound waits: paused %d, stop %d, grid %d, fps %d, shown gen %d / %d\n",
                  mlv_play_paused, mlv_play_should_stop(), mlpu_grid_active, mlpu_fps1000, mlpu_shown_gen, mlv_play_seek_gen);
     }
     if (mlpa.playing && (!want || mlpa_gen != mlv_play_seek_gen)) mlpa_stop();
@@ -301,7 +321,7 @@ static void mlpa_service(void)
         if (!mlpa_start(mlpa_files, mlpu_cur_frame, mlpu_fps1000)) return;
         mlpa_vol = mlv_play_volume;
         mlpa.wait_why[0] = 0;
-        if (mlpa.starts <= 3) mlpu_log("  MLP11d sound start %d at frame %d of %d, byte %d of %d, calls ms %d %d %d %d %d %d\n",
+        if (mlpa.starts <= 3) mlpu_log("  MLP11e sound start %d at frame %d of %d, byte %d of %d, calls ms %d %d %d %d %d %d\n",
             mlpa.starts, mlpu_cur_frame, mlpu_total_frames, mlpa.cursor, mlpa.total,
             mlpa.t_call[0], mlpa.t_call[1], mlpa.t_call[2], mlpa.t_call[3], mlpa.t_call[4], mlpa.t_call[5]);
     }
@@ -365,7 +385,7 @@ static void mlpa_clip_open(const char *filename, mlv_xref_t *xrefs, uint32_t n, 
     mlpa.xref_n = n;
     mlpa.why[0] = 0;
     mlpa.starts = mlpa.buffers = mlpa.underruns = mlpa.lock_fail = mlpa.stop_timeouts = mlpa.read_errors = mlpa.by_time = 0;
-    mlpa.cb_n = 0; mlpa.wait_why[0] = 0; mlpa.svc_gap = 0;
+    mlpa.cb_n = 0; mlpa.wait_why[0] = 0; mlpa.svc_gap = 0; mlpa.svc_osd = mlpa.svc_render = 0;
     mlpa_active_hint = 1;
     mlpa_phase = 1;
     mlpa.clip = 1;
@@ -388,11 +408,11 @@ static void mlpa_clip_close(void)
 static int mlpa_log_line(char *line, int len)
 {
     return snprintf(line, len,
-        "  MLP11d sound: %s%s | %d Hz %d ch, %d B | %d starts, %d refills (%d by clock), underruns %d, lock fails %d, stop timeouts %d, read errors %d | cbr %d (%x,%x .. %x,%x) | service gap max %d ms | last wait %s\n",
+        "  MLP11e sound: %s%s | %d Hz %d ch, %d B | %d starts, %d refills (%d by clock), underruns %d, lock fails %d, stop timeouts %d, read errors %d | cbr %d (%x,%x .. %x,%x) | service gap max %d ms, calls osd %d render %d | last wait %s\n",
         !mlv_play_sound ? "off" : mlpa.ok < 0 ? "OFF: " : mlpa.starts ? "on" : "not used: ",
         mlpa.why, mlpa.rate, mlpa.channels, mlpa.blen,
         mlpa.starts, mlpa.buffers, mlpa.by_time, mlpa.underruns, mlpa.lock_fail, mlpa.stop_timeouts, mlpa.read_errors,
-        mlpa.cb_n, mlpa.cb_a0, mlpa.cb_b0, mlpa.cb_a, mlpa.cb_b, mlpa.svc_gap, mlpa.wait_why[0] ? mlpa.wait_why : "-");
+        mlpa.cb_n, mlpa.cb_a0, mlpa.cb_b0, mlpa.cb_a, mlpa.cb_b, mlpa.svc_gap, mlpa.svc_osd, mlpa.svc_render, mlpa.wait_why[0] ? mlpa.wait_why : "-");
 }
 
 #endif

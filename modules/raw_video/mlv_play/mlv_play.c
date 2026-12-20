@@ -2188,6 +2188,7 @@ static void mlv_play_render_task(uint32_t priv)
         uint64_t mlp_t_osd = get_us_clock();
         mlpu_publish(buffer);
         mlp_stats.osd_us += mlp_us_since(mlp_t_osd);
+        mlpa_render_hook();     /* MLP11e: sound service after every frame */
 
         /* finished displaying, requeue frame buffer for refilling */
         msg_queue_post(mlv_play_queue_empty, (uint32_t) buffer);

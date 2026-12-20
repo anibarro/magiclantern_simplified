@@ -138,6 +138,7 @@ static volatile int mlpu_video_dirty = 0;
 static volatile uint32_t mlpu_shown_gen = 0;        /* MLP11: seek generation of the frame on screen */           /* screen cleared: the paused frame is drawn again */
 static void mlp_draw_info(const screen_msg_t *m);
 static void mlpa_service(void);
+static void mlpa_render_hook(void);
 static volatile int mlpa_active_hint = 0;
 static void mlp_clear_info(void);
 static struct msg_queue *mlpu_grid_queue = 0;
