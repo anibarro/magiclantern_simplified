@@ -99,12 +99,7 @@ PROP_HANDLER(PROP_PICSTYLE_SETTINGS_NEUTRAL)
     { memcpy(neutral_payload,buf,sizeof(neutral_payload)); neutral_payload_valid=1; }
 }
 
-static struct {
-    int saved,neutral_saved,neutral_restored;
-    uint32_t style,colour,chromatism;
-    uint8_t alo[3];
-    int htp,sharpness,contrast,saturation,tone;
-} previous_base;
+#include "xpan-canon-keep.inc"
 
 static int neutral_parameters(int sharpness,int contrast,int saturation,int tone)
 {
@@ -136,6 +131,7 @@ static int workflow_force_base(void)
         previous_base.colour=canon_colour_space; previous_base.htp=get_htp();
         previous_base.chromatism=chromatism_payload;
         memcpy(previous_base.alo,alo_payload,3); previous_base.saved=1;
+        workflow_keep_canon();
     }
     previous_base.neutral_restored=0;
     if (lens_info.raw_picstyle!=0x84)
@@ -147,9 +143,10 @@ static int workflow_force_base(void)
     if (!previous_base.neutral_saved)
     {
         if (!neutral_payload_valid) return 0;
-        previous_base.sharpness=neutral_payload[1]; previous_base.contrast=neutral_payload[0];
+        previous_base.contrast=neutral_payload[0];
         previous_base.saturation=neutral_payload[2]; previous_base.tone=neutral_payload[3];
         previous_base.neutral_saved=1;
+        workflow_keep_canon();
     }
     int ready=neutral_parameters(neutral_payload[1],0,0,0); /* keep user sharpness */
     /* Byte 0 is the ALO mode in effect, byte 1 the menu choice. In M with
@@ -198,7 +195,7 @@ static void workflow_restore_base(void)
     { chromatism_request(previous_base.chromatism); ready=0; }
     if (lens_info.raw_picstyle!=previous_base.style)
     { prop_request_change(PROP_PICTURE_STYLE,&previous_base.style,4); ready=0; }
-    if (ready) memset(&previous_base,0,sizeof(previous_base));
+    if (ready) { memset(&previous_base,0,sizeof(previous_base)); workflow_keep_canon(); }
 }
 
 const char *xpan_native_look_status(void)
@@ -632,8 +629,8 @@ static void xpan_workflow_task(void *unused)
     /* Preserve exposure-related preview exclusions even without a photo. */
     unsigned logged_lcd_revision=0;
     struct card_info *prepared_card=NULL,*catalogue_card=NULL;
-    int was_enabled=-1,aspect_saved=0,prepared_in_lv=0;
-    uint32_t previous_aspect=0;
+    int was_enabled=-1,prepared_in_lv=0;
+    workflow_recall_canon();
     while (!ml_shutdown_requested)
     {
         msleep(100);
@@ -695,7 +692,7 @@ static void xpan_workflow_task(void *unused)
             {
                 if (xpan_image_aspect_ratio!=previous_aspect)
                     prop_request_change(PROP_IMAGE_ASPECT_RATIO,&previous_aspect,4);
-                else aspect_saved=0;
+                else { aspect_saved=0; workflow_keep_canon(); }
             }
             continue;
         }
@@ -711,7 +708,7 @@ static void xpan_workflow_task(void *unused)
         /* Small observations are saved by this existing idle worker only. */
         if (get_ms_clock()-idle_since>=1000) xpan_live_color_probe_poll(card);
         if (!aspect_saved && xpan_image_aspect_ratio_valid==1)
-        { previous_aspect=xpan_image_aspect_ratio; aspect_saved=1; }
+        { previous_aspect=xpan_image_aspect_ratio; aspect_saved=1; workflow_keep_canon(); }
         xpan_photo_keep_3_2_aspect();
         workflow_set_phase("Applying capture quality");
         if (!xpan_photo_ensure_capture_quality())
