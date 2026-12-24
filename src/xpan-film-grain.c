@@ -844,16 +844,18 @@ static uint8_t *wm_read_file(struct card_info *card,const char *name,unsigned mi
     { *error="missing (restart after copying)"; return NULL; }
     FILE *file=FIO_OpenFile(path,O_RDONLY|O_SYNC);
     if (!file) { *error="cannot be opened"; return NULL; }
-    uint8_t *io=__mem_malloc(4096,MEM_DMA,__FILE__,__LINE__);
+    unsigned chunk=65536;
+    uint8_t *io=fio_malloc(chunk);
+    if (!io) { chunk=4096; io=fio_malloc(chunk); }
     uint8_t *data=io ? malloc(file_bytes):NULL;
     int ok=data!=NULL;
     for (unsigned pos=0;ok && pos<file_bytes;) {
-        unsigned n=MIN(4096u,file_bytes-pos);
+        unsigned n=MIN(chunk,file_bytes-pos);
         ok=FIO_ReadFile(file,io,n)==(int)n;
         if (ok) memcpy(data+pos,io,n);
         pos+=n;
     }
-    if (io) __mem_free(io);
+    if (io) fio_free(io);
     FIO_CloseFile(file);
     if (!ok) { *error=data ? "short read":"no memory"; if (data) free(data); return NULL; }
     *bytes=file_bytes;
@@ -1286,9 +1288,10 @@ static struct menu_entry entries[]={
       } },
 };
 void xpan_film_grain_add_menu(void) { menu_add("XPan",entries,COUNT(entries)); }
-void xpan_film_grain_poll(struct card_info *card)
+/* Returns 0 when it could not look at the settings yet. */
+int xpan_film_grain_poll(struct card_info *card)
 {
-    if (!card || !idle()) return;
+    if (!card || !idle()) return 0;
     unsigned expected_tone=!!grain_tone_probe,expected_stock=!!grain_stock_tone_probe;
     if ((!film_grain && !shadow_requested && !tone_ramp_requested) ||
         !xpan_photo_enabled() || is_movie_mode()) {
@@ -1320,4 +1323,5 @@ void xpan_film_grain_poll(struct card_info *card)
         if (wm_load(card) && !install()) wm_status="Cannot install JPEG hook";
         if (wm_lut_name==1) wf_load(card);
     }
+    return 1;
 }

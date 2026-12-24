@@ -77,6 +77,20 @@ static int normalized_args(struct xpan_cube_parser *p,const char *s,unsigned fla
     return 1;
 }
 
+static void store(struct xpan_cube_parser *p,const uint16_t rgb[3])
+{
+    /* The coordinates (divisions) only matter while it may be an identity. */
+    if (p->identity) {
+        unsigned point=p->components/3;
+        for (unsigned c=0; c<3; c++) {
+            unsigned coordinate=c==0 ? point%p->size:c==1 ? (point/p->size)%p->size:point/(p->size*p->size);
+            unsigned expected=(coordinate*65535+(p->size-1)/2)/(p->size-1);
+            if (rgb[c]!=expected) p->identity=0;
+        }
+    }
+    for (unsigned c=0; c<3; c++) p->rgb[p->components++]=rgb[c];
+}
+
 static int line(struct xpan_cube_parser *p)
 {
     p->line_number++;
@@ -118,14 +132,55 @@ static int line(struct xpan_cube_parser *p)
         if (result!=1) return fail(p,result<0 ? 6:5);
     }
     if (*rest) return fail(p,5);
-    unsigned point=p->components/3;
-    for (unsigned c=0; c<3; c++) {
-        unsigned coordinate=c==0 ? point%p->size:c==1 ? (point/p->size)%p->size:point/(p->size*p->size);
-        unsigned expected=(coordinate*65535+(p->size-1)/2)/(p->size-1);
-        if (rgb[c]!=expected) p->identity=0;
-        p->rgb[p->components++]=rgb[c];
-    }
+    store(p,rgb);
     return 1;
+}
+
+/* value = round(m*65535/10^9), m < 10^9, without a 64-bit division: estimate
+ * by multiplication (never more than one off), then correct with the exact
+ * remainder. Its low 32 bits are enough: it stays within one denominator. */
+static uint16_t scale_billion(uint32_t m)
+{
+    uint32_t q=(uint32_t)(((uint64_t)m*2305807824u+(1ull<<44))>>45);   /* 65535*2^45/10^9 */
+    uint32_t rest=m*65535u+500000000u-q*1000000000u;
+    if (rest>=0x80000000u) q--;
+    else if (rest>=1000000000u) q++;
+    return (uint16_t)q;
+}
+/* Most of a file is plain "0.123456 0.234567 0.345678" lines. Read one
+ * straight from the buffer when it is whole and has only 0, 1 or decimals
+ * below one with up to 9 places. Anything else returns 0 with nothing
+ * changed and goes through line(), which also gives the errors. */
+static size_t plain_line(struct xpan_cube_parser *p,const char *data,const char *end)
+{
+    static const uint32_t scale[10]={1000000000,100000000,10000000,1000000,100000,10000,1000,100,10,1};
+    const char *s=data;
+    uint16_t rgb[3];
+    if (!p->size || p->components>=p->size*p->size*p->size*3) return 0;
+    for (unsigned c=0; c<3; c++) {
+        while (s<end && (*s==' ' || *s=='\t')) s++;
+        if (s>=end || (*s!='0' && *s!='1')) return 0;
+        int one=*s++=='1';
+        uint32_t m=0;
+        if (s<end && *s=='.') {
+            const char *first=++s;
+            unsigned d;
+            while (s<end && (d=(unsigned)*s-'0')<=9) {
+                if (s-first>=9) return 0;
+                m=m*10+d; s++;
+            }
+            m*=scale[s-first];
+        }
+        if (one && m) return 0;
+        rgb[c]=one ? 65535:scale_billion(m);
+        if (s>=end || !(space(*s) || (c==2 && *s=='\n'))) return 0;
+    }
+    while (s<end && space(*s)) s++;
+    if (s>=end || *s!='\n') return 0;
+    if ((size_t)(s-data)>=sizeof(p->line)) return 0;
+    p->line_number++;
+    store(p,rgb);
+    return (size_t)(s+1-data);
 }
 
 void xpan_cube_init(struct xpan_cube_parser *p,uint16_t *rgb,unsigned capacity)
@@ -136,6 +191,11 @@ int xpan_cube_feed(struct xpan_cube_parser *p,const char *data,size_t bytes)
 {
     if (!p || !p->rgb || !data || p->error) return 0;
     for (size_t i=0; i<bytes; i++) {
+        if (!p->line_used && !p->discard_comment) {
+            size_t n;
+            while (i<bytes && (n=plain_line(p,data+i,data+bytes))) i+=n;
+            if (i>=bytes) break;
+        }
         char c=data[i];
         if (!c) return fail(p,5);
         if (c=='\n') {

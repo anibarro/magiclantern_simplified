@@ -6,13 +6,14 @@
  * is a race between Canon's start-up, which the card's autoexec.bin shifts,
  * and the lens start in the MPU, the second processor for lens and buttons.
  * It also happens with an autoexec.bin that only starts Canon's firmware.
- * Magic Lantern forum, topic 21728 (2018): holding one start-up message to
- * the MPU, the 53rd, for 280 ms avoided it.
+ * In the dead state the MPU sends no half-press at all; other buttons work
+ * (log of 2026-12-24, 15-45). Holding the first Live View lens request for
+ * 300 ms, the forum's experiment (topic 21728), did not help that lens.
  *
- * So: Canon's mpu_send is hooked before Canon's init task starts, and the
- * message(s) at the start of Live View wait once (xpan-boot-hold.inc). The
- * first messages in both directions are kept in RAM; with XPan > Debug info
- * ON they are appended to ML/LOGS/XPANBOOT.LOG about 20 s after power-on. */
+ * Here: a log of the first messages in both directions, with the times of
+ * XPan's own start, appended to ML/LOGS/XPANBOOT.LOG about 20 s after
+ * power-on; and XPan > Shutter button test, which tries ways to wake the
+ * button one by one while the user half-presses it. */
 #include "dryos.h"
 #include "bmp.h"
 #include "lens.h"
@@ -20,7 +21,8 @@
 #include "timer.h"
 #include "version.h"
 #include "xpan-hud-controls.h"
-#include "xpan-boot-hold.inc"
+#include "menu.h"
+#include "powersave.h"
 
 /* EOS M 2.0.2, see README-XPAN-MPU.md */
 #define MPU_SEND 0x38C4u            /* (class, id, length, data) */
@@ -28,23 +30,25 @@
 #define MPU_RECV_CBR 0x4C5D0u
 #define MPU_RECV_ORIGINAL 0x36A0u
 
-int xpan_photo_debug_enabled(void);
+void xpan_native_look_start_report(char *text,unsigned size);
 
 #define BOOT_LOG_SIZE 256u
 #define BOOT_LOG_BYTES 16
 #define BOOT_LOG_REPEAT 8           /* status messages repeat several times per second */
 #define BOOT_LOG_MS 20000u
+#define BOOT_LOG_FILE 300000u
 struct boot_log_entry {
     uint32_t ms;
     const char *task;               /* 0: interrupt */
-    uint16_t number, held;          /* number of a sent message */
+    uint16_t number;                /* of a sent message */
     uint8_t recv, len, bytes[BOOT_LOG_BYTES];   /* class, id, data */
 };
 static struct boot_log_entry boot_log[BOOT_LOG_SIZE];
 static volatile unsigned boot_log_count;
 static int boot_log_open;
-static struct boot_hold hold;
-static unsigned hold_count, hold_total;
+static unsigned send_count, send_first_ms;
+static volatile unsigned half_presses;     /* 09 06: the real half-press switch */
+static unsigned log_repeat=BOOT_LOG_REPEAT;
 static int boot_state, boot_recv_state;    /* 1 = installed, <0 = not */
 
 static int in_interrupt(void)
@@ -53,13 +57,13 @@ static int in_interrupt(void)
     asm volatile ("mrs %0, cpsr" : "=r"(cpsr));
     return nesting || (cpsr&0x80u);
 }
-static void boot_log_add(int recv, int cls, int id, const uint8_t *data, int len, unsigned number, unsigned held)
+static void boot_log_add(int recv, int cls, int id, const uint8_t *data, int len, unsigned number)
 {
     if (!boot_log_open) return;
     if (((uint32_t)data&~0x40000000u)>=0x20000000u) data=0;
     struct boot_log_entry e;
     memset(&e,0,sizeof(e));
-    e.ms=(uint32_t)get_ms_clock(); e.number=(uint16_t)number; e.held=(uint16_t)held;
+    e.ms=(uint32_t)get_ms_clock(); e.number=(uint16_t)number;
     e.recv=(uint8_t)recv; e.len=(uint8_t)len;
     e.task=in_interrupt() ? 0:current_task->name;
     e.bytes[0]=(uint8_t)cls; e.bytes[1]=(uint8_t)id;
@@ -68,35 +72,32 @@ static void boot_log_add(int recv, int cls, int id, const uint8_t *data, int len
     unsigned n=boot_log_count, same=0;
     for (unsigned i=0;i<n;i++)
         same+=boot_log[i].recv==e.recv && boot_log[i].bytes[0]==e.bytes[0] && boot_log[i].bytes[1]==e.bytes[1];
-    if (n<BOOT_LOG_SIZE && same<BOOT_LOG_REPEAT) { boot_log[n]=e; boot_log_count=n+1; }
+    if (n<BOOT_LOG_SIZE && same<log_repeat) { boot_log[n]=e; boot_log_count=n+1; }
     sei(old);
 }
 /* Canon's receive handler with the log in front. It stays in the chain; when
  * the log is closed it only passes the message on. */
 int xpan_boot_mpu_recv(uint8_t *buf, int a1, int a2, int a3)
 {
-    if (boot_log_open && buf && ((uint32_t)buf&~0x40000000u)<0x20000000u && buf[0]>=3)
-        boot_log_add(1,buf[1],buf[2],buf+3,buf[0]-3,0,0);
+    if (buf && ((uint32_t)buf&~0x40000000u)<0x20000000u && buf[0]>=3) {
+        if (buf[1]==0x09 && buf[2]==0x06) half_presses++;
+        if (boot_log_open) boot_log_add(1,buf[1],buf[2],buf+3,buf[0]-3,0);
+    }
     return ((int (*)(uint8_t *,int,int,int))MPU_RECV_ORIGINAL)(buf,a1,a2,a3);
 }
 static void boot_send_hook(uint32_t *regs, uint32_t *stack, uint32_t pc)
 {
     if (pc!=MPU_SEND) return;
     int cls=(int)(regs[0]&0xffu), id=(int)(regs[1]&0xffu);
-    int can_wait=!in_interrupt();
     if (!boot_recv_state) {         /* Canon has set the pointer by now */
         uint32_t old=cli();
         volatile uint32_t *cbr=(volatile uint32_t *)MPU_RECV_CBR;
         if (*cbr==MPU_RECV_ORIGINAL) { *cbr=(uint32_t)xpan_boot_mpu_recv; boot_recv_state=1; }
         sei(old);
     }
-    uint32_t old=cli();
-    unsigned wait=boot_hold_step(&hold,cls,id,(unsigned)get_ms_clock(),can_wait), number=hold.count;
-    if (wait) { if (!hold_total) hold_count=hold.count; hold_total+=wait; }
-    sei(old);
-    boot_log_add(0,cls,id,(const uint8_t *)regs[3],(int)regs[2],number,wait);
+    if (!send_count++) send_first_ms=(unsigned)get_ms_clock();
+    boot_log_add(0,cls,id,(const uint8_t *)regs[3],(int)regs[2],send_count);
     xpan_mpu_send_log(regs);        /* key log, Debug info only */
-    if (wait) msleep((int)MIN(wait,BOOT_HOLD_MS));
 }
 /* From boot_pre_init_task: the scheduler runs, Canon's init task has not
  * started, the RAM copy of Canon's low-level code (this one, msleep, the task
@@ -105,33 +106,137 @@ void xpan_boot_mpu_init(void)
 {
     if (*(volatile uint32_t *)MPU_SEND!=MPU_SEND_INSTR) { boot_state=-1; return; }
     boot_log_open=1;
-    boot_state=patch_hook_function(MPU_SEND,MPU_SEND_INSTR,boot_send_hook,"XPan: lens start at power-on") ? -2:1;
+    boot_state=patch_hook_function(MPU_SEND,MPU_SEND_INSTR,boot_send_hook,"XPan: start-up log") ? -2:1;
     if (boot_state!=1) boot_log_open=0;
 }
 int xpan_boot_mpu_installed(void) { return boot_state==1; }
-/* shoot_task, about every second: write the log once. */
-void xpan_boot_mpu_poll(void)
+static void boot_log_write(FILE *f)
 {
-    static int finished;
-    if (finished || !hold.count || (unsigned)get_ms_clock()-hold.first_ms<BOOT_LOG_MS) return;
-    finished=1; boot_log_open=0;
-    if (!xpan_photo_debug_enabled()) return;
-    FILE *f=FIO_CreateFileOrAppend("ML/LOGS/XPANBOOT.LOG");
-    if (!f) return;
-    char line[160];
-    int n=snprintf(line,sizeof(line),"=== %s, lens '%s' (%s), first held message %d, held %d ms (%x), recv log %d\n",
-        build_version,lens_info.name,lens_info.lens_exists ? "present":"none",(int)hold_count,(int)hold_total,hold.done,boot_recv_state);
-    FIO_WriteFile(f,line,MIN(n,(int)sizeof(line)-1));
+    char line[200];
     for (unsigned i=0;i<boot_log_count;i++) {
         const struct boot_log_entry *e=&boot_log[i];
-        n=e->recv ? snprintf(line,sizeof(line),"%6d       recv",(int)e->ms)
-                  : snprintf(line,sizeof(line),"%6d %4d  send",(int)e->ms,e->number);
+        int n=e->recv ? snprintf(line,sizeof(line),"%6d       recv",(int)e->ms)
+                      : snprintf(line,sizeof(line),"%6d %4d  send",(int)e->ms,e->number);
         for (int b=0;b<MIN(e->len+2,BOOT_LOG_BYTES);b++) n+=snprintf(line+n,sizeof(line)-n," %02x",e->bytes[b]);
         if (e->len+2>BOOT_LOG_BYTES) n+=snprintf(line+n,sizeof(line)-n," (%d)",e->len+2);
-        if (e->task) n+=snprintf(line+n,sizeof(line)-n,"  %.20s",e->task);
-        if (e->held) n+=snprintf(line+n,sizeof(line)-n,"  HELD %d ms",e->held);
+        if (e->task) n+=snprintf(line+n,sizeof(line)-n,"  %s",e->task);
         n+=snprintf(line+n,sizeof(line)-n,"\n");
         FIO_WriteFile(f,line,MIN(n,(int)sizeof(line)-1));
     }
+}
+/* shoot_task, about every second: write the log once. */
+static int boot_log_finished;
+static void boot_log_finish(void)
+{
+    boot_log_finished=1; boot_log_open=0;
+    uint32_t size=0;
+    if (!FIO_GetFileSize("ML/LOGS/XPANBOOT.LOG",&size) && size>BOOT_LOG_FILE) return;
+    FILE *f=FIO_CreateFileOrAppend("ML/LOGS/XPANBOOT.LOG");
+    if (!f) return;
+    char line[256];
+    int n=snprintf(line,sizeof(line),"=== %s, lens '%s' (%s), recv log %d\nXPan start (ms): ",
+        build_version,lens_info.name,lens_info.lens_exists ? "present":"none",boot_recv_state);
+    FIO_WriteFile(f,line,MIN(n,(int)sizeof(line)-1));
+    xpan_native_look_start_report(line,sizeof(line));
+    FIO_WriteFile(f,line,strlen(line));
+    n=snprintf(line,sizeof(line),"\nNow: mode %d, lv %d, job %d, half-presses %d, style %x\n",(int)shooting_mode,(int)lv,
+        (int)lens_info.job_state,(int)half_presses,(int)lens_info.raw_picstyle);
+    FIO_WriteFile(f,line,MIN(n,(int)sizeof(line)-1));
+    boot_log_write(f);
     FIO_CloseFile(f);
+}
+void xpan_boot_mpu_poll(void)
+{
+    if (!boot_log_finished && send_count && (unsigned)get_ms_clock()-send_first_ms>=BOOT_LOG_MS) boot_log_finish();
+}
+
+/* XPan > Shutter button test. Every message here is one Canon itself sends
+ * during a normal start (XPANBOOT.LOG), with the same data. */
+struct wake_step { const char *name; uint8_t cls,id,len,data[5]; };
+static const struct wake_step wake_steps[]={
+    { "nothing (check)",     0,0,0,{0} },
+    { "lens data request",   0x09,0x00,1,{0} },
+    { "lens start",          0x0e,0x00,2,{1,0} },
+    { "focus result",        0x09,0x0b,2,{2,0} },
+    { "display limits off",  0x09,0x24,5,{0} },
+    { "shooting type",       0x04,0x0c,3,{3,0,0} },
+    { "screen on",           0x03,0x19,2,{1,0} },
+    { "events on",           0x02,0x0a,2,{1,0} },
+    { "events off, on",      0x02,0x0a,2,{0} },     /* then "on" again, below */
+    { "small focus step",    0,1,0,{0} },
+    { "Live View restart",   0,2,0,{0} },
+};
+#define WAKE_STEP_MS 5000
+static void mpu_send(const struct wake_step *s, const uint8_t *data)
+{
+    static uint8_t buf[8];          /* outlives the call; Canon copies it */
+    memcpy(buf,data,sizeof(s->data));
+    ((int (*)(int,int,int,const void *))MPU_SEND)(s->cls,s->id,s->len,buf);
+}
+static void wake_run(unsigned i)
+{
+    const struct wake_step *s=&wake_steps[i];
+    if (s->cls) {
+        mpu_send(s,s->data);
+        if (s->cls==0x02 && !s->data[0]) {
+            static const uint8_t on[5]={1,0};
+            msleep(300); mpu_send(s,on);
+        }
+    } else if (s->id==1) {
+        lens_focus(1,1,0,0); msleep(300); lens_focus(-1,1,0,0);
+    } else if (s->id==2) {
+        PauseLiveView(); msleep(500); ResumeLiveView();
+    }
+}
+static void wake_show(const char *a, const char *b)
+{
+    int x=40, y=180;
+    bmp_fill(COLOR_BLACK,x,y,640,90);
+    bmp_printf(FONT(FONT_MED,COLOR_WHITE,COLOR_BLACK),x+16,y+12,"%s",a);
+    bmp_printf(FONT(FONT_MED,COLOR_YELLOW,COLOR_BLACK),x+16,y+48,"%s",b);
+}
+static void wake_task(void *unused)
+{
+    static int running;
+    (void)unused;
+    if (running || boot_state!=1) return;
+    running=1;
+    char a[80],b[80];
+    gui_stop_menu();
+    msleep(1000);
+    if (!boot_log_finished) boot_log_finish();
+    FILE *f=FIO_CreateFileOrAppend("ML/LOGS/XPANBOOT.LOG");
+    int found=-1;
+    log_repeat=3;
+    for (unsigned i=0;i<COUNT(wake_steps) && found<0 && !ml_shutdown_requested;i++) {
+        boot_log_count=0; boot_log_open=1;
+        unsigned before=half_presses;
+        uint32_t started=(uint32_t)get_ms_clock();
+        wake_run(i);
+        while ((uint32_t)get_ms_clock()-started<WAKE_STEP_MS && half_presses==before) {
+            snprintf(a,sizeof(a),"Keep half-pressing the shutter button");
+            snprintf(b,sizeof(b),"Step %d of %d: %s",(int)i+1,(int)COUNT(wake_steps),wake_steps[i].name);
+            wake_show(a,b);
+            msleep(200);
+        }
+        boot_log_open=0;
+        if (half_presses!=before) found=(int)i;
+        if (f) {
+            snprintf(b,sizeof(b),"--- test step %d, %s: %s\n",(int)i+1,wake_steps[i].name,found>=0 ? "BUTTON WORKS":"dead");
+            FIO_WriteFile(f,b,strlen(b));
+            boot_log_write(f);
+        }
+    }
+    if (f) FIO_CloseFile(f);
+    if (found==0) snprintf(a,sizeof(a),"The shutter button works already");
+    else if (found>0) snprintf(a,sizeof(a),"Button works since step %d: %s",found+1,wake_steps[found].name);
+    else snprintf(a,sizeof(a),"No step woke the button");
+    for (int i=0;i<25;i++) { wake_show(a,"Saved in ML/LOGS/XPANBOOT.LOG"); msleep(200); }
+    bmp_fill(COLOR_EMPTY,40,180,640,90);
+    redraw();
+    running=0;
+}
+MENU_SELECT_FUNC(xpan_shutter_test)
+{
+    task_create("xpan_wake",0x1d,0x2000,wake_task,0);
 }

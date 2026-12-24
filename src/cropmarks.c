@@ -56,6 +56,9 @@ static CONFIG_INT("xpan.hud", xpan_photo_hud_enabled, 1);
 /* XPan > Debug info: on-screen key/touch diagnostics only (no file logging). */
 static CONFIG_INT("xpan.debug", xpan_photo_debug, 0);
 int xpan_photo_debug_enabled(void) { return xpan_photo_debug; }
+#ifdef CONFIG_XPAN
+MENU_SELECT_FUNC(xpan_shutter_test);   /* xpan-boot-mpu.c */
+#endif
 /* DNG sidecars are disabled: on-camera conversion stalls capture for minutes. */
 /* XPan metadata cropping follows the mode switch unconditionally. */
 /* Manual-lens values feed the XPan equivalent readout only; they never change exposure. */
@@ -784,6 +787,14 @@ static struct menu_entry xpan_photo_menu[] = {
                 .choices = (const char *[]) {"OFF", "ON"},
                 .help = "Development only: key and touch diagnostics on the XPan HUD. Keep OFF.",
             },
+            #ifdef CONFIG_XPAN
+            {
+                .name = "Shutter button test",
+                .select = xpan_shutter_test,
+                .help  = "If the shutter button is dead after power-on: SET, then keep half-pressing it.",
+                .help2 = "About a minute. Finds what wakes the button; saved in ML/LOGS/XPANBOOT.LOG.",
+            },
+            #endif
             MENU_EOL
         },
     },

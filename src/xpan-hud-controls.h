@@ -13,7 +13,7 @@ struct event;
 int xpan_hud_controls_key(struct event *event); /* 0 = consumed */
 int xpan_hud_controls_field(void);
 int xpan_hud_controls_field_enabled(int field); /* 0 = no effect now: grey, skipped */
-/* xpan-boot-mpu.c: hooks Canon's mpu_send from power-on (lens start fix, start-up log) */
+/* xpan-boot-mpu.c: hooks Canon's mpu_send from power-on (start-up log) */
 void xpan_boot_mpu_init(void);
 int xpan_boot_mpu_installed(void);
 int xpan_boot_mpu_recv(unsigned char *buf, int a1, int a2, int a3);

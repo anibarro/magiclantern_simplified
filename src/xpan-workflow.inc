@@ -8,6 +8,22 @@ static volatile int cube_file_delta,cube_refresh_requested;
  * the movie LUT gave up on the current selection (file or table error). */
 static volatile unsigned look_settled_request;
 static volatile int movie_lut_failed;
+/* Start-up. The files are read at once; the steps that touch Canon (hooks,
+ * settings) wait until Live View runs and START_CANON_MS have passed, or
+ * START_LATEST_MS without it. Grain, halation and watermark come after the
+ * LUT; the loading box stays until they had their first turn. */
+#define START_CANON_MS 1000
+#define START_LATEST_MS 3500
+static volatile int start_extras_done;
+enum { START_WORKER,START_LIST,START_LUT,START_BASE,START_CANON,START_READY,START_EXTRAS,START_STEPS };
+static uint32_t start_ms[START_STEPS];   /* clock at the end of each step, 0: not reached */
+static void start_mark(unsigned step) { if (!start_ms[step]) start_ms[step]=get_ms_clock(); }
+void xpan_native_look_start_report(char *text,unsigned size)
+{
+    snprintf(text,size,"worker %d, list %d, LUT file %d, tone base %d, Canon part %d, LUT ready %d, grain/logo %d",
+        (int)start_ms[START_WORKER],(int)start_ms[START_LIST],(int)start_ms[START_LUT],(int)start_ms[START_BASE],
+        (int)start_ms[START_CANON],(int)start_ms[START_READY],(int)start_ms[START_EXTRAS]);
+}
 /* Why the photo look cannot be prepared (a Canon setting the worker cannot
  * change, or a hook it cannot install), and since when. It replaces
  * "Loading..." once it has lasted XPAN_BLOCKED_MS: short waits, such as Canon
@@ -254,7 +270,7 @@ static void workflow_select_pending_cube(struct card_info *card)
     int step=cube_file_delta,refresh=cube_refresh_requested;
     cube_file_delta=0; cube_refresh_requested=0;
     sei(old);
-    if (refresh) cube_reload_requested=1; /* Defer RGB invalidation until idle. */
+    if (refresh) { cube_reload_requested=1; xpan_native_base_recheck(); } /* Defer RGB invalidation until idle. */
     if (refresh) xpan_native_cube_select(card,0,1);
     while (step)
     {
@@ -369,7 +385,7 @@ int xpan_native_look_loading(void)
     hud_cube_pending=0;
     if (selected_look!=3) return 0;
     if (is_movie_mode()) return xpan_movie_enabled() && !movie_lut_ready && !movie_lut_failed;
-    return xpan_photo_enabled() && look_settled_request!=workflow_request;
+    return xpan_photo_enabled() && (look_settled_request!=workflow_request || !start_extras_done);
 }
 static MENU_SELECT_FUNC(request_cube_refresh)
 {
@@ -393,7 +409,7 @@ static MENU_SELECT_FUNC(request_headroom_ev)
 {
     if (!workflow_menu_can_change() || selected_look!=3 || headroom_stops!=1) return;
     headroom_ev=headroom_ev==2 ? 1:2;
-    cube_reload_requested=1; workflow_changed();
+    cube_reload_requested=1; xpan_native_base_recheck(); workflow_changed();
 }
 static MENU_UPDATE_FUNC(headroom_ev_display)
 {
@@ -406,7 +422,7 @@ static MENU_SELECT_FUNC(request_headroom)
     if (!workflow_menu_can_change() || selected_look!=3) return;
     (void)delta;
     headroom_stops=headroom_stops==1 ? 0:1;   /* Calibration (2) is not offered */
-    cube_reload_requested=1; workflow_changed();
+    cube_reload_requested=1; xpan_native_base_recheck(); workflow_changed();
 }
 static MENU_UPDATE_FUNC(headroom_display)
 {
@@ -614,26 +630,37 @@ static int workflow_install_hooks(struct card_info *card)
 /* Keep existing error paths intact while omitting automatic experiment logs. */
 static int workflow_save_status(struct card_info *card) { (void)card; return 1; }
 
+/* Start-up, before anything uses the tables: read the selected Cube and the
+ * tone bases right after the list. The usual path below finds them loaded. */
+static void workflow_preload(struct card_info *card)
+{
+    if (selected_look!=3 || automatic_capture_ready || !(xpan_photo_enabled() || xpan_movie_enabled())) return;
+    workflow_set_phase("Loading LUT");
+    look_cancel=0;
+    xpan_native_cube_invalidate(); cube_reload_requested=0;
+    int ok=xpan_native_cube_load(card,&look_cancel);
+    start_mark(START_LUT);
+    if (ok && headroom_stops!=0) workflow_base_load(card);
+    start_mark(START_BASE);
+}
 static void xpan_workflow_task(void *unused)
 {
     (void)unused;
     /* Publish entry before sleeping or touching SD. Menu feedback must not
      * depend on a log write by the very task whose startup is in question. */
     workflow_worker_state=2;
-    workflow_set_phase("Startup delay");
-    /* Never perform the old manual experiments from early boot callbacks. */
-    msleep(3500);
+    start_mark(START_WORKER);
+    uint32_t start=start_ms[START_WORKER];
     unsigned prepared=0,base_check=0,failed_request=0,hook_retry=0;
     unsigned logged_request=0,logged_file=0xffffffffu,logged_trace_count=0,idle_since=0;
     unsigned logged_wheel=0xffffffffu;
     /* Preserve exposure-related preview exclusions even without a photo. */
     unsigned logged_lcd_revision=0;
     struct card_info *prepared_card=NULL,*catalogue_card=NULL;
-    int was_enabled=-1,prepared_in_lv=0;
-    workflow_recall_canon();
+    int was_enabled=-1,prepared_in_lv=0,preloaded=0,canon_started=0;
     while (!ml_shutdown_requested)
     {
-        msleep(100);
+        msleep(start_ms[START_READY] || get_ms_clock()-start>=3*START_LATEST_MS ? 100:20);
         workflow_set_phase("Checking Cube requests");
         struct card_info *card=get_ml_card();
         /* Directory browsing only changes names/indexes, not RGB storage.
@@ -647,12 +674,28 @@ static void xpan_workflow_task(void *unused)
             catalogue_card=card;
             workflow_set_phase("Refreshing Cube menu");
             if (gui_menu_shown()) menu_redraw();
+            start_mark(START_LIST);
         }
         if (!card) catalogue_card=NULL;
+        if (card && !preloaded) { preloaded=1; workflow_preload(card); }
+        if (!canon_started)
+        {
+            uint32_t since=get_ms_clock()-start;
+            if (since<START_CANON_MS || (since<START_LATEST_MS && !(lv && lens_info.raw_picstyle)))
+            { workflow_set_phase("Waiting for Canon to start"); continue; }
+            canon_started=1; start_mark(START_CANON);
+            workflow_recall_canon();
+        }
 #ifdef CONFIG_XPAN
-        /* The saved-image stage prepares only small assets, independently of
-         * live-view LUT requests and without waiting for the one-second log idle. */
-        xpan_film_grain_poll(card);
+        /* Grain, halation and watermark for saved photos: independent of the
+         * LUT, but at start-up the LUT goes first (for a few seconds at most). */
+        if (start_ms[START_READY] || selected_look!=3 || !xpan_photo_enabled() || is_movie_mode() ||
+            look_settled_request==workflow_request || get_ms_clock()-start>=2*START_LATEST_MS)
+        {
+            if (xpan_film_grain_poll(card) && !start_extras_done) { start_mark(START_EXTRAS); start_extras_done=1; }
+        }
+#else
+        start_extras_done=1;
 #endif
         if (!workflow_menu_can_change()) {
             idle_since=0;
@@ -793,6 +836,7 @@ static void xpan_workflow_task(void *unused)
             automatic_look_file=automatic_look_folder=0xffffffffu;
             armed_shooting_card=get_shooting_card(); look_state=1;
             prepared=request; prepared_card=card; look_settled_request=request;
+            start_mark(START_READY);
             look_status="Ready; automatic crop and look";
             if (gui_menu_shown()) menu_redraw();
         }

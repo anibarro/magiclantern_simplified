@@ -27,10 +27,10 @@ ui() {
   $C -Werror -o "$T/ui" build_tools/xpan_ui_test.c
   "$T/ui"
 }
-# Start-up messages to the MPU that wait for the lens
-boot() {
-  $C -Werror -o "$T/boot" build_tools/xpan_boot_test.c
-  "$T/boot"
+# LUT file reader: the fast path against the general one
+cube() {
+  gcc -std=gnu99 -O2 -Wall -Werror -o "$T/cube" build_tools/xpan_cube_test.c
+  "$T/cube" data/XPAN/*.cube data/XPAN/LUTS/*.cube
 }
 # HUD controls against a simulated Canon
 controls() {
@@ -61,7 +61,7 @@ ui       > "$T/2.log" 2>&1 & B=$!
 controls > "$T/3.log" 2>&1 & D=$!
 hud "$@" > "$T/4.log" 2>&1 & E=$!
 halation_arm > "$T/5.log" 2>&1 & F=$!
-boot     > "$T/6.log" 2>&1 & G=$!
+cube     > "$T/6.log" 2>&1 & G=$!
 RC=0
 wait $A || RC=1
 wait $B || RC=1

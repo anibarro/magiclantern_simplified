@@ -178,7 +178,7 @@ build directory (`platform/EOSM.202/build_xpan`). Unzip
 `build_xpan/magiclantern.zip` to the root of the card.
 
 `build_xpan.sh` first runs `build_tools/xpan_host_tests.sh` (a few seconds, no
-camera needed): halation, start-up messages, setting steps, AF box, the controls against a
+camera needed): halation, LUT file reader, setting steps, AF box, the controls against a
 simulated Canon, and the HUD on a simulated screen.
 `build_tools/xpan_host_tests.sh OUT_DIR` also writes the simulated screens as
 `.ppm` images, which is a quick way to see a HUD change.
@@ -223,7 +223,7 @@ behind `CONFIG_XPAN`. Other cameras are unaffected (`CONFIG_EOSM`).
 | `src/xpan-live-native.c`, `src/xpan-live-neutral*.inc` | the same table on the Live View / movie path |
 | `src/xpan-live-color-probe.c` | guarded hooks at Canon's LCD colour-transfer writes, used by the above |
 | `src/xpan-native-jpeg.c` | 65:24 crop of Canon's JPEG encoder and JPEG/CR2 metadata |
-| `src/xpan-boot-mpu.c` | lens start at power-on (dead shutter button), start-up log |
+| `src/xpan-boot-mpu.c` | start-up log, shutter button test |
 | `src/xpan-film-grain.c` | film grain through Canon's grain engine, watermark blend |
 | `src/property.c`, `src/propvalues.c`, `src/shoot.c`, `src/gui-common.c`, `src/tweaks.c`, `src/zebra.c`, ... | small hooks: property allow-list, key routing, display filter, 1:1 movie crop |
 
@@ -242,14 +242,24 @@ XPan > **Halation** (right below Film grain), SET: ON/OFF, PLAY: **Strength** 1-
 
 As on the M50: in movie mode with XPan ON, Custom LUT on and two or more LUTs, a "<  NAME  >" box sits above Canon's setting bar (y 366-412, centred, sized to the name in the large font). A tap on its left third picks the previous LUT, anywhere else on it the next one, also while recording; the LUT then loads as from the photo HUD (`xpan_native_look_step_cube`). Only a tap on the box (and its move/release) is XPan's; every other touch stays Canon's. Hidden under the "Loading..." box, in menus and dialogs. Whether a LUT change while recording shows a short glitch in the clip is not tested yet.
 
-## Shutter button dead after power-on with an EF-M zoom (2026-12-24, fix not camera-tested)
+## Faster start (2026-12-24, not camera-tested)
 
-Reported with the EF-M 15-45: switched on with the lens extended, the shutter button does nothing; switched on collapsed and then extended, it works. This is Magic Lantern's old EOS M "shutter bug" (EF-M zooms, not the 22 mm; more often with some cards). It also happens with an autoexec.bin that only starts Canon's firmware, so it is a race between Canon's start-up and the lens start in the MPU (the processor for lens and buttons), not an XPan or ML setting. The MPU's side of it is not known.
+Before, the LUT was the last thing loaded: a fixed 3.5 s wait, the list of LUT files, then the watermark (1.1 MB), the caption font and the grain texture, and only then the selected LUT and the two tone base files (1.1 MB of text), read in 4 KB pieces.
 
-* Fix (`src/xpan-boot-mpu.c`, `src/xpan-boot-hold.inc`): the forum's experiment (topic 21728, 2018, firmware timing test by dfort) held the 53rd message to the MPU for 280 ms and the bug stayed away. Here `mpu_send` is hooked before Canon's init task, and the 53rd message and the first request for Live View lens data (09 00, the next one in the known start-up log) wait once, 300 ms together, only in the first 15 s and never from an interrupt. Live View starts that much later.
-* Log: with *Debug info* ON, about 20 s after power-on, the first messages in both directions are appended to `ML/LOGS/XPANBOOT.LOG` (at most 8 of each kind), with the held ones marked.
-* To check: lens extended, camera off for at least 10 s (a quick off/on hides the bug), switch on, press the shutter button. If it is still dead: one log of a dead start and one of a good start (lens collapsed, then extended), both with *Debug info* ON and 25 s of waiting before switching off.
-* Test: `build_tools/xpan_boot_test.c` (which messages wait, and for how long).
+* Now the list, the LUT and the tone bases are read as soon as XPan's worker runs. The steps that touch Canon's settings or code wait until Live View runs and at least 1 s has passed (3.5 s without Live View). Watermark, font, grain and halation follow the LUT; "Loading..." stays until they are done.
+* `src/xpan-cube.c` reads plain lines straight from the buffer: 24 instead of 126 million instructions for `CIN1EV.cube` (ARM build in an emulator), the same values. Files are read in 64 KB blocks.
+* In movie mode the tone base files were looked up on the card 10 times per second; now only after a change.
+* The times of each step are in `ML/LOGS/XPANBOOT.LOG` ("XPan start").
+* Test: `build_tools/xpan_cube_test.c` (the shipped LUTs and 60000 odd files, both ways of reading).
+
+## Shutter button dead after power-on with an EF-M zoom (2026-12-24, not solved)
+
+Reported with the EF-M 15-45: switched on with the lens extended, the shutter button does nothing; switched on collapsed and then extended, it works. This is Magic Lantern's old EOS M "shutter bug" (forum topic 21728; EF-M zooms, not the 22 mm). It also happens with an autoexec.bin that only starts Canon's firmware, so it is a race between Canon's start-up and the lens start in the MPU (the processor for lens and buttons), not an XPan or ML setting.
+
+* Tried: holding the first Live View lens request (message 52 on this camera, 53 in the forum's test) for 300 ms. The log shows that it was held, but the button was still dead. Removed.
+* The log of a dead start: the MPU sends no half-press (`06 26`, `09 18`, `09 06`, `05 00`), while other buttons arrive. The start-up messages are the same as in a good start; later, Canon's `09 24` status has bit `0x40` set, which the good start did not have (meaning unknown).
+* *Shutter button test* (XPan menu, last line): with the button dead, press SET and keep half-pressing the button. It tries ways to wake it, 5 s each, with messages that Canon itself sends at start-up, a small focus step and a Live View restart, and stops at the first half-press. Results and answers go to `ML/LOGS/XPANBOOT.LOG`.
+* `src/xpan-boot-mpu.c` always writes the first messages after power-on to that file, until it has 300 KB.
 
 ## Controls, AF box and HUD rework (2026-12-24, the user reports it works well on the EOS M)
 

@@ -40,6 +40,8 @@ int xpan_native_cube_save(struct card_info *card,unsigned number,
 #define XPAN_BASE_FILE_2EV "CIN2EV.cube"       /* JPEG_OBWB -2 EV (highlight headroom +2) */
 /* Select the photo base file; a change forces a reload. */
 void xpan_native_base_set_photo_file(const char *file);
+/* Compare the files with the loaded ones at the next load. */
+void xpan_native_base_recheck(void);
 int xpan_native_base_load(struct card_info *card,volatile int *cancel);
 const struct xpan_lut *xpan_native_base_table(void);
 const char *xpan_native_base_status(void);

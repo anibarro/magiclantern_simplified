@@ -201,6 +201,36 @@ int xpan_native_cube_select(struct card_info *card,int delta,int refresh)
     return cube_count!=0;
 }
 
+/* Read a whole Cube file into the parser. Large card reads: thousands of
+ * small ones cost more than the data. The text is parsed from a cached copy. */
+#define CUBE_IO_BYTES 65536u
+static const char *cube_read(FILE *file,uint32_t bytes,struct xpan_cube_parser *parser,
+    uint32_t *hash,struct card_info *card,volatile int *cancel)
+{
+    uint32_t started=get_ms_clock(),chunk=CUBE_IO_BYTES;
+    uint8_t *io=fio_malloc(chunk);
+    if (!io) { chunk=4096; io=fio_malloc(chunk); }
+    if (!io) return "Not enough memory for Cube";
+    const char *error=NULL;
+    char buffer[4096];
+    for (uint32_t consumed=0; !error && consumed<bytes; ) {
+        if (ml_shutdown_requested || (cancel && *cancel) || get_ml_card()!=card) { error="Cube load cancelled"; break; }
+        if ((uint32_t)(get_ms_clock()-started)>10000) { error="Cube load exceeded10 seconds"; break; }
+        uint32_t n=MIN(chunk,bytes-consumed);
+        if (FIO_ReadFile(file,io,n)!=(int)n) { error="Short Cube read"; break; }
+        for (uint32_t pos=0; pos<n; pos+=sizeof(buffer)) {
+            unsigned part=MIN((uint32_t)sizeof(buffer),n-pos);
+            memcpy(buffer,io+pos,part);
+            if (hash) for (unsigned i=0; i<part; i++) *hash=(*hash^(unsigned char)buffer[i])*16777619u;
+            if (!xpan_cube_feed(parser,buffer,part)) { error="Invalid Cube"; break; }
+        }
+        consumed+=n;
+    }
+    fio_free(io);
+    if (!error && !xpan_cube_finish(parser)) error="Invalid Cube";
+    return error;
+}
+
 int xpan_native_cube_load(struct card_info *card,volatile int *cancel)
 {
     if (!cube_count && !xpan_native_cube_select(card,0,1)) return 0;
@@ -221,26 +251,11 @@ int xpan_native_cube_load(struct card_info *card,volatile int *cancel)
     if (!file) { snprintf(cube_status,sizeof(cube_status),"Could not open Cube"); return 0; }
     struct xpan_cube_parser parser;
     xpan_cube_init(&parser,cube_rgb,XPAN_CUBE_MAX_COMPONENTS);
-    char buffer[4096]; uint32_t consumed=0;
     cube_hash=2166136261u;
-    int ok=1;
-    while (consumed<cube_bytes) {
-        if (ml_shutdown_requested || (cancel && *cancel) || get_ml_card()!=card) {
-            snprintf(cube_status,sizeof(cube_status),"Cube load cancelled"); ok=0; break;
-        }
-        if ((uint32_t)(get_ms_clock()-started)>10000) {
-            snprintf(cube_status,sizeof(cube_status),"Cube load exceeded10 seconds"); ok=0; break;
-        }
-        unsigned bytes=MIN((uint32_t)sizeof(buffer),cube_bytes-consumed);
-        if (FIO_ReadFile(file,buffer,bytes)!=(int)bytes) {
-            snprintf(cube_status,sizeof(cube_status),"Short Cube read"); ok=0; break;
-        }
-        for (unsigned i=0; i<bytes; i++) cube_hash=(cube_hash^(unsigned char)buffer[i])*16777619u;
-        consumed+=bytes;
-        if (!xpan_cube_feed(&parser,buffer,bytes)) { ok=0; break; }
-    }
+    const char *error=cube_read(file,cube_bytes,&parser,&cube_hash,card,cancel);
     FIO_CloseFile(file);
-    if (ok) ok=xpan_cube_finish(&parser);
+    int ok=!error;
+    if (error) snprintf(cube_status,sizeof(cube_status),"%s",error);
     if (parser.error) snprintf(cube_status,sizeof(cube_status),"Line%d: %s",
         (int)parser.line_number,xpan_cube_error(&parser));
     if (!ok) return 0;
@@ -303,7 +318,7 @@ int xpan_native_cube_save(struct card_info *card,unsigned number,
  * LCD preview of a Cineon LUT matches the saved JPEG. */
 static struct base_slot {
     const char *file; unsigned capacity;
-    uint16_t *rgb; struct xpan_lut lut; int valid;
+    uint16_t *rgb; struct xpan_lut lut; int valid,checked;
     struct card_info *card; uint32_t size; char status[48];
 } base_slots[2]={
     { .file=XPAN_BASE_FILE, .capacity=33u*33u*33u*3u },
@@ -311,13 +326,15 @@ static struct base_slot {
 };
 static int base_slot_load(struct base_slot *b,struct card_info *card,volatile int *cancel)
 {
+    /* Loaded: look at the file again only after a reload request. */
+    if (b->valid && b->checked && b->card==card) return 1;
     char path[FIO_MAX_PATH_LENGTH],dir[16];
     snprintf(dir,sizeof(dir),"%s:/ML/XPAN/",card->drive_letter);
     uint32_t bytes=cube_resolve(path,sizeof(path),dir,b->file);
     if (!bytes || bytes>MAX_CUBE_FILE_BYTES) {
         b->valid=0; snprintf(b->status,sizeof(b->status),"%s missing",b->file); return 0;
     }
-    if (b->valid && b->card==card && b->size==bytes) return 1;
+    if (b->valid && b->card==card && b->size==bytes) { b->checked=1; return 1; }
     b->valid=0;
     if (!b->rgb) b->rgb=malloc(b->capacity*sizeof(*b->rgb));
     if (!b->rgb) { snprintf(b->status,sizeof(b->status),"No memory for %s",b->file); return 0; }
@@ -325,20 +342,12 @@ static int base_slot_load(struct base_slot *b,struct card_info *card,volatile in
     if (!file) { snprintf(b->status,sizeof(b->status),"Cannot open %s",b->file); return 0; }
     struct xpan_cube_parser parser;
     xpan_cube_init(&parser,b->rgb,b->capacity);
-    char buffer[4096]; uint32_t consumed=0; int ok=1;
-    while (consumed<bytes) {
-        if (ml_shutdown_requested || (cancel && *cancel) || get_ml_card()!=card) { ok=0; break; }
-        unsigned n=MIN((uint32_t)sizeof(buffer),bytes-consumed);
-        if (FIO_ReadFile(file,buffer,n)!=(int)n) { ok=0; break; }
-        consumed+=n;
-        if (!xpan_cube_feed(&parser,buffer,n)) { ok=0; break; }
-    }
+    int ok=!cube_read(file,bytes,&parser,NULL,card,cancel);
     FIO_CloseFile(file);
-    if (ok) ok=xpan_cube_finish(&parser);
     if (!ok || !xpan_lut_init(&b->lut,b->rgb,parser.size,parser.components)) {
         snprintf(b->status,sizeof(b->status),"%s invalid (line %d)",b->file,(int)parser.line_number); return 0;
     }
-    b->valid=1; b->card=card; b->size=bytes;
+    b->valid=b->checked=1; b->card=card; b->size=bytes;
     snprintf(b->status,sizeof(b->status),"%s %d grid",b->file,(int)b->lut.size);
     return 1;
 }
@@ -346,6 +355,7 @@ void xpan_native_base_set_photo_file(const char *file)
 {
     if (file && strcmp(base_slots[0].file,file)) { base_slots[0].file=file; base_slots[0].valid=0; }
 }
+void xpan_native_base_recheck(void) { base_slots[0].checked=base_slots[1].checked=0; }
 int xpan_native_base_load(struct card_info *card,volatile int *cancel)
 {
     int ok=base_slot_load(&base_slots[0],card,cancel);
