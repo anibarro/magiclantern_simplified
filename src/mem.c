@@ -111,7 +111,7 @@ int GetFreeMemForAllocateMemory()
     return free;
 }
 
-static int GetMaxRegionForAllocateMemory()
+int GetMaxRegionForAllocateMemory()
 {
     int size;
     int err = GetSizeOfMaxRegion(&size);

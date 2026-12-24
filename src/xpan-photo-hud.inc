@@ -1,4 +1,17 @@
-/* Included by flexinfo.c. All coordinates are720x480 LCD pixels; no heap. */
+/* Included by flexinfo.c. All coordinates are 720x480 LCD pixels. The panel is
+ * composed in a private buffer and copied to the screen in one go, so it never
+ * flickers and Canon's back buffer stays Canon's (its AF box is read there). */
+#include "xpan-af-box.inc"
+#ifdef CONFIG_XPAN
+/* What the HUD shows for a setting: the value just asked for while Canon is
+ * still applying it (xpan-hud-controls.c), else the camera's. */
+int xpan_hud_controls_value(int field, int current);
+#define XPAN_HUD_VALUE(field,current) xpan_hud_controls_value(field,(int)(current))
+int xpan_nominal_aperture_x10(int raw, int fallback);
+#else
+#define XPAN_HUD_VALUE(field,current) ((int)(current))
+#define xpan_nominal_aperture_x10(raw,fallback) (fallback)
+#endif
 static int xpan_hud_background = COLOR_BLACK;
 /* The workflow log reads these counters outside the display task. */
 static volatile unsigned xpan_hud_render_calls, xpan_hud_last_clipped;
@@ -82,11 +95,11 @@ static void xpan_hud_select_line(int x, int y, int width, int color)
 
 /* Touch targets, recorded by the last HUD draw (LCD pixels). */
 #ifdef CONFIG_XPAN
-static struct { short x,y,w,h; } xpan_hud_hit[XPAN_HUD_FIELDS];
+static struct xpan_hud_target { short x,y,w,h; } xpan_hud_hit[XPAN_HUD_FIELDS],xpan_hud_hit_new[XPAN_HUD_FIELDS];
 static volatile int xpan_hud_hit_valid;
 static void xpan_hud_hit_set(int field, int x, int y, int w, int h)
 {
-    xpan_hud_hit[field].x=x; xpan_hud_hit[field].y=y; xpan_hud_hit[field].w=w; xpan_hud_hit[field].h=h;
+    xpan_hud_hit_new[field]=(struct xpan_hud_target){x,y,w,h};
 }
 /* Field under an LCD point, -2 inside the HUD band but on no field, -1 outside. */
 int xpan_photo_hud_hit_test(int x, int y)
@@ -121,9 +134,9 @@ static void xpan_hud_grain_icon(int x, int y)
 }
 #endif
 
-static const char *xpan_hud_drive(void)
+static const char *xpan_hud_drive(int mode)
 {
-    switch (drive_mode) {
+    switch (mode) {
         case DRIVE_SINGLE:return "SINGLE";
         case DRIVE_CONTINUOUS:return "BURST";
         case DRIVE_SELFTIMER_REMOTE:return "10s";
@@ -133,11 +146,11 @@ static const char *xpan_hud_drive(void)
     }
 }
 
-static const char *xpan_hud_metering(void)
+static const char *xpan_hud_metering(int mode)
 {
     /* Canon's mode values (also documented in libgphoto2's Canon table).
      * Unknown modes are explicit rather than falsely labeled evaluative. */
-    switch (metering_mode) {
+    switch (mode) {
         case 0: case 5:return "CENTER";
         case 1:return "SPOT";
         case 2:return "AVERAGE";
@@ -226,11 +239,11 @@ static void xpan_hud_battery(int x, int y)
     bmp_fill(color,x+5,y+17,12*(level+1),14);
 }
 
-static const char *xpan_hud_photo_mode(void)
+static const char *xpan_hud_photo_mode(int mode)
 {
     /* A/S are the compact aperture/shutter-priority labels requested for
      * this UI (Canon calls these Av/Tv). Read the mode; never change it. */
-    switch (shooting_mode) {
+    switch (mode) {
         case SHOOTMODE_M:return "M";
         case SHOOTMODE_AV:return "A";
         case SHOOTMODE_TV:return "S";
@@ -239,18 +252,19 @@ static const char *xpan_hud_photo_mode(void)
     }
 }
 
-static void xpan_hud_exposure_scale(int y, int color, unsigned selected)
+static void xpan_hud_exposure_scale(int y, int color)
 {
     /* Show compensation, not an inferred spot-meter measurement. Keep its
      * number signed and move the marker to the edge for values beyond3EV. */
-    int ec=lens_info.ae, tenths=(ABS(ec)*10+4)/8;
+    static const char tenth[8]={0,1,3,3,5,7,8,9};   /* 1/3 = 0.3, 2/3 = 0.7, as Canon */
+    static const char pixel[8]={0,4,8,12,18,24,28,32};   /* 36 px per EV: on the ticks */
+    int ec=XPAN_HUD_VALUE(XPAN_HUD_EV,lens_info.ae), tenths=(ABS(ec)>>3)*10+tenth[ABS(ec)&7];
     char value[24];
     snprintf(value,sizeof(value),"%s%d.%d EV",ec<0 ? "-":ec>0 ? "+":"",tenths/10,tenths%10);
     /* Center the white value on the zero tick, including the bold stroke. */
     int value_width=bmp_string_width(FONT_MED,value)+1;
     xpan_hud_text(596-value_width/2,y+140,value_width,25,FONT_MED,
         XPAN_HUD_ENABLED(XPAN_HUD_EV) ? COLOR_WHITE:COLOR_GRAY(45),value);
-    (void)selected;
     if (XPAN_HUD_SELECTED(XPAN_HUD_EV))
         xpan_hud_select_line(596-value_width/2,y+166,value_width,color);
     XPAN_HUD_HIT(XPAN_HUD_EV,480,y+136,230,XPAN_PHOTO_HUD_HEIGHT-136);
@@ -265,98 +279,255 @@ static void xpan_hud_exposure_scale(int y, int color, unsigned selected)
             xpan_hud_text(x-width/2,y+173,width,12,FONT_SMALL,step==0?color:COLOR_GRAY(65),tick);
         }
     }
-    int marker=596+COERCE(ec,-24,24)*108/24;
+    int offset=MIN((ABS(ec)>>3)*36+pixel[ABS(ec)&7],108), marker=596+(ec<0 ? -offset:offset);
     /* A larger upward triangle sits below the ticks, with a clear gap. */
     for (int row=0;row<10;row++) bmp_fill(color,marker-row,y+198+row,row*2+1,1);
 }
 
-/* AF frame drawn by XPan: Canon's GUI layer is hidden while the HUD owns
- * Live View, and Canon placed it in 3:2 coordinates anyway. The frame comes
- * from PROP_LV_AFFRAME, is mapped through the same row remap as the 65:24
- * preview (source band -> aligned frame) and clipped to the visible picture.
- * Green while half-pressed with focus confirmed, white otherwise. */
+/* AF box. Canon's GUI layer is hidden while the HUD owns Live View, and Canon
+ * places its box in 3:2 coordinates; XPan shows Canon's own box moved with the
+ * picture (xpan-af-box.inc). Only when Canon has not drawn one, XPan draws
+ * the same kind of frame from PROP_LV_AFFRAME. */
 extern int lv_dispsize;   /* propvalues.h: 1, 5 or 10 (magnified Live View) */
+extern int lv_af_system;  /* propvalues.h: 1 single, 2 face+tracking, 3 multi */
 int xpan_photo_get_preview_rect(int width, int height, int *x, int *y, int *crop_width, int *crop_height);
 int xpan_photo_get_liveview_frame_rect(int *x, int *y, int *crop_width, int *crop_height);
-static struct { short x,y,w,h; } xpan_af_drawn;
-static int xpan_af_rect(int *x, int *y, int *w, int *h, int hud_y)
+int canon_gui_front_buffer_disabled();
+
+static uint8_t *xpan_layer_block,*xpan_layer;         /* HUD compose buffer */
+static struct xpan_box *xpan_box_block,*xpan_box_shown,*xpan_box_next;   /* two, swapped */
+/* The panel's rows, plus two spare ones on each side. */
+#define XPAN_LAYER_BYTES ((XPAN_PHOTO_HUD_HEIGHT+4)*BMPPITCH)
+extern void *_AllocateMemory(size_t size);
+extern void _FreeMemory(void *ptr);
+int GetFreeMemForAllocateMemory();
+int GetMaxRegionForAllocateMemory();
+/* Allocated on first use and kept until XPan is switched off or movie mode
+ * starts. The compose buffer comes straight from Canon's general pool, and
+ * only when plenty stays free there: plain malloc may take shooting memory,
+ * which Canon needs whole (see mem.c). Without the buffer the HUD still
+ * works, through Canon's idle buffer as before, and XPan draws the AF box. */
+static int xpan_ui_memory(int want)
 {
-    if (!lens_info.lens_exists || is_manual_focus() || lv_dispsize != 1) return 0;
-    int ax,ay,aw,ah,W,H;
-    if (!get_afframe_rect(&ax,&ay,&aw,&ah,&W,&H)) return 0;
-    int lx=os.x0+ax*os.x_ex/W, ly=os.y0+ay*os.y_ex/H;
-    int lw=MAX(aw*os.x_ex/W,16), lh=MAX(ah*os.y_ex/H,16);
-    int top=0,bottom=480;
+    static int retry_ms;
+    if (!want) {
+        if (!xpan_layer_block && !xpan_box_block) return 0;
+        BMP_LOCK(
+            if (xpan_layer_block) _FreeMemory(xpan_layer_block);
+            if (xpan_box_block) free(xpan_box_block);
+            xpan_layer_block=NULL; xpan_layer=NULL;
+            xpan_box_block=NULL; xpan_box_shown=NULL; xpan_box_next=NULL;
+        )
+        retry_ms=0;
+        return 0;
+    }
+    if (xpan_box_shown && xpan_layer) return 1;
+    if (retry_ms && get_ms_clock()-retry_ms<3000) return xpan_box_shown!=NULL;
+    retry_ms=get_ms_clock();
+    if (!xpan_box_shown) {
+        struct xpan_box *b=malloc(2*sizeof(struct xpan_box));
+        if (b) { xpan_box_clear(b); xpan_box_clear(b+1); xpan_box_block=b; xpan_box_next=b+1; xpan_box_shown=b; }
+    }
+    if (!xpan_layer && GetFreeMemForAllocateMemory()>XPAN_LAYER_BYTES+1024*1024 &&
+        GetMaxRegionForAllocateMemory()>XPAN_LAYER_BYTES+4096) {
+        xpan_layer_block=_AllocateMemory(XPAN_LAYER_BYTES);
+        if (xpan_layer_block) xpan_layer=xpan_layer_block+2*BMPPITCH;
+    }
+    return xpan_box_shown!=NULL;
+}
+
+/* Rows of the visible picture, and how far they are from Canon's 3:2 rows. */
+static int xpan_af_picture(int hud_y, int *top, int *bottom, int *shift)
+{
+    *top=0; *bottom=480; *shift=0;
     if (xpan_photo_is_panoramic()) {
         int sx,sy,sw,sh,fx,fy,fw,fh;
         if (!xpan_photo_get_preview_rect(os.x_ex,os.y_ex,&sx,&sy,&sw,&sh) ||
             !xpan_photo_get_liveview_frame_rect(&fx,&fy,&fw,&fh)) return 0;
-        ly+=fy-sy; top=fy; bottom=fy+fh;          /* same shift as the pixels */
+        *shift=fy-sy; *top=os.y0+fy; *bottom=*top+fh;   /* same shift as the pixels */
     } else if (xpan_photo_hud_is_enabled()) {
-        /* 3:2: keep the frame off the HUD panel. */
-        if (hud_y<=0) top=XPAN_PHOTO_HUD_HEIGHT; else bottom=hud_y;
+        /* 3:2: keep the box off the HUD panel. */
+        if (hud_y<=0) *top=XPAN_PHOTO_HUD_HEIGHT; else *bottom=hud_y;
     }
-    int y0=MAX(ly,top), y1=MIN(ly+lh,bottom);
-    if (y1-y0<6) return 0;                         /* outside the 65:24 picture */
-    *x=lx; *y=y0; *w=lw; *h=y1-y0;
     return 1;
 }
-/* XPan touch AF: an LCD point in the visible picture -> AF frame centre.
- * In 65:24 the picture rows are Canon's middle rows shifted to the aligned
- * frame, so the touch row is shifted back before conversion. Returns 0 when
- * the point is outside the picture (or AF is not in use). */
+/* Canon's AF box in LCD pixels, 3:2 position. */
+static int xpan_af_canon_rect(struct xpan_box_area *r)
+{
+    int ax,ay,aw,ah,W,H;
+    if (!lens_info.lens_exists || is_manual_focus() || lv_dispsize!=1 || os.x_ex<=0 || os.y_ex<=0) return 0;
+    if (!get_afframe_rect(&ax,&ay,&aw,&ah,&W,&H)) return 0;
+    r->x0=os.x0+ax*os.x_ex/W; r->y0=os.y0+ay*os.y_ex/H;
+    r->x1=r->x0+MAX(aw*os.x_ex/W,16); r->y1=r->y0+MAX(ah*os.y_ex/H,16);
+    return 1;
+}
+/* An LCD row -> the row the AF box may be centred on, so that the whole box
+ * stays inside the visible picture. */
+static int xpan_af_keep_inside(int y, int height, int top, int bottom)
+{
+    int half=height/2+3;
+    if (bottom-top<=2*half) return (top+bottom)/2;
+    return COERCE(y,top+half,bottom-half);
+}
+/* XPan touch AF: an LCD point in the visible picture -> AF box centre. In
+ * 65:24 the picture is Canon's middle rows shifted to the aligned frame, so
+ * the touch row is shifted back. Returns 0 when the point is outside the
+ * picture or AF is not in use. */
 int xpan_photo_touch_af(int x, int y)
 {
-    if (!lens_info.lens_exists || is_manual_focus() || lv_dispsize != 1) return 0;
-    int ax,ay,aw,ah,W,H;
-    if (!get_afframe_rect(&ax,&ay,&aw,&ah,&W,&H) || os.x_ex<=0 || os.y_ex<=0) return 0;
-    if (xpan_photo_is_panoramic()) {
-        int sx,sy,sw,sh,fx,fy,fw,fh;
-        if (!xpan_photo_get_preview_rect(os.x_ex,os.y_ex,&sx,&sy,&sw,&sh) ||
-            !xpan_photo_get_liveview_frame_rect(&fx,&fy,&fw,&fh)) return 0;
-        if (y<fy || y>=fy+fh) return 0;
-        y+=sy-fy;
-    }
+    struct xpan_box_area r;
+    int top,bottom,shift,ax,ay,aw,ah,W,H;
+    if (!xpan_af_canon_rect(&r) || !get_afframe_rect(&ax,&ay,&aw,&ah,&W,&H)) return 0;
+    if (!xpan_af_picture(xpan_photo_get_hud_y(),&top,&bottom,&shift) || y<top || y>=bottom) return 0;
+    y=xpan_af_keep_inside(y,r.y1-r.y0,top,bottom)-shift;
     set_lv_afframe_center((x-os.x0)*W/os.x_ex,(y-os.y0)*H/os.y_ex);
     return 1;
 }
 
-static void xpan_af_corners(int x, int y, int w, int h, int color)
+static int xpan_af_source;                /* 0 none, 1 Canon's box, 2 XPan's */
+static int xpan_af_canon_works;           /* Canon's box was lifted at least once */
+static int xpan_af_canon_ms,xpan_af_solid_ms,xpan_af_scrubs,xpan_af_nudges,xpan_af_since_ms;
+static void xpan_grid_restore(void);
+#ifdef CONFIG_XPAN
+static int xpan_loading_covers(const struct xpan_box *b);
+#else
+#define xpan_loading_covers(b) 0
+#endif
+int xpan_photo_af_source(void) { return xpan_af_source; }
+
+/* Take the box off the screen (erase=0: the screen is not ours any more). */
+void xpan_photo_af_hide(int erase)
 {
-    int l=COERCE(MIN(w,h)/4,6,24);
-    bmp_fill(color,x,y,l,2);         bmp_fill(color,x,y,2,l);
-    bmp_fill(color,x+w-l,y,l,2);     bmp_fill(color,x+w-2,y,2,l);
-    bmp_fill(color,x,y+h-2,l,2);     bmp_fill(color,x,y+h-l,2,l);
-    bmp_fill(color,x+w-l,y+h-2,l,2); bmp_fill(color,x+w-2,y+h-l,2,l);
+    BMP_LOCK(
+        uint8_t *screen=bmp_vram_real();
+        if (xpan_box_shown) {
+            xpan_box_clear(xpan_box_next);
+            if (erase && screen && xpan_box_erase(xpan_box_shown,xpan_box_next,screen,BMPPITCH)) xpan_grid_restore();
+            xpan_box_clear(xpan_box_shown);
+        }
+    )
+    xpan_af_source=0; xpan_af_scrubs=0; xpan_af_nudges=0; xpan_af_solid_ms=0; xpan_af_since_ms=0;
 }
-static void xpan_af_draw(int hud_y)
+
+/* Find the box for this moment in xpan_box_next. Returns 0 to leave the
+ * screen as it is (Canon is between erasing and redrawing its box). */
+static int xpan_af_find(void)
 {
-    if (xpan_af_drawn.w) {           /* erase the previous frame */
-        xpan_af_corners(xpan_af_drawn.x,xpan_af_drawn.y,xpan_af_drawn.w,xpan_af_drawn.h,COLOR_EMPTY);
-        xpan_af_drawn.w=0;
+    struct xpan_box_area r,from;
+    int top,bottom,shift,now=get_ms_clock();
+    xpan_box_clear(xpan_box_next);
+    if (!xpan_af_canon_rect(&r) || !xpan_af_picture(xpan_photo_get_hud_y(),&top,&bottom,&shift))
+    { xpan_af_source=0; return 1; }
+    /* One box: look around it. Face tracking and multi-point AF draw boxes
+     * anywhere, so look at the whole picture. */
+    int single=lv_af_system!=2 && lv_af_system!=3;
+    if (single) {
+        int mx=16+(r.x1-r.x0)/8,my=16+(r.y1-r.y0)/8;
+        from.x0=r.x0-mx; from.x1=r.x1+mx; from.y0=r.y0-my; from.y1=r.y1+my;
+    } else {
+        static int scan_ms;              /* a big area: ten times a second is plenty */
+        if (xpan_af_source==1 && now-scan_ms<100) return 0;
+        scan_ms=now;
+        from.x0=0; from.x1=720; from.y0=top-shift; from.y1=bottom-shift;
     }
-    int x,y,w,h;
-    if (!xpan_af_rect(&x,&y,&w,&h,hud_y)) return;
+    uint8_t *canon=xpan_layer && canon_gui_front_buffer_disabled() ? bmp_vram_idle():NULL;
+    int got=canon ? xpan_box_harvest(xpan_box_next,canon,BMPPITCH,&from,single ? &r:NULL,shift,top,bottom):0;
+    if (got>0) {
+        xpan_af_source=1; xpan_af_canon_works=1; xpan_af_canon_ms=now; xpan_af_solid_ms=0;
+        return 1;
+    }
+    if (xpan_af_source==1 && now-xpan_af_canon_ms<400) return 0;
+    if (got<0) {
+        /* Not a box: usually what ML's menu left in this buffer. When it
+         * stays, wipe it here (nobody sees it) so Canon's box can come back. */
+        if (!xpan_af_solid_ms) xpan_af_solid_ms=now;
+        if (now-xpan_af_solid_ms>=700 && xpan_af_scrubs<4) {
+            for (int y=MAX(from.y0,0);y<MIN(from.y1,480);y++)
+                memset(canon+y*BMPPITCH+MAX(from.x0,0),0,MIN(from.x1,720)-MAX(from.x0,0));
+            xpan_af_scrubs++; xpan_af_solid_ms=0; xpan_af_since_ms=now;
+        }
+    } else xpan_af_solid_ms=0;
+    if (!single && xpan_af_canon_works) { xpan_af_source=0; return 1; }   /* Canon shows none either */
     int focused=get_halfshutter_pressed() && get_focus_confirmation();
-    xpan_af_corners(x,y,w,h,focused ? COLOR_GREEN1:COLOR_WHITE);
-    xpan_af_drawn.x=x; xpan_af_drawn.y=y; xpan_af_drawn.w=w; xpan_af_drawn.h=h;
+    xpan_box_make(xpan_box_next,r.x0,r.y0+shift,r.x1-r.x0,r.y1-r.y0,
+        focused ? COLOR_GREEN1:COLOR_WHITE,COLOR_BLACK,top,bottom);
+    if (xpan_af_source!=2) { xpan_af_source=2; if (!xpan_af_since_ms) xpan_af_since_ms=now; }
+    /* Ask Canon to draw its box again by setting it where it already is. */
+    if (single && canon && xpan_af_nudges<2 && now-xpan_af_since_ms>=1200 &&
+        !get_halfshutter_pressed() && !lens_info.job_state) {
+        int ax,ay,aw,ah,W,H;
+        xpan_af_nudges++; xpan_af_since_ms=now;
+        if (get_afframe_rect(&ax,&ay,&aw,&ah,&W,&H)) set_lv_afframe_center(ax+aw/2,ay+ah/2);
+    }
+    return 1;
+}
+/* Called on every pass of the HUD controls while XPan owns Live View (about
+ * 20 times a second) and after each HUD draw. Touches the screen only when
+ * the box changed or something painted over it. */
+void xpan_photo_af_update(void)
+{
+    if (!xpan_photo_ui_active() || !xpan_ui_memory(1)) return;
+    BMP_LOCK(
+        uint8_t *screen=bmp_vram_real();
+        if (screen && xpan_af_find()) {
+            if (xpan_box_next->runs && xpan_loading_covers(xpan_box_next)) xpan_box_clear(xpan_box_next);
+            if (!xpan_box_same(xpan_box_next,xpan_box_shown)) {
+                if (xpan_box_erase(xpan_box_shown,xpan_box_next,screen,BMPPITCH)) xpan_grid_restore();
+                struct xpan_box *t=xpan_box_shown; xpan_box_shown=xpan_box_next; xpan_box_next=t;
+                xpan_box_paint(xpan_box_shown,screen,BMPPITCH);
+            } else if (!xpan_box_intact(xpan_box_shown,screen,BMPPITCH))
+                xpan_box_paint(xpan_box_shown,screen,BMPPITCH);
+        }
+    )
+}
+/* 65:24: a box outside the visible picture (moved there in 3:2 or before XPan
+ * was on) would be invisible. Bring it to the nearest visible place. */
+void xpan_photo_af_bring_inside(void)
+{
+    static int tries,last_ms;
+    struct xpan_box_area r;
+    int top,bottom,shift,ax,ay,aw,ah,W,H;
+    if (!xpan_photo_is_panoramic() || lv_af_system==2 || lv_af_system==3 || !xpan_af_canon_rect(&r) ||
+        !xpan_af_picture(0,&top,&bottom,&shift) || !get_afframe_rect(&ax,&ay,&aw,&ah,&W,&H)) return;
+    int height=r.y1-r.y0, y=(r.y0+r.y1)/2+shift, to=xpan_af_keep_inside(y,height,top,bottom);
+    if (ABS(to-y)<=height/4+2) { tries=0; return; }       /* visible enough */
+    if (tries>=3 || get_halfshutter_pressed() || lens_info.job_state || get_ms_clock()-last_ms<1000) return;
+    tries++; last_ms=get_ms_clock();
+    set_lv_afframe_center(ax+aw/2,(to-shift-os.y0)*H/os.y_ex);
 }
 
 /* XPan > Grid lines (rule of thirds), drawn by this renderer so the HUD's own
- * full-screen clear (overlay OFF) and the AF frame erase cannot remove it.
+ * full-screen clear (overlay OFF) and the AF box erase cannot remove it.
  * In 3:2 with the overlay on, the HUD panel rows stay free of lines. */
 int xpan_photo_grid_mode(void);   /* cropmarks.c: 0 OFF, 1 thirds */
 static struct { short x,y,w,h,s0,s1; char on; } xpan_grid_drawn;
+/* Lines go under everything: only empty pixels are painted, and only the
+ * lines' own pixels are cleared (AF box, loading box and HUD stay whole). */
+static void xpan_grid_line(int color, int x, int y, int w, int h)
+{
+    uint8_t *screen=bmp_vram_real();
+    if (!screen) return;
+    int from=color==COLOR_EMPTY ? COLOR_GRAY(80):COLOR_EMPTY;
+    for (int j=MAX(y,0);j<MIN(y+h,480);j++)
+        for (int i=MAX(x,0);i<MIN(x+w,720);i++)
+            if (screen[j*BMPPITCH+i]==from) screen[j*BMPPITCH+i]=color;
+}
 static void xpan_grid_lines(int x, int y, int w, int h, int s0, int s1, int color)
 {
     for (int k=1;k<3;k++) {
         int gx=x+w*k/3, gy=y+h*k/3;
         int a1=MIN(y+h,s0);                         /* vertical, above the panel */
-        if (a1>y) bmp_fill(color,gx,y,1,a1-y);
+        if (a1>y) xpan_grid_line(color,gx,y,1,a1-y);
         int b0=MAX(y,s1);                           /* vertical, below the panel */
-        if (y+h>b0) bmp_fill(color,gx,b0,1,y+h-b0);
-        if (gy<s0 || gy>=s1) bmp_fill(color,x,gy,w,1);
+        if (y+h>b0) xpan_grid_line(color,gx,b0,1,y+h-b0);
+        if (gy<s0 || gy>=s1) xpan_grid_line(color,x,gy,w,1);
     }
+}
+/* Repair lines the AF box or the loading box covered. */
+static void xpan_grid_restore(void)
+{
+    if (xpan_grid_drawn.on) xpan_grid_lines(xpan_grid_drawn.x,xpan_grid_drawn.y,xpan_grid_drawn.w,xpan_grid_drawn.h,
+        xpan_grid_drawn.s0,xpan_grid_drawn.s1,COLOR_GRAY(80));
 }
 static void xpan_grid_draw(int hud_y)
 {
@@ -386,6 +557,16 @@ static void xpan_grid_draw(int hud_y)
 static struct { short x,y,w,h; } xpan_loading_drawn;
 #define XPAN_LOADING_W 320
 #define XPAN_LOADING_H 76
+static int xpan_loading_covers(const struct xpan_box *b)
+{
+    if (!xpan_loading_drawn.w) return 0;
+    for (int i=0;i<b->runs;i++) {
+        const struct xpan_box_run *r=&b->run[i];
+        if (r->y>=xpan_loading_drawn.y && r->y<xpan_loading_drawn.y+xpan_loading_drawn.h &&
+            r->x+r->len>xpan_loading_drawn.x && r->x<xpan_loading_drawn.x+xpan_loading_drawn.w) return 1;
+    }
+    return 0;
+}
 static int xpan_loading_erase(void)
 {
     if (!xpan_loading_drawn.w) return 0;
@@ -504,15 +685,104 @@ void xpan_movie_loading_draw(void)
 }
 #endif
 
-/* Copy only the HUD rows between the live bitmap and the idle buffer, so
- * whatever else is on screen (Canon remnants, ML overlays) is never captured
- * into the idle buffer and written back. */
-static void xpan_hud_copy_band(int to_front, int y0, int h)
+/* Show finished HUD rows, from row 'from' of the drawing they are in. */
+static void xpan_hud_show_band(const uint8_t *from, int y0, int h)
 {
-    uint8_t *real=bmp_vram_real(),*idle=bmp_vram_idle();
-    if (!real || !idle) return;
-    for (int y=MAX(y0,0);y<MIN(y0+h,480);y++)
-        memcpy((to_front ? real:idle)+y*BMPPITCH,(to_front ? idle:real)+y*BMPPITCH,720);
+    uint8_t *real=bmp_vram_real();
+    if (!real || !from) return;
+    for (int i=0;i<h;i++) if (y0+i>=0 && y0+i<480) memcpy(real+(y0+i)*BMPPITCH,from+i*BMPPITCH,720);
+}
+
+/* Everything XPan draws over the picture itself, straight on the screen:
+ * grid, AF box and the loading box on top. */
+static void xpan_hud_draw_picture_marks(int y, int theme)
+{
+    (void)theme;
+#ifdef CONFIG_XPAN
+    /* Erased only when it ends or moves (no flicker), and before the grid and
+     * the AF box so they repair what it covered. */
+    int top=0,bottom=0,loading=xpan_loading_photo_area(y,&top,&bottom);
+    if (xpan_loading_drawn.w && (!loading || xpan_loading_drawn.w!=xpan_loading_width() ||
+        xpan_loading_drawn.y!=(top+bottom)/2-XPAN_LOADING_H/2)) xpan_loading_erase();
+#endif
+    xpan_grid_draw(y);
+#ifdef CONFIG_XPAN
+    if (loading) xpan_loading_box(top,bottom,theme);
+#endif
+    xpan_photo_af_update();
+}
+
+/* White balance as one number: the preset, or the Kelvin value. */
+static int xpan_hud_wb_code(void)
+{
+    return lens_info.wb_mode==WB_KELVIN ? (int)lens_info.kelvin:(int)lens_info.wb_mode;
+}
+/* Value of one of the five large cells, as Canon writes it. */
+static void xpan_hud_cell_text(int cell, char *text, int size)
+{
+    int raw,mode=XPAN_HUD_VALUE(XPAN_HUD_MODE,shooting_mode);
+    snprintf(text,size,"--");
+    switch (cell) {
+        case XPAN_HUD_ISO:
+            raw=XPAN_HUD_VALUE(XPAN_HUD_ISO,lens_info.raw_iso);
+            if (raw) snprintf(text,size,"%d",raw!=(int)lens_info.raw_iso || !lens_info.iso ? RAW2VALUE(iso,raw):(int)lens_info.iso);
+            else if (lens_info.iso_auto) snprintf(text,size,"A%d",(int)lens_info.iso_auto);
+            else snprintf(text,size,"AUTO");
+            break;
+        case XPAN_HUD_APERTURE: {
+            /* Set by the camera in Tv: Canon publishes the automatic value
+             * only while metering (half-press). */
+            if (mode==SHOOTMODE_TV) { snprintf(text,size,"AUTO"); break; }
+            raw=XPAN_HUD_VALUE(XPAN_HUD_APERTURE,lens_info.raw_aperture);
+            int f=raw ? xpan_nominal_aperture_x10(raw,raw!=(int)lens_info.raw_aperture ? RAW2VALUE(aperture,raw):(int)lens_info.aperture):0;
+            if (!lens_info.lens_exists) f=xpan_photo_manual_aperture_x10();
+            if (f>0 && f<100) snprintf(text,size,SYM_F_SLASH "%d.%d",f/10,f%10);
+            else if (f>0) snprintf(text,size,SYM_F_SLASH "%d",f/10);
+            break;
+        }
+        case XPAN_HUD_SHUTTER:
+            if (mode==SHOOTMODE_AV) { snprintf(text,size,"AUTO"); break; }
+            raw=XPAN_HUD_VALUE(XPAN_HUD_SHUTTER,lens_info.raw_shutter);
+            if (is_bulb_mode()) snprintf(text,size,"BULB");
+            /* Canon's nominal label (1/50), not the exact 1/48. */
+            else if (raw==16) snprintf(text,size,"30\"");
+            else if (raw==24) snprintf(text,size,"15\"");
+            else if (raw) snprintf(text,size,"%s",lens_format_shutter(raw));
+            break;
+        case XPAN_HUD_WB:
+            raw=XPAN_HUD_VALUE(XPAN_HUD_WB,xpan_hud_wb_code());
+            switch (raw) {
+                case WB_AUTO: snprintf(text,size,"AUTO"); break;
+                case WB_SUNNY: snprintf(text,size,"SUN"); break;
+                case WB_SHADE: snprintf(text,size,"SHADE"); break;
+                case WB_CLOUDY: snprintf(text,size,"CLOUDY"); break;
+                case WB_TUNGSTEN: snprintf(text,size,"TUNGST."); break;
+                case WB_FLUORESCENT: snprintf(text,size,"FLUO."); break;
+                case WB_FLASH: snprintf(text,size,"FLASH"); break;
+                case WB_CUSTOM: snprintf(text,size,"CUSTOM"); break;
+                default: if (raw>=1000) snprintf(text,size,"%dK",raw);
+            }
+            break;
+        case XPAN_HUD_FOCUS:
+            /* Canon's own magnifier indicator is hidden with its GUI. */
+            if (lv_dispsize==5 || lv_dispsize==10) snprintf(text,size,"%dx",lv_dispsize);
+            else info_get_string(text,size,INFO_STRING_FOCUSMODE);
+            break;
+    }
+}
+
+/* Which lens information the header shows. */
+static int xpan_hud_equivalents(char *text, int size)
+{
+    int focal=0,aperture=0,raw=XPAN_HUD_VALUE(XPAN_HUD_APERTURE,lens_info.raw_aperture);
+    int eq=xpan_photo_get_lens_equivalents(lens_info.lens_exists,lens_info.focal_len,
+        raw!=(int)lens_info.raw_aperture ? RAW2VALUE(aperture,raw):lens_info.aperture,
+        xpan_photo_manual_focal_mm(),xpan_photo_manual_aperture_x10(),&focal,&aperture);
+    int n=eq&1 ? snprintf(text,size,"%dmm",focal):snprintf(text,size,"--mm");
+    if ((eq&2) && aperture<100) snprintf(text+n,size-n,"  f/%d.%d",aperture/10,aperture%10);
+    else if (eq&2) snprintf(text+n,size-n,"  f/%d",(aperture+5)/10);
+    else snprintf(text+n,size-n,"  f/--");
+    return eq;
 }
 
 static void xpan_photo_render_hud(info_elem_t *config)
@@ -530,28 +800,26 @@ static void xpan_photo_render_hud(info_elem_t *config)
     xpan_hud_last_y=y; xpan_hud_last_top_y=ty;
     xpan_hud_last_clipped=(y<0 || y+XPAN_PHOTO_HUD_HEIGHT>480);
     if (xpan_hud_last_clipped) return;
-    /* Skip identical frames: each draw copies the whole 720x480 bitmap twice.
-     * Anything the controls change is in the signature; a full refresh every
-     * 600 ms still covers the clock, battery, card space and ML redraws. */
+    xpan_ui_memory(1);
+    /* Skip identical frames. Anything the controls change is in the signature;
+     * a full refresh every 600 ms still covers the clock, battery, card space
+     * and ML redraws. The AF box is not part of it (xpan_photo_af_update). */
+    int fresh=0;
     {
         unsigned sig=2166136261u;
         #define XPAN_HUD_SIG(v) (sig=(sig^(unsigned)(v))*16777619u)
         XPAN_HUD_SIG(y); XPAN_HUD_SIG(ty); XPAN_HUD_SIG(theme); XPAN_HUD_SIG(panoramic); XPAN_HUD_SIG(xpan_photo_hud_is_enabled());
         XPAN_HUD_SIG(xpan_photo_grid_mode()); XPAN_HUD_SIG(lv_dispsize);
-        XPAN_HUD_SIG(shooting_mode); XPAN_HUD_SIG(lens_info.raw_iso); XPAN_HUD_SIG(lens_info.iso_auto);
-        XPAN_HUD_SIG(lens_info.raw_shutter); XPAN_HUD_SIG(lens_info.raw_aperture); XPAN_HUD_SIG(lens_info.ae);
-        XPAN_HUD_SIG(lens_info.wb_mode); XPAN_HUD_SIG(lens_info.kelvin); XPAN_HUD_SIG(lens_info.lens_exists);
-        XPAN_HUD_SIG(lens_info.focal_len); XPAN_HUD_SIG(af_mode); XPAN_HUD_SIG(drive_mode); XPAN_HUD_SIG(metering_mode);
-        XPAN_HUD_SIG(pic_quality); XPAN_HUD_SIG(xpan_pic_quality_valid);
-        {   /* AF frame position and focus confirmation */
-            int ax=0,ay=0,aw=0,ah=0,W=0,H=0;
-            get_afframe_rect(&ax,&ay,&aw,&ah,&W,&H);
-            XPAN_HUD_SIG(ax); XPAN_HUD_SIG(ay); XPAN_HUD_SIG(aw); XPAN_HUD_SIG(ah); XPAN_HUD_SIG(af_mode);
-            XPAN_HUD_SIG(get_halfshutter_pressed() && get_focus_confirmation());
-        }
+        XPAN_HUD_SIG(XPAN_HUD_VALUE(XPAN_HUD_MODE,shooting_mode)); XPAN_HUD_SIG(XPAN_HUD_VALUE(XPAN_HUD_ISO,lens_info.raw_iso));
+        XPAN_HUD_SIG(lens_info.iso_auto); XPAN_HUD_SIG(XPAN_HUD_VALUE(XPAN_HUD_SHUTTER,lens_info.raw_shutter));
+        XPAN_HUD_SIG(XPAN_HUD_VALUE(XPAN_HUD_APERTURE,lens_info.raw_aperture)); XPAN_HUD_SIG(XPAN_HUD_VALUE(XPAN_HUD_EV,lens_info.ae));
+        XPAN_HUD_SIG(XPAN_HUD_VALUE(XPAN_HUD_WB,xpan_hud_wb_code())); XPAN_HUD_SIG(lens_info.lens_exists);
+        XPAN_HUD_SIG(lens_info.focal_len); XPAN_HUD_SIG(af_mode); XPAN_HUD_SIG(XPAN_HUD_VALUE(XPAN_HUD_DRIVE,drive_mode));
+        XPAN_HUD_SIG(XPAN_HUD_VALUE(XPAN_HUD_METER,metering_mode));
+        XPAN_HUD_SIG(XPAN_HUD_VALUE(XPAN_HUD_FORMAT,pic_quality)); XPAN_HUD_SIG(xpan_pic_quality_valid);
 #ifdef CONFIG_XPAN
         XPAN_HUD_SIG(xpan_hud_controls_field()); XPAN_HUD_SIG(xpan_native_look_loading());
-        XPAN_HUD_SIG((unsigned)xpan_native_look_blocked());
+        XPAN_HUD_SIG((uintptr_t)xpan_native_look_blocked());
         XPAN_HUD_SIG(xpan_photo_debug_enabled());
         {
             char name[64],state[24];
@@ -566,38 +834,47 @@ static void xpan_photo_render_hud(info_elem_t *config)
         #undef XPAN_HUD_SIG
         static unsigned last_sig; static int last_ms;
         int now=get_ms_clock();
-        if (xpan_hud_force) { xpan_hud_force=0; last_sig=~sig; }
+        if (xpan_hud_force) { xpan_hud_force=0; last_sig=~sig; fresh=1; }
         if (sig==last_sig && now-last_ms<600 && !xpan_photo_debug_enabled()) return;
         last_sig=sig; last_ms=now;
     }
-    if (!xpan_photo_hud_is_enabled()) bmp_idle_copy(0,0);
-    else {
-        for (int b=0;b<bands;b++) xpan_hud_copy_band(0,band[b][0],band[b][1]);
-        if (moved) for (int b=0;b<old_bands;b++) xpan_hud_copy_band(0,old_band[b][0],old_band[b][1]);
-    }
-    bmp_draw_to_idle(1);
     if (!xpan_photo_hud_is_enabled()) {
-        /* Clear with true empty pixels; transparent black dims the EOS M image. */
-        bmp_fill(COLOR_EMPTY,0,0,720,480);
-        xpan_af_drawn.w=0;
-        xpan_af_draw(y);
-        xpan_grid_drawn.on=0;       /* the whole screen was just cleared */
-        xpan_grid_draw(y);
+        /* Overlay OFF: a clean picture with the AF box and the grid only. The
+         * screen is wiped once, on the way in or after a forced redraw. */
+        if (last_hud_y>=0 || fresh) {
+            /* True empty pixels: transparent black dims the EOS M image. */
+            bmp_fill(COLOR_EMPTY,0,0,720,480);
+            xpan_photo_af_hide(0); xpan_grid_drawn.on=0;
 #ifdef CONFIG_XPAN
-        int top,bottom;
-        xpan_loading_drawn.w=0;
-        if (xpan_loading_photo_area(y,&top,&bottom)) xpan_loading_box(top,bottom,theme);
+            xpan_loading_drawn.w=0;
 #endif
-        bmp_draw_to_idle(0);
-        bmp_idle_copy(1,0);
+        }
         last_hud_y=-1; last_top_y=-1;
+#ifdef CONFIG_XPAN
+        xpan_hud_hit_valid=0;
+#endif
+        xpan_hud_draw_picture_marks(y,theme);
         return;
     }
-    if (moved) {
-        /* Erase the old layout before drawing the selected Top/Bottom/Split one. */
-        for (int b=0;b<old_bands;b++) bmp_fill(COLOR_EMPTY,0,old_band[b][0],720,old_band[b][1]);
+    /* New layout, or back from overlay OFF: the marks on the picture were laid
+     * out for the old one. Take them off before the panel covers those rows. */
+    if (moved || last_hud_y<0) {
+        xpan_photo_af_hide(1);
+        if (xpan_grid_drawn.on) xpan_grid_lines(xpan_grid_drawn.x,xpan_grid_drawn.y,xpan_grid_drawn.w,
+            xpan_grid_drawn.h,xpan_grid_drawn.s0,xpan_grid_drawn.s1,COLOR_EMPTY);
+        xpan_grid_drawn.on=0;
+#ifdef CONFIG_XPAN
+        xpan_loading_erase();
+#endif
     }
+    /* Erase the old layout before showing the selected Top/Bottom/Split one. */
+    if (moved) for (int b=0;b<old_bands;b++) bmp_fill(COLOR_EMPTY,0,old_band[b][0],720,old_band[b][1]);
     last_hud_y=y; last_top_y=ty;
+    /* The panel is always drawn in one piece at the top of the private strip;
+     * only the copy at the end knows where its rows go on the screen. */
+    const int screen_y=y,screen_ty=ty,private=xpan_layer!=NULL;
+    if (private) { y=0; ty=0; bands=xpan_hud_rows(y,ty,band); bmp_draw_to_private(xpan_layer); }
+    else bmp_draw_to_idle(1);
     /* Share the panoramic layout; the EOS M transparent-black color softens
      * the panel when it overlays the full-height 3:2 Live View. */
     xpan_hud_background=panoramic ? COLOR_BLACK:COLOR_TRANSPARENT_BLACK;
@@ -605,26 +882,22 @@ static void xpan_photo_render_hud(info_elem_t *config)
     /* First row (logo .. battery): drawn at ty, the top bar in Split. */
     xpan_hud_logo(ty,theme);
 
-    char text[96];int focal=0,aperture=0;
-    int eq=xpan_photo_get_lens_equivalents(lens_info.lens_exists,lens_info.focal_len,
-        lens_info.aperture,xpan_photo_manual_focal_mm(),xpan_photo_manual_aperture_x10(),&focal,&aperture);
-    if ((eq&3)==3) snprintf(text,sizeof(text),"%dmm  f/%d.%d",focal,aperture/10,aperture%10);
-    else if (eq&1) snprintf(text,sizeof(text),"%dmm  f/--",focal);
-    else if (eq&2) snprintf(text,sizeof(text),"--mm  f/%d.%d",aperture/10,aperture%10);
-    else snprintf(text,sizeof(text),"--mm  f/--");
+    char text[96];
+    xpan_hud_equivalents(text,sizeof(text));
     /* Bound the equivalents before the mode, then compact the status group.
      * Optional clock/space cells retain their positions when hidden. */
     int equivalents_width=xpan_hud_text(152,ty+13,240,30,FONT_MED_LARGE,theme,text);
-    const char *mode=xpan_hud_photo_mode();
+    const char *mode=xpan_hud_photo_mode(XPAN_HUD_VALUE(XPAN_HUD_MODE,shooting_mode));
     int mode_font=bmp_string_width(FONT_MED_LARGE,mode)+1<=48 ? FONT_MED_LARGE:FONT_MONO_20;
     int mode_width=MIN(56,bmp_string_width(mode_font,mode)+1);
     /* Center in the visible gap after the fitted equivalents, not their full
      * reserved cell. Keep the clock edge fixed even when it is hidden. */
     int mode_center=(152+equivalents_width+478)/2;
-    /* The font's capital ink sits3px above its cell center; align the frame
-     * to that ink while retaining the mode's existing text baseline. */
-    bmp_draw_rect(theme,mode_center-33,ty+8,66,34);
     xpan_hud_text(mode_center-mode_width/2,ty+13,mode_width,30,mode_font,COLOR_WHITE,mode);
+    /* The font's capital ink sits3px above its cell center; align the frame
+     * to that ink while retaining the mode's existing text baseline.
+     * After the text, whose background is taller than the frame. */
+    bmp_draw_rect(theme,mode_center-33,ty+8,66,34);
     if (XPAN_HUD_SELECTED(XPAN_HUD_MODE)) xpan_hud_select_line(mode_center-33,ty+44,66,theme);
     XPAN_HUD_HIT(XPAN_HUD_MODE,mode_center-40,ty,80,XPAN_PHOTO_SPLIT_BAR);
     if (xpan_photo_status_time_enabled()) {
@@ -649,50 +922,35 @@ static void xpan_photo_render_hud(info_elem_t *config)
 #endif
 
     /* Equal-width bounded cells keep25600ISO,1/4000 and10000K readable. */
-    static const char *labels[]={"ISO","APERTURE","SHUTTER","WB","FOCUS"};
-    static const unsigned types[]={INFO_STRING_ISO,INFO_STRING_APERTURE,
-        INFO_STRING_SHUTTER,INFO_STRING_WBMODE,INFO_STRING_FOCUSMODE};
+    const char *labels[]={"ISO","APERTURE","SHUTTER","WB",lv_dispsize==1 ? "FOCUS":"ZOOM"};
     /* Cell i is HUD field i (ISO, APERTURE, SHUTTER, WB, FOCUS). */
-    unsigned selected=0;
-    for (unsigned i=0;i<COUNT(types);i++) {
+    for (int i=0;i<(int)COUNT(labels);i++) {
         int x=10+i*144;
-        int enabled=XPAN_HUD_ENABLED((int)i);
+        int enabled=XPAN_HUD_ENABLED(i);
         xpan_hud_text(x,y+68,125,20,FONT_MONO_20,enabled ? theme:COLOR_GRAY(45),labels[i]);
-        info_get_string(text,sizeof(text),types[i]);
-        if (i==0) {
-            unsigned iso=lens_info.iso ? lens_info.iso:lens_info.iso_auto;
-            if (iso) snprintf(text,sizeof(text),"%s%d",lens_info.raw_iso ? "":"A",iso);
-            else snprintf(text,sizeof(text),"AUTO");
-        }
-        /* Automatic value (aperture in Tv, shutter in Av): Canon publishes it
-         * only while metering (half-press), so show a greyed "-". */
-        if ((i==1 && shooting_mode==SHOOTMODE_TV) || (i==2 && shooting_mode==SHOOTMODE_AV))
-            snprintf(text,sizeof(text),"-");
-        /* Canon's nominal shutter label (1/50), as in the ML menu, not the
-         * exact APEX reciprocal (1/48). */
-        if (i==2 && lens_info.raw_shutter && strcmp(text,"-") && !is_bulb_mode())
-            snprintf(text,sizeof(text),"%s",lens_format_shutter(lens_info.raw_shutter));
-        if (!text[0]) snprintf(text,sizeof(text),"--");
+        enabled|=i==XPAN_HUD_FOCUS;      /* not adjustable, but good to know */
+        xpan_hud_cell_text(i,text,sizeof(text));
         int value_width=xpan_hud_text(x,y+90,125,44,FONT_LARGE,enabled ? COLOR_WHITE:COLOR_GRAY(45),text);
-        if (XPAN_HUD_SELECTED((int)i)) xpan_hud_select_line(x,y+130,value_width,theme);
-        XPAN_HUD_HIT((int)i,x-8,y+62,144,74);
+        if (XPAN_HUD_SELECTED(i)) xpan_hud_select_line(x,y+130,value_width,theme);
+        XPAN_HUD_HIT(i,x-8,y+62,144,74);
         /* Trim10px from the separator's top; retain its previous bottom. */
         if (i) bmp_fill(COLOR_GRAY(45),x-10,y+70,1,58);
     }
     bmp_fill(COLOR_GRAY(40),10,y+135,700,1);
     xpan_hud_text(10,y+144,40,17,FONT_SMALL,theme,"DRIVE");
-    int field_width=xpan_hud_text(56,y+141,98,23,FONT_MONO_20,COLOR_WHITE,xpan_hud_drive());
+    int field_width=xpan_hud_text(56,y+141,98,23,FONT_MONO_20,COLOR_WHITE,xpan_hud_drive(XPAN_HUD_VALUE(XPAN_HUD_DRIVE,drive_mode)));
     if (XPAN_HUD_SELECTED(XPAN_HUD_DRIVE)) xpan_hud_select_line(56,y+164,field_width,theme);
     XPAN_HUD_HIT(XPAN_HUD_DRIVE,0,y+136,156,36);
     xpan_hud_text(162,y+144,40,17,FONT_SMALL,theme,"METER");
-    field_width=xpan_hud_text(208,y+141,115,23,FONT_MONO_20,COLOR_WHITE,xpan_hud_metering());
+    field_width=xpan_hud_text(208,y+141,115,23,FONT_MONO_20,COLOR_WHITE,xpan_hud_metering(XPAN_HUD_VALUE(XPAN_HUD_METER,metering_mode)));
     if (XPAN_HUD_SELECTED(XPAN_HUD_METER)) xpan_hud_select_line(208,y+164,field_width,theme);
     XPAN_HUD_HIT(XPAN_HUD_METER,156,y+136,172,36);
     xpan_hud_text(334,y+144,24,17,FONT_SMALL,theme,"FMT");
-    if (xpan_pic_quality_valid!=1) snprintf(text,sizeof(text),"WAIT");
-    else if ((pic_quality&0x60000)==0x60000)
-        snprintf(text,sizeof(text),"%s",(pic_quality>>24)==4 ? "RAW":"RAW+JPG F");
-    else snprintf(text,sizeof(text),"JPG L %s",(pic_quality>>24)==2 ? "N":"F");
+    unsigned picq=(unsigned)XPAN_HUD_VALUE(XPAN_HUD_FORMAT,pic_quality);
+    if (xpan_pic_quality_valid!=1) snprintf(text,sizeof(text),"--");
+    else if ((picq&0x60000)==0x60000)
+        snprintf(text,sizeof(text),"%s",(picq>>24)==4 ? "RAW":"RAW+JPG F");
+    else snprintf(text,sizeof(text),"JPG L %s",(picq>>24)==2 ? "N":"F");
     field_width=xpan_hud_text(364,y+141,180,23,FONT_MONO_20,COLOR_WHITE,text);
     if (XPAN_HUD_SELECTED(XPAN_HUD_FORMAT)) xpan_hud_select_line(364,y+164,field_width,theme);
     XPAN_HUD_HIT(XPAN_HUD_FORMAT,328,y+136,152,36);
@@ -717,25 +975,19 @@ static void xpan_photo_render_hud(info_elem_t *config)
     field_width=xpan_hud_text(62,y+178,415,28,FONT_MED,COLOR_WHITE,text);
     if (XPAN_HUD_SELECTED(XPAN_HUD_LUT)) xpan_hud_select_line(62,y+206,field_width,theme);
     XPAN_HUD_HIT(XPAN_HUD_LUT,0,y+172,480,XPAN_PHOTO_HUD_HEIGHT-172);
+    xpan_hud_exposure_scale(y,theme);
+    bmp_draw_to_private(NULL); bmp_draw_to_idle(0);
 #ifdef CONFIG_XPAN
-    xpan_hud_hit_valid=1;
+    for (int f=0;f<XPAN_HUD_FIELDS;f++) xpan_hud_hit_new[f].y+=f==XPAN_HUD_MODE ? screen_ty-ty:screen_y-y;
+    uint32_t old=cli();                       /* a tap sees the old set or the new one */
+    memcpy(xpan_hud_hit,xpan_hud_hit_new,sizeof(xpan_hud_hit)); xpan_hud_hit_valid=1;
+    sei(old);
 #endif
-    xpan_hud_exposure_scale(y,theme,selected);
-    bmp_draw_to_idle(0);
-    for (int b=0;b<bands;b++) xpan_hud_copy_band(1,band[b][0],band[b][1]);
-    if (moved) for (int b=0;b<old_bands;b++) xpan_hud_copy_band(1,old_band[b][0],old_band[b][1]);
-#ifdef CONFIG_XPAN
-    /* Erased only when it ends or moves (no flicker), and before the AF
-     * frame and grid so they repair what it covered. */
-    int loading_top=0,loading_bottom=0;
-    int loading=xpan_loading_photo_area(y,&loading_top,&loading_bottom);
-    if (xpan_loading_drawn.w && (!loading || xpan_loading_drawn.w!=xpan_loading_width() ||
-        xpan_loading_drawn.y!=(loading_top+loading_bottom)/2-XPAN_LOADING_H/2))
-    { xpan_loading_erase(); xpan_grid_drawn.on=0; }
-#endif
-    xpan_af_draw(y);            /* image area: drawn straight to the screen */
-    xpan_grid_draw(y);          /* after the AF erase, which can cut the lines */
-#ifdef CONFIG_XPAN
-    if (loading) xpan_loading_box(loading_top,loading_bottom,theme);   /* on top */
-#endif
+    bands=xpan_hud_rows(screen_y,screen_ty,band);
+    for (int b=0;b<bands;b++) {
+        int row=b ? XPAN_PHOTO_SPLIT_BAR:0;                /* of the strip */
+        xpan_hud_show_band(private ? xpan_layer+row*BMPPITCH:bmp_vram_idle()+band[b][0]*BMPPITCH,band[b][0],band[b][1]);
+    }
+    y=screen_y;
+    xpan_hud_draw_picture_marks(y,theme);
 }

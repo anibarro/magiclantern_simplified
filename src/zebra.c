@@ -4077,6 +4077,18 @@ BMP_LOCK (
                 #else
                 canon_gui_disable_front_buffer();
                 #endif
+                #if defined(CONFIG_EOSM) && defined(CONFIG_XPAN)
+                /* Canon has just painted its own layer on the screen, its AF
+                 * box at the 3:2 place included: wipe it, the HUD redraws. */
+                if (xpan_photo_ui_active() && !gui_menu_shown())
+                {
+                    extern void xpan_photo_af_hide(int erase);
+                    extern void xpan_photo_hud_force_redraw(void);
+                    clrscr();
+                    xpan_photo_af_hide(0);
+                    xpan_photo_hud_force_redraw();
+                }
+                #endif
             }
         }
         else

@@ -1,7 +1,9 @@
 /* XPan Live View HUD controls (see xpan-hud-controls.h).
  * The GUI handler only records events; xpan_hud_controls_step(), called from
- * ML's shoot_task (~50 ms), does the work, because Canon property changes can
- * wait for acknowledgement and must not stall the GUI task.
+ * ML's shoot_task, does the work. shoot_task looks for recorded input every
+ * 10 ms, all clicks since the last pass become one request to Canon, and the
+ * HUD shows the requested value at once (pending value, below), so turning
+ * the dial fast never queues up and never waits for the camera.
  *
  * EOS M 2.0.2 dial (key logs v36-v41): Canon tells the MPU which GUI category
  * is active (FF0D76FC). In category 0 (plain Live View) the MPU applies the
@@ -13,7 +15,9 @@
  * category 0 and decodes the dial and LEFT from the raw MPU messages instead,
  * before Canon acts on them (mpu_input). RIGHT may arrive as 0x27 only.
  * Therefore:
- *   UP / DOWN (short press): selected value up / down. DOWN also feeds ML's
+ *   UP / DOWN (short press): selected value up / down, stopping at both ends
+ *          of the range (drive, metering and mode go round). WB runs through
+ *          the presets and then Kelvin 2500-10000. DOWN also feeds ML's
  *          long-press detector (long = ML menu), which swallows a short press
  *          outside its menu; so a DOWN released within 300 ms counts here.
  *   LEFT / RIGHT: previous / next field. Canon never sees LEFT's fake
@@ -47,12 +51,14 @@
 #include "xpan-mode.h"
 #include "cropmarks.h"
 #include "xpan-hud-controls.h"
+#include "xpan-hud-values.inc"
 #include "patch.h"
 #include "crop-mode-hack.h"
 int xpan_movie_enabled(void);   /* cropmarks.c: XPan ON/OFF in movie mode */
 
+extern int expo_override_active();
 /* Provided by XPan (cropmarks.c / xpan-workflow.inc). */
-void xpan_photo_capture_format_step(int sign);
+void xpan_photo_capture_format_set(int quality);
 void xpan_native_look_step_cube(int delta);
 
 /* Left-to-right order of the HUD (the mode box sits top-left of the values). */
@@ -86,6 +92,41 @@ static volatile int dbg_wheel_raw,dbg_wheel_seen;
 static volatile int dbg_touch_raw,dbg_touch_obj,dbg_touch_hit=-9;
 int xpan_photo_hud_hit_test(int x, int y);    /* xpan-photo-hud.inc */
 int xpan_photo_touch_af(int x, int y);        /* xpan-photo-hud.inc */
+void xpan_photo_af_hide(int erase);           /* xpan-photo-hud.inc */
+void xpan_photo_af_bring_inside(void);
+int xpan_photo_af_source(void);
+void xpan_photo_hud_refresh(void);            /* flexinfo.c */
+/* Newest AF touch point, bit 31 set (y<<16 | x); older ones are skipped. */
+static volatile uint32_t af_touch;
+static int af_touch_ms;
+
+/* The value just requested from Canon. The HUD shows it at once, and more
+ * clicks continue from it while the camera is still applying it. */
+static volatile int pending_field=-1,pending_target,pending_ms;
+static int pending_from,pending_tries,half_stops,last_kelvin=5200;
+int xpan_hud_controls_value(int field, int current)
+{
+    uint32_t old=cli();
+    int v=pending_field==field ? pending_target:current;
+    sei(old);
+    return v;
+}
+int xpan_nominal_aperture_x10(int raw, int fallback)
+{
+    int f=xpan_nominal_aperture(raw);
+    return f ? f:fallback;
+}
+/* Count an input event; the step function takes the counters with IRQs off. */
+static void request_add(volatile int *counter, int n)
+{
+    uint32_t old=cli(); *counter+=n; sei(old);
+}
+/* Anything recorded for the next pass? shoot_task cuts its wait short. */
+int xpan_hud_controls_input_pending(void)
+{
+    return select_request || info_request || zoom_request || crop_toggle_request || wheel_clicks ||
+        value_request || wb_taps || (af_touch && get_ms_clock()-af_touch_ms>=60);
+}
 
 /* Touch point of a TOUCH event, LCD pixels. Method from the EOS M "slim GUI"
  * build (eosm_touch_get_xy): event->obj word 1 is a low-RAM pointer
@@ -177,7 +218,7 @@ static int key_inner(struct event *event)
     dbg_mask=mask;
     /* INFO toggles the layout, so it must also work while the HUD is hidden. */
     if (event->param==BGMT_INFO && !IS_FAKE(event) && !(mask&~32u)) {
-        info_request++; dbg_ring[slot]|=0x20000; return 0;
+        request_add(&info_request,1); dbg_ring[slot]|=0x20000; return 0;
     }
     if (event->param==BGMT_WHEEL_LEFT || event->param==BGMT_WHEEL_RIGHT) dbg_wheel_raw++;
     /* Video LUT selector (xpan-photo-hud.inc): in movie mode only a tap on
@@ -235,7 +276,7 @@ static int key_inner(struct event *event)
     static int down_ms;
     if (event->param==BGMT_PRESS_DOWN) { down_ms=get_ms_clock(); return 1; }
     if (event->param==BGMT_UNPRESS_DOWN) {
-        if (down_ms>0 && get_ms_clock()-down_ms<300) { value_request--; dbg_ring[slot]|=0x20000; }
+        if (down_ms>0 && get_ms_clock()-down_ms<300) { request_add(&value_request,-1); dbg_ring[slot]|=0x20000; }
         down_ms=0;
         return 1;
     }
@@ -244,7 +285,7 @@ static int key_inner(struct event *event)
         case BGMT_WHEEL_RIGHT: {
             /* Known direction (dial forwarded outside plain Live View). */
             int sign=event->param==BGMT_WHEEL_RIGHT ? 1:-1;
-            uint32_t old=cli(); wheel_clicks=COERCE(wheel_clicks+sign,-8,8); sei(old);
+            uint32_t old=cli(); wheel_clicks=COERCE(wheel_clicks+sign,-24,24); sei(old);
             dbg_wheel_seen++;
             break;
         }
@@ -252,22 +293,19 @@ static int key_inner(struct event *event)
         case BGMT_TOUCH_MOVE:
         case BGMT_UNTOUCH_1_FINGER: {
             /* XPan owns every Live View touch: HUD taps only select fields;
-             * picture taps (and drags) move the AF frame through XPan's own
-             * mapping, so Canon never draws its 3:2 AF box over the screen. */
+             * picture taps (and drags) move the AF box through XPan's own
+             * mapping. The step function sends the newest point to Canon. */
             static int touch_kind;                /* 0 none, 1 HUD, 2 picture */
-            static int move_ms;
             int x,y;
             if (event->param==BGMT_UNTOUCH_1_FINGER) { touch_kind=0; break; }
             if (event->param==BGMT_TOUCH_MOVE) {
-                if (touch_kind==2 && get_ms_clock()-move_ms>=100 && touch_point(event,&x,&y)) {
-                    move_ms=get_ms_clock(); xpan_photo_touch_af(x,y);
-                }
+                if (touch_kind==2 && touch_point(event,&x,&y)) af_touch=0x80000000u|(y<<16)|x;
                 break;
             }
             if (!touch_point(event,&x,&y)) { dbg_touch_hit=-9; touch_kind=0; return 1; }
             int hit=xpan_photo_hud_hit_test(x,y);
             dbg_touch_hit=hit;
-            if (hit==-1) { touch_kind=2; move_ms=get_ms_clock(); xpan_photo_touch_af(x,y); break; }
+            if (hit==-1) { touch_kind=2; af_touch=0x80000000u|(y<<16)|x; break; }
             touch_kind=1;
             if (hit<0 || !xpan_hud_controls_field_enabled(hit)) break;
             /* Touch selects only; values change with UP/DOWN. Exception: a tap
@@ -281,14 +319,14 @@ static int key_inner(struct event *event)
             break;
         }
         case BGMT_PRESS_UP:                       /* value up (also blocks */
-            value_request++; break;               /* Canon's drive dialog) */
+            request_add(&value_request,1); break;               /* Canon's drive dialog) */
         case BGMT_UNPRESS_UP:
             break;
         case BGMT_PRESS_RIGHT:                    /* next field */
-            right_press_ms=get_ms_clock(); select_request++; break;
+            right_press_ms=get_ms_clock(); request_add(&select_request,1); break;
         case BGMT_UNPRESS_RIGHT:
             /* Some RIGHT presses arrive as the release only. */
-            if (get_ms_clock()-right_press_ms>500) select_request++;
+            if (get_ms_clock()-right_press_ms>500) request_add(&select_request,1);
             right_press_ms=0;
             break;
         default:
@@ -319,19 +357,10 @@ void xpan_hud_controls_events(char *buf, int size)
 }
 void xpan_hud_controls_debug(char *buf, int size)
 {
-    snprintf(buf,size,"K%d M%x S%d/%d Z%d %x>%x U%d W%d/%d h%d",dbg_events,dbg_mask,
+    /* AF: C = Canon's own box, X = drawn by XPan, - = none */
+    snprintf(buf,size,"AF%c K%d M%x S%d/%d Z%d %x>%x U%d W%d/%d h%d","-CX"[COERCE(xpan_photo_af_source(),0,2)],dbg_events,dbg_mask,
         dbg_set_press,dbg_set_release,dbg_zoom_req,dbg_zoom_from,dbg_zoom_to,dbg_used,
         dbg_wheel_raw,dbg_wheel_seen,dbg_touch_hit);
-}
-
-/* Exposure compensation in Canon's 1/3-stop raw steps, +-3 EV on EOS M. */
-static void step_ev(int sign)
-{
-    int ae=lens_info.ae;
-    for (int k=1;k<=8;k++) {
-        int next=round_expo_comp(COERCE(ae+sign*k,-24,24));
-        if (next!=ae) { lens_set_ae(next); return; }
-    }
 }
 
 static void set_wb_mode(int mode)
@@ -339,61 +368,155 @@ static void set_wb_mode(int mode)
     prop_request_change(PROP_WB_MODE_LV,&mode,4);
     prop_request_change(PROP_WB_MODE_PH,&mode,4);
 }
-/* WB list for taps: presets, then Kelvin (last Kelvin value), wrapping. */
-static void step_wb(int sign)
-{
-    static const int presets[]={WB_AUTO,WB_SUNNY,WB_SHADE,WB_CLOUDY,WB_TUNGSTEN,WB_FLUORESCENT,WB_FLASH,WB_KELVIN};
-    int n=COUNT(presets),i=0,mode=lens_info.wb_mode;
-    while (i<n && presets[i]!=mode) i++;
-    i=(i>=n) ? 0 : (i+n+sign)%n;
-    if (presets[i]==WB_KELVIN) {
-        static int last_kelvin=5200;
-        if ((int)lens_info.kelvin>=KELVIN_MIN) last_kelvin=lens_info.kelvin;
-        lens_set_kelvin(last_kelvin);
-    } else set_wb_mode(presets[i]);
-}
+static const int wb_presets[]={WB_AUTO,WB_SUNNY,WB_SHADE,WB_CLOUDY,WB_TUNGSTEN,WB_FLUORESCENT,WB_FLASH};
+static const int drive_modes[]={DRIVE_SINGLE,DRIVE_CONTINUOUS,DRIVE_SELFTIMER_2SEC,
+    DRIVE_SELFTIMER_REMOTE,DRIVE_SELFTIMER_CONTINUOUS};
+static const int meter_modes[]={3,4,1,5};   /* evaluative, partial, spot, center */
+static const int photo_modes[]={SHOOTMODE_TV,SHOOTMODE_AV,SHOOTMODE_M};
 
-/* len 0: property.c uses Canon's own length (AF mode is 2 bytes on EOS M). */
-static void step_cycle(unsigned property,int current,const int *values,int count,int sign)
-{
-    int i=0;
-    while (i<count && values[i]!=current) i++;
-    i=(i>=count) ? 0 : (i+sign+count)%count;
-    int v=values[i];
-    prop_request_change(property,&v,0);
-}
-
-static void apply(int field,int sign)
+/* The camera's value of a field, in the units of pending_target. White
+ * balance is one number: the preset, or the Kelvin value. */
+static int field_current(int field)
 {
     switch (field) {
-        case XPAN_HUD_ISO: iso_toggle(0,sign); break;
-        case XPAN_HUD_APERTURE: aperture_toggle(0,sign); break;
-        case XPAN_HUD_SHUTTER: shutter_toggle(0,sign); break;
-        case XPAN_HUD_WB: step_wb(sign); break;
-        case XPAN_HUD_FOCUS: {
-            static const int modes[]={AF_MODE_ONE_SHOT,AF_MODE_MANUAL_FOCUS};
-            step_cycle(PROP_AF_MODE,af_mode,modes,2,sign); break;
+        case XPAN_HUD_ISO: return lens_info.raw_iso;
+        case XPAN_HUD_APERTURE: return lens_info.raw_aperture;
+        case XPAN_HUD_SHUTTER: return lens_info.raw_shutter;
+        case XPAN_HUD_EV: return lens_info.ae;
+        case XPAN_HUD_WB: return lens_info.wb_mode==WB_KELVIN ? (int)lens_info.kelvin:(int)lens_info.wb_mode;
+        case XPAN_HUD_DRIVE: return drive_mode;
+        case XPAN_HUD_METER: return metering_mode;
+        case XPAN_HUD_MODE: return shooting_mode;
+        case XPAN_HUD_FORMAT: return pic_quality;
+    }
+    return 0;
+}
+/* Where 'clicks' lead from 'base'; base itself = already at the end. */
+static int field_target(int field, int base, int clicks)
+{
+    switch (field) {
+        case XPAN_HUD_ISO: return xpan_iso_step(base,clicks,MAX_ISO);
+        case XPAN_HUD_APERTURE:
+            if (!base || lens_info.raw_aperture_min>=lens_info.raw_aperture_max) return base;
+            return xpan_ev_step(base,clicks,half_stops,lens_info.raw_aperture_min,lens_info.raw_aperture_max);
+        case XPAN_HUD_SHUTTER:   /* 30 s .. 1/4000 */
+            return base ? xpan_ev_step(base,clicks,half_stops,16,FASTEST_SHUTTER_SPEED_RAW):base;
+        case XPAN_HUD_EV: return xpan_ev_step(base,clicks,half_stops,-24,24);   /* +-3 EV on EOS M */
+        case XPAN_HUD_WB: {
+            int n=COUNT(wb_presets),i=0,k=0;
+            if (base>=1000) { i=n; k=base; }
+            else while (i<n && wb_presets[i]!=base) i++;
+            if (i==n && !k) return WB_AUTO;                    /* Custom WB and others */
+            xpan_wb_step(&i,&k,clicks,n,last_kelvin);
+            return i<n ? wb_presets[i]:k;
         }
-        case XPAN_HUD_DRIVE: {
-            static const int modes[]={DRIVE_SINGLE,DRIVE_CONTINUOUS,DRIVE_SELFTIMER_2SEC,
-                DRIVE_SELFTIMER_REMOTE,DRIVE_SELFTIMER_CONTINUOUS};
-            step_cycle(PROP_DRIVE,drive_mode,modes,COUNT(modes),sign); break;
-        }
-        case XPAN_HUD_METER: {
-            static const int modes[]={3,4,1,5};  /* evaluative, partial, spot, center */
-            step_cycle(PROP_METERING_MODE,metering_mode,modes,COUNT(modes),sign); break;
-        }
-        case XPAN_HUD_FORMAT: xpan_photo_capture_format_step(sign); break;
-        case XPAN_HUD_EV: step_ev(sign); break;
-        case XPAN_HUD_LUT: xpan_native_look_step_cube(sign); break;
-        case XPAN_HUD_MODE: {
-            static const int modes[]={SHOOTMODE_TV,SHOOTMODE_AV,SHOOTMODE_M};
-            int i=0,n=COUNT(modes);
-            while (i<n && modes[i]!=shooting_mode) i++;
-            set_shooting_mode(modes[i>=n ? n-1:(i+n+sign)%n]);
-            break;
+        case XPAN_HUD_DRIVE: return xpan_cycle(drive_modes,COUNT(drive_modes),base,clicks);
+        case XPAN_HUD_METER: return xpan_cycle(meter_modes,COUNT(meter_modes),base,clicks);
+        case XPAN_HUD_MODE: return xpan_cycle(photo_modes,COUNT(photo_modes),base,clicks);
+        case XPAN_HUD_FORMAT:    /* XPan's two formats: JPEG and RAW+JPEG */
+            if (!(clicks&1)) return base;
+            return (base&0x60000)==0x60000 ? PICQ_LARGE_FINE:PICQ_RAW_JPG_LARGE_FINE;
+    }
+    return base;
+}
+static int exposure_property(int field)
+{
+    return field==XPAN_HUD_ISO ? PROP_ISO : field==XPAN_HUD_APERTURE ? PROP_APERTURE :
+        field==XPAN_HUD_SHUTTER ? PROP_SHUTTER : field==XPAN_HUD_EV ? PROP_AE : 0;
+}
+/* ML's acknowledged setters: slower (they wait and retry), used when Canon
+ * did not take the quick request, and with ML's exposure override. */
+static int exposure_set_acknowledged(int field, int v)
+{
+    switch (field) {
+        case XPAN_HUD_ISO: return lens_set_rawiso(v);
+        case XPAN_HUD_APERTURE: return lens_set_rawaperture(v);
+        case XPAN_HUD_SHUTTER: return lens_set_rawshutter(v);
+        case XPAN_HUD_EV: return lens_set_ae(v);
+    }
+    return 0;
+}
+static void field_request(int field, int v)
+{
+    int property=exposure_property(field);
+    if (property) {
+#ifdef FEATURE_EXPO_OVERRIDE
+        extern int bv_auto;
+        if ((bv_auto || expo_override_active()) && field!=XPAN_HUD_EV) { exposure_set_acknowledged(field,v); return; }
+#endif
+        prop_request_change(property,&v,4);
+        return;
+    }
+    switch (field) {
+        case XPAN_HUD_WB: if (v>=1000) lens_set_kelvin(v); else set_wb_mode(v); break;
+        /* len 0: property.c uses Canon's own length */
+        case XPAN_HUD_DRIVE: prop_request_change(PROP_DRIVE,&v,0); break;
+        case XPAN_HUD_METER: prop_request_change(PROP_METERING_MODE,&v,0); break;
+        case XPAN_HUD_FORMAT: xpan_photo_capture_format_set(v); break;
+        case XPAN_HUD_MODE: set_shooting_mode(v); break;
+    }
+}
+static void pending_set(int field, int target)
+{
+    uint32_t old=cli();
+    pending_field=field; pending_target=target; pending_ms=get_ms_clock();
+    sei(old);
+    pending_from=field_current(field); pending_tries=0;
+}
+static void change_value(int field, int clicks)
+{
+    if (!clicks || !xpan_hud_controls_field_enabled(field)) return;
+    if (field==XPAN_HUD_LUT) {
+        for (int i=0;i<ABS(clicks) && i<8;i++) xpan_native_look_step_cube(clicks>0 ? 1:-1);
+        return;
+    }
+    if (field==XPAN_HUD_FORMAT && xpan_pic_quality_valid!=1) return;
+    int base=xpan_hud_controls_value(field,field_current(field));
+    int target=field_target(field,base,clicks);
+    if (target==base) return;
+    pending_set(field,target);
+    xpan_photo_hud_refresh();                 /* show it before asking for it */
+    field_request(field,target);
+    dbg_used++;
+}
+/* Tap on the selected WB field: next preset, then the last Kelvin value. */
+static void tap_white_balance(int taps)
+{
+    int base=xpan_hud_controls_value(XPAN_HUD_WB,field_current(XPAN_HUD_WB)),n=COUNT(wb_presets),i=0;
+    if (base>=1000) i=n; else while (i<n && wb_presets[i]!=base) i++;
+    i=(i+taps)%(n+1);
+    int target=i<n ? wb_presets[i]:COERCE(last_kelvin,XPAN_KELVIN_LO,XPAN_KELVIN_HI);
+    if (target==base) return;
+    pending_set(XPAN_HUD_WB,target); field_request(XPAN_HUD_WB,target);
+}
+/* Drop the pending value once Canon has it, or put things right if it does
+ * not take it: one try with ML's acknowledged setter (the only place that
+ * waits for Canon, a few tenths of a second), then one step of the other
+ * increments (1/2 stop custom function), then Canon's value stands. */
+static void settle_pending(int active)
+{
+    if (!active) { uint32_t old=cli(); pending_field=-1; sei(old); return; }
+    if (lens_info.job_state) return;          /* after the photo */
+    /* The increments Canon uses, from the values it has taken itself. */
+    int m=shooting_mode,tv=m==SHOOTMODE_M || m==SHOOTMODE_TV ? lens_info.raw_shutter&7:0;
+    if (tv==4) half_stops=1; else if (tv==3 || tv==5) half_stops=0;
+    if (lens_info.wb_mode==WB_KELVIN && lens_info.kelvin>=XPAN_KELVIN_LO) last_kelvin=lens_info.kelvin;
+    int field=pending_field,target=pending_target,now=get_ms_clock();
+    if (field<0) return;
+    int current=field_current(field);
+    if (current!=target) {
+        int limit=field==XPAN_HUD_MODE ? 2000 : field==XPAN_HUD_FORMAT ? 1300 : field==XPAN_HUD_WB ? 700 : 450;
+        if (now-pending_ms<limit) return;
+        if (exposure_property(field) && !pending_tries++) {
+            if (!exposure_set_acknowledged(field,target) && field!=XPAN_HUD_ISO &&
+                field_current(field)==pending_from) {   /* not moved at all: other increments? */
+                half_stops=!half_stops;
+                int other=field_target(field,current,target>current ? 1:-1);
+                if (other==target || !exposure_set_acknowledged(field,other)) half_stops=!half_stops;
+            }
         }
     }
+    uint32_t old=cli(); pending_field=-1; sei(old);
 }
 
 /* While the XPan HUD owns Live View, stop Canon's GUI from reaching the
@@ -409,9 +532,11 @@ static void keep_canon_gui_hidden(unsigned mask)
         get_yuv422_vram();
         canon_gui_disable_front_buffer();
         clrscr();
+        xpan_photo_af_hide(0); xpan_photo_hud_force_redraw();
         front_disabled_by_hud=1;
     } else if (!want && front_disabled_by_hud) {
         front_disabled_by_hud=0;
+        xpan_photo_af_hide(!gui_menu_shown());
         /* ML's own menu manages the buffer while it is open. */
         if (!gui_menu_shown() && canon_gui_front_buffer_disabled()) canon_gui_enable_front_buffer(0);
     }
@@ -429,12 +554,6 @@ static int target_value(unsigned target)
     }
     return 0;
 }
-static void step_field(int field, int sign)
-{
-    apply(field,sign);
-    msleep(field==XPAN_HUD_FORMAT || field==XPAN_HUD_MODE ? 300:80);
-}
-
 /* Key log (XPan > Debug info): the GUI task only fills this RAM ring;
  * shoot_task appends it to ML/LOGS/XPANKEYS.LOG about once a second. */
 struct key_log_entry {
@@ -514,7 +633,7 @@ static void button_hook_install(void)
             "XPan button dispatch log");
     if (!error) button_hook_state=1;
     struct key_log_entry entry=*key_log_add();
-    entry.type=8; entry.param=button_hook_state; entry.arg=error; entry.fake=0;
+    entry.type=11; entry.param=button_hook_state; entry.arg=error; entry.fake=0;
     entry.obj=0; entry.obj0=entry.obj1=entry.obj2=-1; entry.result=1;
     uint32_t old=cli();
     key_log[key_log_head%KEY_LOG_SIZE]=entry; key_log_head++;
@@ -605,14 +724,16 @@ static int mpu_status_pin(uint8_t *buf, int len)
     if (len<5 || buf[4]!=0 || (buf[3]&~7)) return 0;
     int mask=buf[3],off=5,changed=0;
     if (mask&1) off+=2;
+    /* A value XPan itself has just requested is right as it is. */
     if (mask&2) {
         if (off+6>len) return 0;
         int tv=lens_info.raw_shutter;
-        if (tv && buf[off+5]!=tv) { buf[off+5]=tv; changed=1; }
+        if (tv && buf[off+5]!=tv && buf[off+5]!=xpan_hud_controls_value(XPAN_HUD_SHUTTER,tv)) { buf[off+5]=tv; changed=1; }
         off+=6;
     }
     int av=lens_info.raw_aperture;
-    if ((mask&4) && off+5<=len && av && buf[off+4]!=av) { buf[off+4]=av; changed=1; }
+    if ((mask&4) && off+5<=len && av && buf[off+4]!=av && buf[off+4]!=xpan_hud_controls_value(XPAN_HUD_APERTURE,av))
+    { buf[off+4]=av; changed=1; }
     return changed;
 }
 static int mpu_input(uint8_t *buf, int len, int now)
@@ -633,15 +754,20 @@ static int mpu_input(uint8_t *buf, int len, int now)
     /* Only the first dial-target message after "control used": the MPU's
      * echoes of later camera-side changes (XPan's own step) are not clicks. */
     if (cls==0x01 && (id==0x05 || id==0x06) && v>=0 && recent && mpu_dial_armed) {
-        mpu_dial_armed=0;
         int cur=id==0x05 ? lens_info.raw_shutter:lens_info.raw_aperture;
-        if (!cur || v==cur) return 0;
-        wheel_clicks=COERCE(wheel_clicks+(v>cur ? 1:-1),-8,8);
-        dial_resync_id=id; dial_resync_value=cur; mpu_dial_drop_ms=now;
+        int target=xpan_hud_controls_value(id==0x05 ? XPAN_HUD_SHUTTER:XPAN_HUD_APERTURE,cur);
+        int sign=cur ? xpan_dial_sign(v,cur,target):0;
+        if (!sign) return 0;                 /* an echo: the click may still follow */
+        mpu_dial_armed=0;
+        uint32_t old=cli();
+        wheel_clicks=COERCE(wheel_clicks+sign,-24,24);
+        dial_resync_id=id; dial_resync_value=target; mpu_dial_drop_ms=now;
+        sei(old);
         return 1;
     }
     if (cls==0x09 && id==0x0c && v==1 && recent && now-mpu_sw1_ms>30) {
-        left_swallow=1; left_swallow_ms=now; select_request--;
+        left_swallow=1; left_swallow_ms=now;
+        request_add(&select_request,-1);
         return 1;
     }
     return 0;
@@ -788,7 +914,7 @@ static void key_log_flush(void)
             : e->type==6
             ? snprintf(line,sizeof(line),"%8d MPU SEND class %02x id %02x len %d data %08x %08x %08x\n",
                 (int)e->ms,(e->param>>8)&0xff,e->param&0xff,e->arg,e->obj0,e->obj1,e->obj2)
-            : e->type==8
+            : e->type==11
             ? snprintf(line,sizeof(line),"%8d BUTTON HOOK state %d error %x\n",(int)e->ms,e->param,e->arg)
             : e->type==9
             ? snprintf(line,sizeof(line),"%8d BTN id %d value %d (0x%x) field %d target %x value %d\n",
@@ -804,27 +930,38 @@ static void key_log_flush(void)
     FIO_CloseFile(f);
 }
 
-/* One value step on the selected field: UP/DOWN and the dial (+1 = UP or
- * clockwise). On WB in Kelvin it adjusts the temperature; otherwise WB steps
- * the presets. Taps always step the presets, which is how Kelvin is left. */
-static void value_step(int sign)
+/* UP/DOWN presses and dial clicks (decoded from raw MPU input, or forwarded
+ * with a direction as GUI events 2/3) on the selected field, clockwise = up.
+ * All that arrived since the last pass count as one change. The MPU's copy of
+ * its dial target is put back first. A change that comes while Canon is busy
+ * is put off for up to a second, without holding this task. */
+static void handle_values(int active)
 {
-    if (hud_field==XPAN_HUD_WB && lens_info.wb_mode==WB_KELVIN) { kelvin_toggle(0,sign); msleep(80); }
-    else step_field(hud_field,sign);
-}
-/* Dial clicks decoded from raw MPU input (mpu_input), or forwarded with a
- * known direction as GUI events 2/3: one value step each on the selected
- * field (clockwise = up). The MPU's copy of its dial target is put back
- * first, so a step on that same setting starts from the camera's value. */
-static void handle_dial(int active)
-{
+    static int waiting_since;
     dial_resync();
+    if (!active) { uint32_t old=cli(); wheel_clicks=0; value_request=0; wb_taps=0; sei(old); waiting_since=0; return; }
+    if (!wheel_clicks && !value_request && !wb_taps) { waiting_since=0; return; }
+    int now=get_ms_clock();
+    if (!waiting_since) waiting_since=now ? now:1;
+    int taking=lens_info.job_state || sensor_cleaning || ml_shutdown_requested;
+    if ((taking && now-waiting_since<1000) || ((icu_uilock&0xff) && now-waiting_since<300)) return;
+    waiting_since=0;
     uint32_t old=cli();
-    int clicks=wheel_clicks; wheel_clicks=0;
+    int clicks=wheel_clicks+value_request,taps=wb_taps;
+    wheel_clicks=0; value_request=0; wb_taps=0;
     sei(old);
-    if (!active || lens_info.job_state || !clicks) return;
-    dbg_used++;
-    for (int i=0;i<ABS(clicks) && i<8;i++) value_step(clicks>0 ? 1:-1);
+    if (taking) return;                       /* a photo is on its way: drop them */
+    if (taps) tap_white_balance(taps);
+    change_value(hud_field,clicks);
+}
+/* The newest touch point only, and not faster than Canon follows. */
+static void handle_af_touch(int active)
+{
+    if (!af_touch || (active && get_ms_clock()-af_touch_ms<60)) return;
+    uint32_t old=cli(); uint32_t t=af_touch; af_touch=0; sei(old);
+    if (!active) return;
+    af_touch_ms=get_ms_clock();
+    xpan_photo_touch_af(t&0xffff,(t>>16)&0x7fff);
 }
 
 /* Canon's INFO display modes (changed while XPan was off) must not survive
@@ -902,7 +1039,7 @@ static void xpan_zoom_step(void)
     dbg_zoom_to=lv_dispsize;
 }
 
-/* Called from ML's shoot_task loop (about every 50 ms). */
+/* Called from ML's shoot_task loop: every 50 ms, or within 10 ms of input. */
 void xpan_hud_controls_step(void)
 {
     record_ui_state();
@@ -914,6 +1051,7 @@ void xpan_hud_controls_step(void)
     if (!(mask&~32u) && (infos&1)) xpan_photo_info_toggle();
     if (!(mask&~32u)) keep_manual_mode();
     keep_clean_display(mask&~32u);
+    settle_pending(!(mask&~32u));
     if (!xpan_hud_controls_field_enabled(hud_field)) select_step(1);
     if (!mask) while (moves) { select_step(moves>0 ? 1:-1); moves+=moves>0 ? -1:1; }
     /* Movie: 1:1 crop toggle and long Q/SET. */
@@ -935,14 +1073,15 @@ void xpan_hud_controls_step(void)
     /* Held Q/SET: Canon's Q screen. menu.c ignores fake events, so this
      * reaches Canon directly. */
     if (long_set) fake_simple_button(BGMT_Q_SET);
-    old=cli(); int taps=wb_taps; wb_taps=0; sei(old);
-    if (!mask) for (int i=0;i<taps;i++) step_field(XPAN_HUD_WB,1);
     hud_watch(mask);
-    old=cli(); int values=value_request; value_request=0; sei(old);
-    if (!mask && values)
-        for (int i=0;i<ABS(values) && i<8;i++) value_step(values>0 ? 1:-1);
     hud_owns_lv=!mask;                    /* mpu_input decodes the controls */
     mpu_recv_install();
-    handle_dial(!mask);
+    handle_values(!mask);
+    handle_af_touch(!mask);
+    if (mask&16) xpan_photo_hud_refresh();    /* XPan off or movie mode: frees its buffers */
+    if (!(mask&~32u)) {
+        xpan_photo_af_bring_inside();
+        xpan_photo_hud_refresh();         /* HUD and AF box; skips identical frames */
+    }
     key_log_flush();
 }

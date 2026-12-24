@@ -106,6 +106,21 @@ static int bmp_idle_flag = 0;
 
 void bmp_draw_to_idle(int value) { bmp_idle_flag = value; }
 
+#ifdef CONFIG_EOSM
+/* XPan HUD: compose off-screen in a private buffer, so that the idle buffer
+ * keeps only what Canon draws into it (XPan reads Canon's AF box there).
+ * Only the task that asked for it is redirected; every other task keeps
+ * drawing on the screen. 'origin' is pixel (0,0) of a 960-byte pitch buffer;
+ * the caller draws inside its own rows only. NULL = back to normal. */
+static uint8_t * volatile bmp_private_origin;
+static struct task * volatile bmp_private_task;
+void bmp_draw_to_private(uint8_t *origin)
+{
+    if (origin) bmp_private_task = current_task;
+    bmp_private_origin = origin;
+}
+#endif
+
 #ifdef FEATURE_VRAM_RGBA
 struct MARV *rgb_vram_info = NULL;
 static uint8_t *bmp_vram_indexed = NULL;
@@ -138,6 +153,9 @@ uint8_t * bmp_vram(void)
     uint8_t *bmp_buf = bmp_vram_indexed + BMP_HDMI_OFFSET;
     // bmp_vram_indexed is initialised by bmp_init()
     #else
+    #ifdef CONFIG_EOSM
+    if (bmp_private_origin && bmp_private_task == current_task) return bmp_private_origin;
+    #endif
     uint8_t *bmp_buf = bmp_idle_flag ? bmp_vram_idle() : bmp_vram_real();
     #endif
 

@@ -5532,7 +5532,19 @@ shoot_task( void* unused )
         /* Keep Canon at 3:2 during XPan Live View, including while visible menus suppress redraws. */
         xpan_photo_keep_3_2_aspect();
 #endif
+#if defined(CONFIG_EOSM) && defined(CONFIG_XPAN)
+        /* XPan HUD: same rhythm, but react to a key, a dial click or a touch
+         * within 10 ms instead of at the end of the wait. */
+        extern int xpan_hud_controls_input_pending(void);
+        int err;
+        do {
+            int slice = xpan_photo_ui_active() ? MIN(delay, 10) : delay;
+            err = msg_queue_receive(shoot_task_mqueue, (struct event**)&msg, slice);
+            delay -= slice;
+        } while (err && delay > 0 && !xpan_hud_controls_input_pending());
+#else
         int err = msg_queue_receive(shoot_task_mqueue, (struct event**)&msg, delay);        
+#endif
         AcquireRecursiveLock(shoot_task_rlock, 0);
 
         priority_feature_enabled = 0;

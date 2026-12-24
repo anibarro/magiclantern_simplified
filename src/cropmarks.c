@@ -100,16 +100,19 @@ unsigned xpan_photo_wheel_state(void)
     return state[0x42] | (state[0x48]<<8) | (state[0x4d]<<16) | ((unsigned)state[0x5b]<<24);
 }
 
-static void xpan_photo_capture_format_select(void *priv, int sign);
-/* HUD wheel control: same rules as the menu item (XPan ON: JPG <-> RAW+JPG). */
-void xpan_photo_capture_format_step(int sign) { xpan_photo_capture_format_select(NULL, sign); }
-
 /* INFO in XPan Live View: 3:2 = layout on/off, 65:24 = Top/Bottom/Split. */
 void xpan_photo_info_toggle(void)
 {
     if (xpan_photo_is_panoramic()) xpan_frame_align = (xpan_frame_align + 1) % 3;
     else xpan_photo_hud_enabled = !xpan_photo_hud_enabled;
+#ifdef CONFIG_XPAN
+    /* Only XPan's own layer changes: redrawing Canon's would flash it. */
+    extern void xpan_photo_hud_force_redraw(void);
+    crop_set_dirty(2);
+    xpan_photo_hud_force_redraw();
+#else
     redraw();
+#endif
 }
 
 unsigned xpan_photo_wheel_targets(void)
@@ -244,6 +247,13 @@ static void xpan_photo_set_pic_quality(int quality)
     xpan_pic_quality_request_ms = get_ms_clock();
     xpan_pic_quality_request_pending = 1;
     xpan_pic_quality_change_failed = 0;
+}
+
+/* HUD control: one of XPan's two formats, JPEG or RAW+JPEG (Large Fine). */
+void xpan_photo_capture_format_set(int quality)
+{
+    if (is_movie_mode() || xpan_pic_quality_valid != 1 || !xpan_picq_is_known()) return;
+    if (quality == PICQ_LARGE_FINE || quality == PICQ_RAW_JPG_LARGE_FINE) xpan_photo_set_pic_quality(quality);
 }
 
 /* Give Canon time to publish a property reply before showing a failed-change warning. */
@@ -1396,7 +1406,7 @@ static void cropmark_step()
 {
 #ifdef CONFIG_EOSM
     static int last_xpan_state = -1;
-    int xpan_state = XPAN_ACTIVE * 4 + xpan_frame_align * 2 + xpan_photo_aspect_ratio() +
+    int xpan_state = XPAN_ACTIVE * 8 + xpan_frame_align * 2 + xpan_photo_aspect_ratio() +
         (lv_dispsize == 1) * 64;
     if (xpan_state != last_xpan_state)
     {

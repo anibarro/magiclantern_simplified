@@ -322,6 +322,11 @@ void clear_lv_afframe()
     if (gui_menu_shown()) return;
     if (lv_dispsize != 1) return;
     if (lv_disp_mode) return;
+#ifdef CONFIG_EOSM
+    /* XPan shows the AF box itself, at the row of its picture; at Canon's
+     * row there may be HUD text, whose white pixels this would erase. */
+    if (xpan_photo_preview_crop_enabled() || xpan_photo_ui_active()) return;
+#endif
     int xaf,yaf;
     
     get_yuv422_vram();

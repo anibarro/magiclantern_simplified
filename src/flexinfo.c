@@ -16,8 +16,8 @@
 #include <raw.h>
 #include <lvinfo.h>
 #include "xpan-mode.h"
-#if defined(CONFIG_EOSM) && defined(CONFIG_XPAN)
-#include "xpan-hud-controls.h"
+#ifdef CONFIG_EOSM
+#include "xpan-hud-controls.h"   /* field names, also without CONFIG_XPAN */
 #endif
 #endif
 
@@ -2687,6 +2687,25 @@ uint32_t info_print_config(info_elem_t *config)
 #ifdef CONFIG_EOSM
 /* Draft-based HUD shares this file's value formatting and staged bitmap lock. */
 #include "xpan-photo-hud.inc"
+#endif
+
+#ifdef CONFIG_XPAN
+uint32_t info_print_screen();
+/* Called by the HUD controls on every pass, in the same task as ML's own
+ * info display. Works with Global Draw off too: Canon's GUI is hidden while
+ * XPan owns Live View, so without the HUD there would be no display at all. */
+void xpan_photo_hud_refresh(void)
+{
+    extern int idle_globaldraw_disable;      /* powersave.c */
+    if (!xpan_photo_ui_active()) {
+        if (!xpan_photo_enabled() || is_movie_mode()) xpan_ui_memory(0);
+        return;
+    }
+    if (gui_menu_shown() || PLAY_OR_QR_MODE || !DISPLAY_IS_ON || !bmp_is_on() || LV_PAUSED ||
+        idle_globaldraw_disable) return;
+    info_print_screen();
+    xpan_photo_af_update();
+}
 #endif
 
 uint32_t info_print_screen()

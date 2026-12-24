@@ -191,6 +191,10 @@ inline uint8_t *bmp_vram_raw() {
 
 /* draw to front-end buffer (default) or to Canon's back buffer (idle) ? */
 void bmp_draw_to_idle(int value);
+#ifdef CONFIG_EOSM
+/* compose in a private 960-pitch buffer (calling task only); NULL = normal */
+void bmp_draw_to_private(uint8_t *origin);
+#endif
 
 /* copy bitmap overlay between Canon's front buffer and back buffer (idle) */
 /* 0 = copy BMP to idle */

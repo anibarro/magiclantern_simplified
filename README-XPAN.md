@@ -39,7 +39,8 @@ While XPan is ON it sets everything it needs on Canon's side by itself:
   set it.
 
 Turning XPan OFF puts your Picture Style, its sliders, ALO, HTP, colour
-space and chromatic aberration correction back. The A+ position of the mode dial cannot be changed from
+space, chromatic aberration correction and aspect ratio back, also when the
+camera was switched off in between. The A+ position of the mode dial cannot be changed from
 software, so XPan is off there.
 
 * **Aspect ratio** 65:24 or 3:2. In 65:24 the JPEG is cropped by Canon's
@@ -55,13 +56,18 @@ software, so XPan is off there.
   Blue) and with an optional rule-of-thirds grid.
 * **Controls**: LEFT/RIGHT select the previous/next HUD field; the wheel and
   UP/DOWN change its value (clockwise = up). Touch only selects fields (tapping
-  the already selected WB field steps the WB presets). With Kelvin WB, the
-  wheel and UP/DOWN change the temperature. In plain Live View the EOS M
+  the already selected WB field steps the WB presets). Values stop at both
+  ends of their range; drive, metering and mode go round. WB runs through the
+  presets and on into Kelvin (2500-10000), and back. The new value is shown at
+  once, and fast wheel turns are added up into one change. In plain Live View the EOS M
   would apply the wheel to Canon's own setting and turn LEFT into a
   half-press; XPan reads both from the camera's button controller first, so
   Canon never acts on them. Real half-presses are not affected. How this
   works, and how it was found: [README-XPAN-MPU.md](README-XPAN-MPU.md).
-  A short press of SET cycles Canon's focus magnification 1x / 5x / 10x.
+  A short press of SET cycles Canon's focus magnification 1x / 5x / 10x; the
+  FOCUS cell shows it.
+* **AF box**: Canon's own, moved with the picture. Tap or drag in the picture
+  to place it; it always stays inside the visible frame.
 * **Custom LUT**: any `.cube` file from `ML/XPAN/LUTS/` (up to 33^3), with
   strength. It is converted into Canon's native colour table, so the look is
   applied by the camera itself, to the JPEG and to Live View. While a LUT
@@ -171,6 +177,12 @@ This is `make -C platform/EOSM.202 XPAN=y CONFIG_QEMU=n` with a separate
 build directory (`platform/EOSM.202/build_xpan`). Unzip
 `build_xpan/magiclantern.zip` to the root of the card.
 
+`build_xpan.sh` first runs `build_tools/xpan_host_tests.sh` (a few seconds, no
+camera needed): halation, setting steps, AF box, the controls against a
+simulated Canon, and the HUD on a simulated screen.
+`build_tools/xpan_host_tests.sh OUT_DIR` also writes the simulated screens as
+`.ppm` images, which is a quick way to see a HUD change.
+
 Without `XPAN=y` an EOS M build keeps only the basic 65:24 framing overlay
 and HUD (Shoot > XPan); the native look, JPEG crop, grain and watermark are
 behind `CONFIG_XPAN`. Other cameras are unaffected (`CONFIG_EOSM`).
@@ -203,6 +215,9 @@ behind `CONFIG_XPAN`. Other cameras are unaffected (`CONFIG_EOSM`).
 | --- | --- |
 | `src/cropmarks.c`, `src/xpan-photo-hud.inc`, `src/xpan-mode.h` | XPan menu, framing, HUD drawing, grid, themes |
 | `src/xpan-hud-controls.c` | key / wheel / touch routing for the HUD, SET zoom, WB/Kelvin; wheel and LEFT decoded from raw MPU input ([README-XPAN-MPU.md](README-XPAN-MPU.md)) |
+| `src/xpan-hud-values.inc` | what a click does to each setting (steps, ends of the range, f-numbers) |
+| `src/xpan-af-box.inc` | lifting Canon's AF box from its back buffer, moving and erasing it |
+| `src/xpan-canon-keep.inc` | your own Canon settings, kept in the config file while XPan is ON |
 | `src/xpan-native-look.c`, `src/xpan-workflow.inc` | look menu and state machine (LUT, tone base, headroom, movie) |
 | `src/xpan-cube.c`, `src/xpan-lut.c`, `src/xpan-native-cube.c`, `src/xpan-native-table.c` | `.cube` parsing, interpolation and conversion into Canon's native colour table |
 | `src/xpan-live-native.c`, `src/xpan-live-neutral*.inc` | the same table on the Live View / movie path |
@@ -223,3 +238,18 @@ XPan > **Halation** (right below Film grain), SET: ON/OFF, PLAY: **Strength** 1-
 ## Video LUT selector (2026-11-13, not camera-tested on the EOS M)
 
 As on the M50: in movie mode with XPan ON, Custom LUT on and two or more LUTs, a "<  NAME  >" box sits above Canon's setting bar (y 366-412, centred, sized to the name in the large font). A tap on its left third picks the previous LUT, anywhere else on it the next one, also while recording; the LUT then loads as from the photo HUD (`xpan_native_look_step_cube`). Only a tap on the box (and its move/release) is XPan's; every other touch stays Canon's. Hidden under the "Loading..." box, in menus and dialogs. Whether a LUT change while recording shows a short glitch in the clip is not tested yet.
+
+## Controls, AF box and HUD rework (2026-12-24, not camera-tested on the EOS M)
+
+* **AF box.** While the HUD owns Live View, Canon's GUI is kept off the screen, but Canon should go on drawing into its back buffer (ML's upside-down display mode relies on the same). XPan copies the pixels of Canon's AF box from there, so shape and focus colour are Canon's, and shows them shifted by as many rows as the 65:24 picture. The HUD no longer uses that buffer for its own drawing; it has a 209 KB strip, taken only when Canon's general memory pool keeps more than 1 MB free. If Canon's box is not found, XPan draws one from `PROP_LV_AFFRAME`, as before. *Debug info* shows which one is on the screen at the start of its right-hand line: `AFC` Canon's, `AFX` drawn by XPan, `AF-` none.
+* **Controls.** Input is looked at every 10 ms instead of every 50 ms, a change is one asynchronous request to Canon, and the HUD shows the requested value until Canon confirms it. If Canon refuses, ML's slower acknowledged setter is tried once, and then the HUD shows the camera's value again. No control waits for a busy camera any more (up to 64 s before). Changing the shooting mode still takes about 1.5 s.
+* **Your Canon settings** (`xpan.canon.*` in the config file) used to be kept in RAM only: after a power cycle with XPan ON, switching it OFF left you with XPan's settings.
+* **Display.** The HUD also shows with ML's Global Draw OFF. f-numbers, 30", 15" and 1/3 EV are written as Canon does. ML's AF frame auto-hide no longer erases white HUD pixels, and Canon's box no longer flashes at its 3:2 place after a redraw.
+
+To check on the camera, with *Debug info* ON:
+
+1. The line starts with `AFC` in Live View, in Top, Bottom and Split, and the box sits on what the camera focuses on (use a small object near a corner).
+2. Half-press: the box turns green when focus is confirmed. Tap and drag in the picture: it follows. Open and close the ML menu and Canon's Q screen: `AFC` is back within about 2 s.
+3. Face+tracking and multi-point AF: Canon's boxes are on the faces / points.
+4. Turn the wheel fast on SHUTTER and ISO: the number follows, and the photo has that value. Both ends stop.
+5. XPan ON, switch the camera off and on, XPan OFF: Picture Style, ALO, HTP and aspect ratio are your own.

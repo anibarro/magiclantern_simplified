@@ -2319,9 +2319,10 @@ void SW2(int v, int wait)
 static int lens_wait_ready_for_exposure(void)
 {
 #ifdef CONFIG_EOSM
-    if (gui_menu_shown() && !is_movie_mode())
+    extern int xpan_photo_ui_active(void);
+    if ((gui_menu_shown() || xpan_photo_ui_active()) && !is_movie_mode())
     {
-        /* An Expo edit is not a capture: ML's dialog may hold the ICU UI lock
+        /* An Expo edit (ML's menu or the XPan HUD) is not a capture: ML's dialog may hold the ICU UI lock
          * or report no burst slots. Never wait64 seconds for those capture-only
          * conditions from a menu callback. Busy/review/half-press means no edit. */
         return !ml_shutdown_requested && !sensor_cleaning && !PLAY_OR_QR_MODE &&
