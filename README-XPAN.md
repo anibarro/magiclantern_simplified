@@ -249,19 +249,19 @@ Before, the LUT was the last thing loaded: a fixed 3.5 s wait, the list of LUT f
 * Now the list, the LUT and the tone bases are read as soon as XPan's worker runs. The steps that touch Canon's settings or code wait until Live View runs and at least 1 s has passed (3.5 s without Live View). Watermark, font, grain and halation follow the LUT; "Loading..." stays until they are done.
 * `src/xpan-cube.c` reads plain lines straight from the buffer: 24 instead of 126 million instructions for `CIN1EV.cube` (ARM build in an emulator), the same values. Files are read in 64 KB blocks.
 * In movie mode the tone base files were looked up on the card 10 times per second; now only after a change.
-* Measured on the camera (2026-12-24, times since the start of the clock): worker 2.8 s, LUT file 2.9 s, tone bases 4.2 s, LUT ready 4.2 s, grain and logo 5.5 s. The worker now starts 1 s earlier still.
+* Measured on the camera (2026-12-24, times since the start of the clock): LUT ready 2.8 s, grain and logo 4.2 s (4.2 s and 5.5 s before the worker started 1 s earlier).
 * The times of each step are in `ML/LOGS/XPANBOOT.LOG` ("XPan start").
 * Test: `build_tools/xpan_cube_test.c` (the shipped LUTs and 60000 odd files, both ways of reading).
 
-## Shutter button dead after power-on with an EF-M zoom (2026-12-24, not solved)
+## No photo after power-on with an EF-M zoom (2026-12-24, not solved)
 
-Reported with the EF-M 15-45: switched on with the lens extended, the shutter button does nothing; switched on collapsed and then extended, it works. This is Magic Lantern's old EOS M "shutter bug" (forum topic 21728; EF-M zooms, not the 22 mm). It also happens with an autoexec.bin that only starts Canon's firmware, so it is a race between Canon's start-up and the lens start in the MPU (the processor for lens and buttons), not an XPan or ML setting.
+Reported with the EF-M 15-45: switched on with the lens extended, a **full press takes no photo**; the half-press works (the camera focuses). Switched on collapsed and then extended, it works. This is Magic Lantern's old EOS M "shutter bug" (forum topic 21728; EF-M zooms, not the 22 mm). The forum sees it with an autoexec.bin that only starts Canon's firmware too, so it is probably not an XPan or ML setting.
 
-* Tried: holding the first Live View lens request (message 52 on this camera, 53 in the forum's test) for 300 ms. The log shows that it was held, but the button was still dead. Removed.
-* The log of a dead start: the MPU sends no half-press (`06 26`, `09 18`, `09 06`, `05 00`), while other buttons arrive. The start-up messages are the same as in a good start; later, Canon's `09 24` status has bit `0x40` set, which the good start did not have (meaning unknown).
-* *Shutter button test* (XPan menu, last line): with the button dead, press SET and keep half-pressing the button. It tries ways to wake it, 3 s each: messages that Canon itself sends at start-up, then playback and back. It stops at the first half-press. If nothing works it restarts the camera (`PROP_REBOOT`, allowed only for this), because a quick off/on is reported to clear the bug. Each step is saved in `ML/LOGS/XPANBOOT.LOG` at once; "half-presses" in the next start's section tells whether the restart helped.
-* First run of the test (2026-12-24): no result on the card, as it was only saved at the end. Its focus step and Live View restart could not work: XPan's list of allowed settings (`property.c`) blocks them. Both are gone.
-* `src/xpan-boot-mpu.c` always writes the first messages after power-on to that file, until it has 300 KB.
+* Tried: holding the first Live View lens request (message 52 on this camera, 53 in the forum's test) for 300 ms. The log shows that it was held, but it did not help. Removed.
+* The first logs and tests looked for a missing half-press, by mistake. Their results ("button dead", "BUTTON WORKS" with the lens data request) say nothing about the full press.
+* Custom Function 7, "Release shutter w/o lens", is a workaround reported on the forum. The camera's `PROP_CFN` message (`02 04 08 00 01 00 00 02 00 01 00`) seems to have it on already.
+* `src/xpan-boot-mpu.c` writes to `ML/LOGS/XPANBOOT.LOG` (until it has 300 KB): the first messages after power-on, and the messages around the first shutter presses ("--- shutter presses"). `05 01`, `05 02`, `05 0e` are the MPU's release events.
+* *Shutter button test* (XPan menu, last line): press SET, then keep pressing the shutter fully. Step 1 does nothing, step 2 lets the camera take a photo by itself (`Release`, as ML's intervalometer does), then come messages that Canon itself sends at start-up, and playback and back. It stops at the first photo taken with the button. If nothing works it restarts the camera (`PROP_REBOOT`, allowed only for this).
 
 ## Controls, AF box and HUD rework (2026-12-24, the user reports it works well on the EOS M)
 

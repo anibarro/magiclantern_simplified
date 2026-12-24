@@ -791,8 +791,8 @@ static struct menu_entry xpan_photo_menu[] = {
             {
                 .name = "Shutter button test",
                 .select = xpan_shutter_test,
-                .help  = "If the shutter button is dead after power-on: SET, then keep half-pressing it.",
-                .help2 = "Half a minute, then the camera may restart by itself. Saved in ML/LOGS/XPANBOOT.LOG.",
+                .help  = "If a full press takes no photo: SET, then keep pressing the shutter fully.",
+                .help2 = "About a minute, then the camera may restart by itself. Saved in ML/LOGS/XPANBOOT.LOG.",
             },
             #endif
             MENU_EOL
