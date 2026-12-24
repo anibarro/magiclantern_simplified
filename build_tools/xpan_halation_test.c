@@ -9,8 +9,8 @@
  *       the camera's phases on a raw dump (words U Y0 V Y1, U/V signed),
  *       for comparing with build_tools/xpan_halation_proto.py.
  *
- * The phases run in the camera's order, rows split in two halves as the two
- * stage workers split them (on a multiple of 32 rows). */
+ * Every run also goes through ref_*: the first, camera-tested version of the
+ * pixel code, one word at a time. The result must be the same, bit for bit. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,25 +19,104 @@
 #define MIN(a,b) ((a)<(b) ? (a):(b))
 #include "../src/xpan-halation.inc"
 
+/* --- the reference: do not optimize --- */
+static void ref_hal_acc_row(const struct hal_job *j, const uint32_t *src, unsigned y)
+{
+    const uint8_t *k=j->t->key8;
+    uint16_t *a=j->acc+(y/HAL_CELL)*HAL_STRIDE;
+    for (unsigned cx=0;cx<j->mw;cx++) {
+        const uint32_t *s=src+cx*8u;
+        unsigned sum=0;
+        for (unsigned i=0;i<8;i++) { uint32_t w=s[i]; sum+=k[(w>>8)&255]+k[w>>24]; }
+        a[cx]=(uint16_t)(a[cx]+sum);
+    }
+}
+static void ref_hal_row_prep(const struct hal_job *j, unsigned y, uint16_t *ri, uint16_t *rt)
+{
+    const uint8_t *im=(const uint8_t *)j->acc, *tm=(const uint8_t *)j->tail;
+    unsigned c0,c1,f;
+    hal_pos((int)(2*y+1)*8-128,j->mh,&c0,&c1,&f);
+    for (unsigned x=0;x<j->mw;x++) ri[x]=(uint16_t)(im[c0*HAL_STRIDE+x]*(256u-f)+im[c1*HAL_STRIDE+x]*f);
+    hal_pos((int)(2*y+1)*4-128,j->th,&c0,&c1,&f);
+    for (unsigned x=0;x<j->tw;x++) rt[x]=(uint16_t)(tm[c0*HAL_TSTRIDE+x]*(256u-f)+tm[c1*HAL_TSTRIDE+x]*f);
+}
+static inline int ref_hal_clamp8(int v) { return v<0 ? 0 : v>255 ? 255 : v; }
+/* Phase 5: one row, src -> dst (may not overlap). Returns words changed. */
+static unsigned ref_hal_row(const struct hal_job *j, uint32_t *dst, const uint32_t *src, const uint16_t *ri, const uint16_t *rt)
+{
+    const struct hal_tables *t=j->t;
+    const int ai0=j->ai[0],ai1=j->ai[1],ai2=j->ai[2],at0=j->at[0],at1=j->at[1],at2=j->at[2];
+    unsigned changed=0;
+    for (unsigned i=0;i<j->width/2;i++) {
+        uint32_t w=src[i];
+        unsigned c0,c1,f;
+        hal_pos((int)(32*i)-112,j->mw,&c0,&c1,&f);
+        unsigned ci=(ri[c0]*(256u-f)+ri[c1]*f)>>12;
+        hal_pos((int)(16*i)-120,j->tw,&c0,&c1,&f);
+        unsigned ct=(rt[c0]*(256u-f)+rt[c1]*f)>>12;
+        if (!ci && !ct) { dst[i]=w; continue; }
+        int gi=t->dec[ci], gt=t->dec[ct];
+        int u=(int8_t)(w&255u), v=(int8_t)((w>>16)&255u);
+        int yv[2]={(int)((w>>8)&255u),(int)(w>>24)};
+        int dr_ru=(91881*v+32768)>>16, dg_uv=(22554*u+46802*v+32768)>>16, db_bu=(116130*u+32768)>>16;
+        int sr=0,sg=0,sb=0,dy[2]={0,0};
+        for (int p=0;p<2;p++) {
+            int y=yv[p], k=t->key16[y];
+            int ei=gi>k ? gi-k : 0, et=gt>k ? gt-k : 0;
+            if (!ei && !et) continue;
+            int gr=(ei*ai0+et*at0)>>12, gg=(ei*ai1+et*at1)>>12, gb=(ei*ai2+et*at2)>>12;
+            gr=MIN(gr,65535); gg=MIN(gg,65535); gb=MIN(gb,65535);
+            int r=ref_hal_clamp8(y+dr_ru), g=ref_hal_clamp8(y-dg_uv), b=ref_hal_clamp8(y+db_bu);
+            uint32_t L;
+            L=t->lin[r]; L+=((65535u-L)*(uint32_t)gr)>>16; int r2=t->inv[L>>4];
+            L=t->lin[g]; L+=((65535u-L)*(uint32_t)gg)>>16; int g2=t->inv[L>>4];
+            L=t->lin[b]; L+=((65535u-L)*(uint32_t)gb)>>16; int b2=t->inv[L>>4];
+            int er=r2-r, eg=g2-g, eb=b2-b;
+            dy[p]=(19595*er+38470*eg+7471*eb+32768)>>16;
+            sr+=er; sg+=eg; sb+=eb;
+        }
+        if (!sr && !sg && !sb && !dy[0] && !dy[1]) { dst[i]=w; continue; }
+        int y0=ref_hal_clamp8(yv[0]+dy[0]), y1=ref_hal_clamp8(yv[1]+dy[1]);
+        int du=(-11059*sr-21709*sg+32768*sb+65536)>>17, dv=(32768*sr-27439*sg-5329*sb+65536)>>17;
+        int u2=u+du, v2=v+dv;
+        u2=u2<-128 ? -128 : u2>127 ? 127 : u2;
+        v2=v2<-128 ? -128 : v2>127 ? 127 : v2;
+        dst[i]=((uint32_t)(uint8_t)u2)|((uint32_t)y0<<8)|((uint32_t)(uint8_t)v2<<16)|((uint32_t)y1<<24);
+        changed++;
+    }
+    return changed;
+}
+static void ref_run(struct hal_job *j, uint32_t *img, unsigned width, unsigned rows)
+{
+    static uint16_t ri[HAL_MW+1], rt[HAL_TW+1];
+    const unsigned pitch=width/2;
+    hal_job_size(j,width,rows);
+    memset(j->t->hist,0,sizeof(j->t->hist));
+    for (unsigned y=0;y<rows;y+=8) for (unsigned i=0;i<pitch;i++) { uint32_t w=img[y*pitch+i]; j->t->hist[0][(w>>8)&255]++; j->t->hist[0][w>>24]++; }
+    hal_set_white(j);
+    memset(j->acc,0,HAL_STRIDE*j->mh*2u);
+    for (unsigned y=0;y<rows;y++) ref_hal_acc_row(j,img+y*pitch,y);
+    hal_blur(j);
+    for (unsigned y=0;y<rows;y++) { ref_hal_row_prep(j,y,ri,rt); ref_hal_row(j,img+y*pitch,img+y*pitch,ri,rt); }
+}
+
+static int differences;
 static unsigned run(uint32_t *img, uint32_t *out, unsigned width, unsigned rows, int pct, unsigned *white)
 {
     static struct hal_tables t;
-    static uint16_t acc[HAL_STRIDE*HAL_MH], tail[HAL_TSTRIDE*HAL_TH], ri[HAL_MW+1], rt[HAL_TW+1];
-    struct hal_job j={0};
-    j.acc=acc; j.tail=tail; j.t=&t;
+    static uint32_t acc[HAL_STRIDE*HAL_MH/2], tail[HAL_TSTRIDE*HAL_TH/2];
+    static struct hal_rows r;
+    static struct hal_job j;
+    j.acc=(uint16_t *)acc; j.tail=(uint16_t *)tail; j.t=&t;
     hal_tables_init(&t);
     hal_set_strength(&j,pct);
     if (!hal_fits(width,rows)) { fprintf(stderr,"size does not fit\n"); exit(2); }
-    hal_job_size(&j,width,rows);
-    unsigned half=(rows/2)&~31u, pitch=width/2;
-    memset(t.hist,0,sizeof(t.hist));
-    for (unsigned y=0;y<rows;y+=8) hal_hist_row(t.hist[y>=half],img+y*pitch,width);
-    hal_set_white(&j);
-    memset(acc,0,sizeof(acc));
-    for (unsigned y=0;y<rows;y++) hal_acc_row(&j,img+y*pitch,y);
-    hal_blur(&j);
-    unsigned changed=0;
-    for (unsigned y=0;y<rows;y++) { hal_row_prep(&j,y,ri,rt); changed+=hal_row(&j,out+y*pitch,img+y*pitch,ri,rt); }
+    size_t bytes=(size_t)width*rows*2;
+    uint32_t *ref=malloc(bytes); memcpy(ref,img,bytes); ref_run(&j,ref,width,rows);
+    memcpy(out,img,bytes);
+    unsigned changed=hal_run(&j,out,width,rows,&r);
+    if (memcmp(ref,out,bytes)) { printf("FAIL: %u x %u, strength %d: not the reference's result\n",width,rows,pct); differences++; }
+    free(ref);
     *white=j.white;
     return changed;
 }
@@ -48,6 +127,41 @@ static void rgb_of(uint32_t w, int p, int *r, int *g, int *b)
     int u=(int8_t)(w&255), v=(int8_t)((w>>16)&255), y=p ? (int)(w>>24) : (int)((w>>8)&255);
     *r=y+(int)lround(1.402*v); *g=y-(int)lround(0.344136*u+0.714136*v); *b=y+(int)lround(1.772*u);
 }
+
+static int rnd(unsigned n) { static unsigned seed=1; seed=seed*1103515245u+12345u; return (int)((seed>>12)%n); }
+
+/* Lamps, lit windows, skies, noise, colours: each run() compares. */
+static unsigned against_reference(uint32_t *img, uint32_t *out, const unsigned size[][2], unsigned sizes, unsigned count)
+{
+    unsigned images=0, white;
+    for (unsigned k=0;k<count;k++) {
+        unsigned w=size[k%sizes][0], h=size[k%sizes][1], p=w/2; int kind=k%4, noise=1+rnd(12), base=rnd(120), pct=k<2 ? 100:1+rnd(100);
+        for (unsigned y=0;y<h;y++) for (unsigned x=0;x<p;x++) {
+            int l=kind==0 ? base : kind==1 ? (int)(255-300u*y/h) : kind==2 ? rnd(256) : (int)((x*2+y)/8%256);
+            int n0=rnd(noise), n1=rnd(noise);
+            #define C8(v) ((v)<0 ? 0 : (v)>255 ? 255 : (v))
+            img[y*p+x]=word(C8(l+n0),C8(l+n1),rnd(kind==3 ? 256:16)-(kind==3 ? 128:8),rnd(kind==3 ? 256:30)-(kind==3 ? 128:10));
+        }
+        for (int s=0;s<25;s++) {                    /* highlights, white to coloured */
+            int cx=rnd(p), cy=rnd(h), rad=1+rnd(s<20 ? 12:90), yy=200+rnd(56), uu=rnd(60)-30, vv=rnd(60)-30;
+            for (int y=cy-rad;y<=cy+rad;y++) for (int x=cx-rad;x<=cx+rad;x++)
+                if (x>=0 && y>=0 && x<(int)p && y<(int)h && (x-cx)*(x-cx)+(y-cy)*(y-cy)<=rad*rad) img[y*p+x]=word(yy,yy,uu,vv);
+        }
+        run(img,out,w,h,pct,&white); images++;
+    }
+    return images;
+}
+#ifdef __arm__
+/* The camera's compiler and assembly, run by xpan_halation_arm_test.py:
+ * 0 = every image equals the reference. */
+int arm_main(void)
+{
+    static uint32_t img[5184/2*131], out[5184/2*131];
+    static const unsigned size[][2]={{5184,131},{1040,333},{64,16},{80,17}};
+    if (against_reference(img,out,size,4,24)!=24) return -1;
+    return differences;
+}
+#endif
 
 static int selftest(void)
 {
@@ -86,6 +200,10 @@ static int selftest(void)
     if (out[3000*P+500/2]!=img[3000*P+500/2]) { printf("FAIL: far pixel changed\n"); fails++; }
     else printf("ok: far pixel unchanged\n");
     if (white!=222) { printf("FAIL: white %u, expected 222 (lamp)\n",white); fails++; }
+    /* 3. against the reference */
+    static const unsigned size[][2]={{5184,1920},{1040,333},{64,16},{80,17},{5184,3456}};
+    const unsigned images=against_reference(img,out,size,5,20);
+    if (differences) fails++; else printf("ok: same result as the reference, bit for bit (%u images)\n",images+2);
     free(img); free(out);
     printf(fails ? "HALATION TEST FAILED\n" : "HALATION TEST OK\n");
     return fails ? 1 : 0;

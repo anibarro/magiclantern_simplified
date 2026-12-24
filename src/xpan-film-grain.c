@@ -110,11 +110,11 @@ static int idle(void)
 /* ---------------------------------------------------------------------------
  * Halation (README-XPAN.md "Halation"): a red-orange glow around strong
  * highlights, as on film without an anti-halation layer. The pixel code is
- * src/xpan-halation.inc, the same as the M50's (host test
- * build_tools/xpan_halation_test.c). Here it runs in Canon's capture hook on
+ * src/xpan-halation.inc: the M50's look, bit for bit, in faster loops (host
+ * test build_tools/xpan_halation_test.c). Here it runs in Canon's capture hook on
  * the finished YUV image (the same descriptor checks as the Film grain),
  * before the grain and the watermark, only on the rows the JPEG keeps
- * (65:24: the 1920-row crop). One task, in place, uncached as film_apply.
+ * (65:24: the 1920-row crop). One task, in place, uncached.
  * Buffers (heap, about 284 KB) only while Halation is ON.
  * --------------------------------------------------------------------------- */
 #include "math.h"
@@ -122,7 +122,6 @@ static int idle(void)
 static CONFIG_INT("xpan.film.halation",halation_on,0);
 static CONFIG_INT("xpan.film.halation.strength",halation_strength,50);
 int xpan_halation_enabled(void) { return halation_on && halation_strength>0; }
-struct hal_rows { uint16_t ri[HAL_MW+8], rt[HAL_TW+8]; };
 static struct hal_job hal_job;
 static void *hal_raw[3];
 static struct hal_rows *hal_rows;
@@ -160,19 +159,7 @@ static void hal_poll(void)
 static void hal_apply(unsigned address,unsigned top,unsigned rows)
 {
     const unsigned pitch=WIDTH/2u;
-    uint32_t *img=(uint32_t *)address+top*pitch;
-    hal_job_size(&hal_job,WIDTH,rows);
-    memset(hal_job.t->hist,0,sizeof(hal_job.t->hist));
-    for (unsigned y=0;y<rows;y+=8) hal_hist_row(hal_job.t->hist[0],img+y*pitch,WIDTH);
-    hal_set_white(&hal_job);
-    memset(hal_job.acc,0,HAL_STRIDE*hal_job.mh*2u);
-    for (unsigned y=0;y<rows;y++) hal_acc_row(&hal_job,img+y*pitch,y);
-    hal_blur(&hal_job);
-    unsigned changed=0;
-    for (unsigned y=0;y<rows;y++) {
-        hal_row_prep(&hal_job,y,hal_rows->ri,hal_rows->rt);
-        changed+=hal_row(&hal_job,img+y*pitch,img+y*pitch,hal_rows->ri,hal_rows->rt);   /* in place: each word read before it is written */
-    }
+    unsigned changed=hal_run(&hal_job,(uint32_t *)address+top*pitch,WIDTH,rows,hal_rows);
     hal_white=hal_job.white; hal_permille=changed*1000u/MAX(pitch*rows,1u);
 }
 static void hal_capture_hook(uint32_t *regs,uint32_t pc)

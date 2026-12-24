@@ -12,8 +12,15 @@ C="gcc -std=gnu99 -O1 -g -Wall -Wextra -Wno-unused-parameter -Wno-unused-functio
   echo '#define DRIVE_SELFTIMER_2SEC 0x11'; echo '#define DRIVE_CONTINUOUS 1'; } > "$T/xpan_sim_defs.inc"
 # Halation pixel code (src/xpan-halation.inc)
 halation() {
-  gcc -std=gnu99 -O2 -Wall -Werror -o "$T/halation" build_tools/xpan_halation_test.c -lm
+  gcc -std=gnu99 -O2 -fno-strict-aliasing -Wall -Werror -o "$T/halation" build_tools/xpan_halation_test.c -lm
   "$T/halation" selftest
+}
+# The same as the camera compiles it (ARM assembly), in an emulator
+halation_arm() {
+  command -v arm-none-eabi-gcc >/dev/null || { echo "skipped: ARM halation test (no arm-none-eabi-gcc)"; return 0; }
+  arm-none-eabi-gcc -std=gnu99 -Os -march=armv5te -marm -mfloat-abi=soft -fno-strict-aliasing -fomit-frame-pointer \
+    -Wall -Werror -static --specs=nosys.specs -Wl,--no-warnings -Wl,-Ttext=0x10000 -o "$T/halation.elf" build_tools/xpan_halation_test.c -lm
+  python3 -I build_tools/xpan_halation_arm_test.py "$T/halation.elf"
 }
 # Setting steps, AF box, kept Canon settings
 ui() {
@@ -48,10 +55,12 @@ halation > "$T/1.log" 2>&1 & A=$!
 ui       > "$T/2.log" 2>&1 & B=$!
 controls > "$T/3.log" 2>&1 & D=$!
 hud "$@" > "$T/4.log" 2>&1 & E=$!
+halation_arm > "$T/5.log" 2>&1 & F=$!
 RC=0
 wait $A || RC=1
 wait $B || RC=1
 wait $D || RC=1
 wait $E || RC=1
-cat "$T"/[1-4].log
+wait $F || RC=1
+cat "$T"/[1-5].log
 exit $RC

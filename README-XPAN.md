@@ -226,20 +226,22 @@ behind `CONFIG_XPAN`. Other cameras are unaffected (`CONFIG_EOSM`).
 | `src/xpan-film-grain.c` | film grain through Canon's grain engine, watermark blend |
 | `src/property.c`, `src/propvalues.c`, `src/shoot.c`, `src/gui-common.c`, `src/tweaks.c`, `src/zebra.c`, ... | small hooks: property allow-list, key routing, display filter, 1:1 movie crop |
 
-## Halation (2026-11-13, not camera-tested on the EOS M)
+## Halation (2026-11-13, works on the EOS M; faster loops 2026-12-24)
 
 XPan > **Halation** (right below Film grain), SET: ON/OFF, PLAY: **Strength** 1-100 % (default 50; 70 % = the prototype's strength 1.0). A red-orange glow around strong highlights, as on film without an anti-halation layer; the highlight itself stays white, nothing under the threshold changes. Saved JPEG only, with XPan on, in photo mode.
 
-* Same pixel code as the M50 (`src/xpan-halation.inc`, camera-tested there); `build_tools/xpan_halation_test.c` runs it on the host at every build (`build_xpan.sh`), `build_tools/xpan_halation_proto.py` is the offline prototype.
+* Same result as the M50's pixel code (camera-tested there), in faster loops (`src/xpan-halation.inc`); `build_tools/xpan_halation_test.c` runs it on the host at every build (`build_xpan.sh`), `build_tools/xpan_halation_proto.py` is the offline prototype.
 * EOS M: in Canon's capture hook on the finished YUV image, the same descriptor checks as the Film grain, before the grain and the watermark (both go over the glow), only on the rows the JPEG keeps (65:24: the 1920-row crop). One task, in place on the uncached buffer, like `film_apply`: histogram of every 8th row -> white, 1/16 key map, blur, then the glow.
 * Memory: heap only while Halation is ON (about 280 KB in three blocks).
-* The menu help shows the last photo's time, white and share of pixels changed. The time per photo on the EOS M is not measured yet.
+* The menu help shows the last photo's time, white and share of pixels changed. The user reports several seconds per photo with the first version.
+* Speed (2026-12-24, camera time not measured yet): the output is unchanged, bit for bit. The image sits in uncached memory, so it is read and written 8 words at a time instead of one; parts without glow are not read a second time; cells without a highlight are rejected with one test; the glow itself uses stepped positions, fewer table lookups and the ARM's one-cycle multiplies. In an ARM emulator with an estimated memory cost, on three made-up 65:24 scenes, the work drops to about 1/2.7 (night, many lamps), 1/3.9 (landscape, few highlights) and 1/1.9 (a third of the image glowing). To compare on the camera: same scene, same settings, old and new build, the time in the Halation menu help.
+* Tests: `xpan_halation_test.c` keeps the first version as the reference and compares every word; `build_tools/xpan_halation_arm_test.py` does the same with the camera's compiler flags and assembly in an emulator (skipped without the Python package `unicorn`).
 
 ## Video LUT selector (2026-11-13, not camera-tested on the EOS M)
 
 As on the M50: in movie mode with XPan ON, Custom LUT on and two or more LUTs, a "<  NAME  >" box sits above Canon's setting bar (y 366-412, centred, sized to the name in the large font). A tap on its left third picks the previous LUT, anywhere else on it the next one, also while recording; the LUT then loads as from the photo HUD (`xpan_native_look_step_cube`). Only a tap on the box (and its move/release) is XPan's; every other touch stays Canon's. Hidden under the "Loading..." box, in menus and dialogs. Whether a LUT change while recording shows a short glitch in the clip is not tested yet.
 
-## Controls, AF box and HUD rework (2026-12-24, not camera-tested on the EOS M)
+## Controls, AF box and HUD rework (2026-12-24, the user reports it works well on the EOS M)
 
 * **AF box.** While the HUD owns Live View, Canon's GUI is kept off the screen, but Canon should go on drawing into its back buffer (ML's upside-down display mode relies on the same). XPan copies the pixels of Canon's AF box from there, so shape and focus colour are Canon's, and shows them shifted by as many rows as the 65:24 picture. The HUD no longer uses that buffer for its own drawing; it has a 209 KB strip, taken only when Canon's general memory pool keeps more than 1 MB free. If Canon's box is not found, XPan draws one from `PROP_LV_AFFRAME`, as before. *Debug info* shows which one is on the screen at the start of its right-hand line: `AFC` Canon's, `AFX` drawn by XPan, `AF-` none.
 * **Controls.** Input is looked at every 10 ms instead of every 50 ms, a change is one asynchronous request to Canon, and the HUD shows the requested value until Canon confirms it. If Canon refuses, ML's slower acknowledged setter is tried once, and then the HUD shows the camera's value again. No control waits for a busy camera any more (up to 64 s before). Changing the shooting mode still takes about 1.5 s.
