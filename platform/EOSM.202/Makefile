@@ -30,6 +30,7 @@ endif
 # Everything runs from existing Canon/ML tasks: no extra task is created and
 # no image buffer is allocated at boot.
 ML_SRC_EXTRA_OBJS += $(addprefix $(BUILD_DIR)/, \
+    xpan-boot-mpu.o \
     xpan-hud-controls.o \
     xpan-native-look.o \
     xpan-native-table.o \

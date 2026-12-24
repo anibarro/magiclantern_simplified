@@ -27,6 +27,11 @@ ui() {
   $C -Werror -o "$T/ui" build_tools/xpan_ui_test.c
   "$T/ui"
 }
+# Start-up messages to the MPU that wait for the lens
+boot() {
+  $C -Werror -o "$T/boot" build_tools/xpan_boot_test.c
+  "$T/boot"
+}
 # HUD controls against a simulated Canon
 controls() {
   { sed -n '/^static volatile int pending_field/,/^}/p; /^static void set_wb_mode/,/^\/\* While the XPan HUD owns/p' src/xpan-hud-controls.c | sed '$d'
@@ -56,11 +61,13 @@ ui       > "$T/2.log" 2>&1 & B=$!
 controls > "$T/3.log" 2>&1 & D=$!
 hud "$@" > "$T/4.log" 2>&1 & E=$!
 halation_arm > "$T/5.log" 2>&1 & F=$!
+boot     > "$T/6.log" 2>&1 & G=$!
 RC=0
 wait $A || RC=1
 wait $B || RC=1
 wait $D || RC=1
 wait $E || RC=1
 wait $F || RC=1
-cat "$T"/[1-5].log
+wait $G || RC=1
+cat "$T"/[1-6].log
 exit $RC

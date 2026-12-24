@@ -103,7 +103,8 @@ a given string address.
 
 XPan replaces the pointer at `0x4C5D0` with its own function, which logs the
 message and calls Canon's handler. It only does so if the pointer still holds
-`0x36A0`, and no Canon code is patched. Each message is
+`0x36A0` (or `src/xpan-boot-mpu.c`'s start-up log in front of it), and no Canon
+code is patched. Each message is
 `buf = [length, class, id, data...]`; the log shows it as `MPU RECV`.
 
 ## The messages

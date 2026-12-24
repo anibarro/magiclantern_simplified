@@ -43,6 +43,7 @@
 extern int uart_printf(const char * fmt, ...);
 
 extern void platform_post_init();
+extern void xpan_boot_mpu_init(void); // xpan-boot-mpu.c
 
 #if defined(FEATURE_GPS_TWEAKS)
 #include "gps.h"
@@ -637,6 +638,9 @@ void boot_pre_init_task()
     task_dispatch_hook = my_task_dispatch_hook;
     #ifdef CONFIG_TSKMON
     tskmon_init();
+    #endif
+    #ifdef CONFIG_XPAN
+    xpan_boot_mpu_init(); // EOS M: lens start at power-on; before Canon talks to the MPU
     #endif
 #endif
 }

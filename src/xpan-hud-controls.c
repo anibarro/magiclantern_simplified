@@ -640,15 +640,13 @@ static void button_hook_install(void)
     sei(old);
 }
 /* Canon's "send to MPU" routine (RAM 0x38C4; the ROM debug command send_mpu
- * calls it as (class, id, data_len, data)). Debug only, log-only: record
- * every message so the one that makes the MPU forward the dial can be found.
- * Its first instruction is read at run time (code copied to RAM at boot). */
+ * calls it as (class, id, data_len, data)). Debug only, log-only. The hook is
+ * xpan-boot-mpu.c's, there since power-on. */
 #define MPU_SEND 0x38C4u
-static int mpu_hook_state;             /* 0 not tried, 1 installed, -1 failed */
-static uint32_t mpu_hook_instr;
-static void mpu_send_hook(uint32_t *regs, uint32_t *stack, uint32_t pc)
+static int mpu_hook_logged;
+void xpan_mpu_send_log(uint32_t *regs)
 {
-    if (pc!=MPU_SEND || !xpan_photo_debug_enabled()) return;
+    if (!xpan_photo_debug_enabled()) return;
     /* Periodic Live View status (several per second) would bury the keys. */
     int msg=((regs[0]&0xff)<<8)|(regs[1]&0xff);
     if (msg==0x0917 || msg==0x033b || msg==0x091a) return;
@@ -669,21 +667,14 @@ static void mpu_send_hook(uint32_t *regs, uint32_t *stack, uint32_t pc)
     key_log[key_log_head%KEY_LOG_SIZE]=entry; key_log_head++;
     sei(old);
 }
-static void mpu_hook_install(void)
+static void mpu_hook_log(void)
 {
-    if (mpu_hook_state || !xpan_photo_debug_enabled()) return;
-    mpu_hook_state=-1;
-    mpu_hook_instr=*(volatile uint32_t *)MPU_SEND;
-    int error=-1;
-    /* Only a plain register push (STMFD SP!) is safe to relocate. */
-    if ((mpu_hook_instr&0xFFFF0000u)==0xE92D0000u) {
-        error=patch_hook_function(MPU_SEND,mpu_hook_instr,mpu_send_hook,"XPan MPU send log");
-        if (!error) mpu_hook_state=1;
-    }
+    if (mpu_hook_logged || !xpan_photo_debug_enabled()) return;
+    mpu_hook_logged=1;
     struct key_log_entry entry;
     memset(&entry,0,sizeof(entry));
-    entry.ms=get_ms_clock(); entry.type=5; entry.param=mpu_hook_state;
-    entry.arg=error; entry.obj=(int)mpu_hook_instr;
+    entry.ms=get_ms_clock(); entry.type=5; entry.param=xpan_boot_mpu_installed();
+    entry.arg=0; entry.obj=(int)*(volatile uint32_t *)MPU_SEND;
     uint32_t old=cli();
     key_log[key_log_head%KEY_LOG_SIZE]=entry; key_log_head++;
     sei(old);
@@ -692,8 +683,9 @@ static void mpu_hook_install(void)
  * InitializeIntercom (RAM 0x380C, ROM FFA6CD9C) stores Canon's receive
  * handler mpu_recv (RAM 0x36A0, ROM FFA6CC30) at 0x4C5BC+0x14; every MPU
  * message goes through that pointer as buf = [len, class, id, data...].
- * The pointer is swapped for a logger that calls the original, only while it
- * still holds Canon's handler, so no Canon code is patched. */
+ * The pointer is swapped for a logger that calls the previous one, only while
+ * it still holds Canon's handler or xpan-boot-mpu.c's in front of it, so no
+ * Canon code is patched. */
 #define MPU_RECV_CBR 0x4C5D0u
 #define MPU_RECV_ORIGINAL 0x36A0u
 static int mpu_recv_state;             /* 0 not tried, 1 installed, -1 not found */
@@ -812,8 +804,8 @@ static void mpu_recv_install(void)
     if (mpu_recv_state || !xpan_photo_ui_active()) return;
     volatile uint32_t *cbr=(volatile uint32_t *)MPU_RECV_CBR;
     mpu_recv_state=-1;
-    if (*cbr!=MPU_RECV_ORIGINAL) return;
-    mpu_recv_original=(int (*)(uint8_t *,int,int,int))MPU_RECV_ORIGINAL;
+    if (*cbr!=MPU_RECV_ORIGINAL && *cbr!=(uint32_t)xpan_boot_mpu_recv) return;
+    mpu_recv_original=(int (*)(uint8_t *,int,int,int))*cbr;
     *cbr=(uint32_t)mpu_recv_hook;
     mpu_recv_state=1;
 }
@@ -850,7 +842,8 @@ static void hud_watch(unsigned mask)
 static void key_log_flush(void)
 {
     button_hook_install();
-    mpu_hook_install();
+    mpu_hook_log();
+    xpan_boot_mpu_poll();
     mpu_recv_install();
     static int last_ms,last_target=-1,last_value;
     if (!xpan_photo_debug_enabled()) { key_log_written=key_log_head; return; }
