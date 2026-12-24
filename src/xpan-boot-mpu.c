@@ -22,7 +22,10 @@
 #include "version.h"
 #include "xpan-hud-controls.h"
 #include "menu.h"
-#include "powersave.h"
+#include "property.h"
+#include "gui.h"
+#include "propvalues.h"
+#include "shoot.h"
 
 /* EOS M 2.0.2, see README-XPAN-MPU.md */
 #define MPU_SEND 0x38C4u            /* (class, id, length, data) */
@@ -163,10 +166,11 @@ static const struct wake_step wake_steps[]={
     { "screen on",           0x03,0x19,2,{1,0} },
     { "events on",           0x02,0x0a,2,{1,0} },
     { "events off, on",      0x02,0x0a,2,{0} },     /* then "on" again, below */
-    { "small focus step",    0,1,0,{0} },
-    { "Live View restart",   0,2,0,{0} },
+    { "playback and back",   0,1,0,{0} },
 };
-#define WAKE_STEP_MS 5000
+#define WAKE_STEP_MS 3000
+/* Set only at the end of the test: property.c lets PROP_REBOOT pass then. */
+volatile int xpan_restart_allowed;
 static void mpu_send(const struct wake_step *s, const uint8_t *data)
 {
     static uint8_t buf[8];          /* outlives the call; Canon copies it */
@@ -182,11 +186,20 @@ static void wake_run(unsigned i)
             static const uint8_t on[5]={1,0};
             msleep(300); mpu_send(s,on);
         }
-    } else if (s->id==1) {
-        lens_focus(1,1,0,0); msleep(300); lens_focus(-1,1,0,0);
-    } else if (s->id==2) {
-        PauseLiveView(); msleep(500); ResumeLiveView();
+    } else if (s->id==1) {      /* stops and starts Live View */
+        fake_simple_button(BGMT_PLAY); msleep(1500);
+        if (PLAY_MODE) { fake_simple_button(BGMT_PLAY); msleep(1000); }
     }
+}
+/* Each line is on the card before the next step: nothing is lost if the
+ * camera is switched off or stops. */
+static void wake_log(const char *text, int messages)
+{
+    FILE *f=FIO_CreateFileOrAppend("ML/LOGS/XPANBOOT.LOG");
+    if (!f) return;
+    FIO_WriteFile(f,text,strlen(text));
+    if (messages) boot_log_write(f);
+    FIO_CloseFile(f);
 }
 static void wake_show(const char *a, const char *b)
 {
@@ -205,10 +218,11 @@ static void wake_task(void *unused)
     gui_stop_menu();
     msleep(1000);
     if (!boot_log_finished) boot_log_finish();
-    FILE *f=FIO_CreateFileOrAppend("ML/LOGS/XPANBOOT.LOG");
     int found=-1;
     log_repeat=3;
     for (unsigned i=0;i<COUNT(wake_steps) && found<0 && !ml_shutdown_requested;i++) {
+        snprintf(b,sizeof(b),"--- test step %d, %s\n",(int)i+1,wake_steps[i].name);
+        wake_log(b,0);
         boot_log_count=0; boot_log_open=1;
         unsigned before=half_presses;
         uint32_t started=(uint32_t)get_ms_clock();
@@ -221,17 +235,25 @@ static void wake_task(void *unused)
         }
         boot_log_open=0;
         if (half_presses!=before) found=(int)i;
-        if (f) {
-            snprintf(b,sizeof(b),"--- test step %d, %s: %s\n",(int)i+1,wake_steps[i].name,found>=0 ? "BUTTON WORKS":"dead");
-            FIO_WriteFile(f,b,strlen(b));
-            boot_log_write(f);
-        }
+        wake_log(found>=0 ? "    BUTTON WORKS\n":"    dead\n",1);
     }
-    if (f) FIO_CloseFile(f);
     if (found==0) snprintf(a,sizeof(a),"The shutter button works already");
     else if (found>0) snprintf(a,sizeof(a),"Button works since step %d: %s",found+1,wake_steps[found].name);
-    else snprintf(a,sizeof(a),"No step woke the button");
+    else snprintf(a,sizeof(a),"Camera restarts: half-press again after it");
+    if (found<0) wake_log("--- restarting the camera; see half-presses in the next start\n",0);
     for (int i=0;i<25;i++) { wake_show(a,"Saved in ML/LOGS/XPANBOOT.LOG"); msleep(200); }
+    if (found<0 && !ml_shutdown_requested) {
+        /* Like Canon after a firmware update: a new start of the camera's main
+         * processor. A quick off/on is reported to clear the bug; whether
+         * this does the same is what the test is for. */
+        int reboot=0;
+        xpan_restart_allowed=1;
+        prop_request_change(PROP_REBOOT,&reboot,4);
+        msleep(3000);
+        xpan_restart_allowed=0;
+        wake_log("--- the camera did not restart\n",0);   /* still running */
+        for (int i=0;i<25;i++) { wake_show("No restart: switch the camera off and on","Then half-press again"); msleep(200); }
+    }
     bmp_fill(COLOR_EMPTY,40,180,640,90);
     redraw();
     running=0;

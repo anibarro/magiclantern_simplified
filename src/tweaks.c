@@ -3875,6 +3875,9 @@ static void xpan_preview_task(void *arg)
 {
     (void)arg;
     int frame = 0;
+#ifdef CONFIG_XPAN
+    xpan_native_look_start_worker();   /* reads the LUT files; does not need this task */
+#endif
     msleep(1000);
     uint32_t sample_start = get_ms_clock();
     unsigned sample_frames = xpan_preview_published_frames;

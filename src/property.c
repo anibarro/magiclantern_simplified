@@ -344,6 +344,14 @@ static int is_prop_allowed(uint32_t property)
             /* Movie crop mode (1:1 1080p, crop-mode-hack.c): only in movie
              * Live View and never while recording. */
             return is_movie_mode() && lv && !RECORDING;
+#ifdef CONFIG_XPAN
+        case PROP_REBOOT:
+        {
+            /* Only the restart at the end of XPan's Shutter button test. */
+            extern volatile int xpan_restart_allowed;
+            return xpan_restart_allowed;
+        }
+#endif
         default:
             return 0;
     }

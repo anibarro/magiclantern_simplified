@@ -242,13 +242,14 @@ XPan > **Halation** (right below Film grain), SET: ON/OFF, PLAY: **Strength** 1-
 
 As on the M50: in movie mode with XPan ON, Custom LUT on and two or more LUTs, a "<  NAME  >" box sits above Canon's setting bar (y 366-412, centred, sized to the name in the large font). A tap on its left third picks the previous LUT, anywhere else on it the next one, also while recording; the LUT then loads as from the photo HUD (`xpan_native_look_step_cube`). Only a tap on the box (and its move/release) is XPan's; every other touch stays Canon's. Hidden under the "Loading..." box, in menus and dialogs. Whether a LUT change while recording shows a short glitch in the clip is not tested yet.
 
-## Faster start (2026-12-24, not camera-tested)
+## Faster start (2026-12-24, the user reports it is much faster)
 
 Before, the LUT was the last thing loaded: a fixed 3.5 s wait, the list of LUT files, then the watermark (1.1 MB), the caption font and the grain texture, and only then the selected LUT and the two tone base files (1.1 MB of text), read in 4 KB pieces.
 
 * Now the list, the LUT and the tone bases are read as soon as XPan's worker runs. The steps that touch Canon's settings or code wait until Live View runs and at least 1 s has passed (3.5 s without Live View). Watermark, font, grain and halation follow the LUT; "Loading..." stays until they are done.
 * `src/xpan-cube.c` reads plain lines straight from the buffer: 24 instead of 126 million instructions for `CIN1EV.cube` (ARM build in an emulator), the same values. Files are read in 64 KB blocks.
 * In movie mode the tone base files were looked up on the card 10 times per second; now only after a change.
+* Measured on the camera (2026-12-24, times since the start of the clock): worker 2.8 s, LUT file 2.9 s, tone bases 4.2 s, LUT ready 4.2 s, grain and logo 5.5 s. The worker now starts 1 s earlier still.
 * The times of each step are in `ML/LOGS/XPANBOOT.LOG` ("XPan start").
 * Test: `build_tools/xpan_cube_test.c` (the shipped LUTs and 60000 odd files, both ways of reading).
 
@@ -258,7 +259,8 @@ Reported with the EF-M 15-45: switched on with the lens extended, the shutter bu
 
 * Tried: holding the first Live View lens request (message 52 on this camera, 53 in the forum's test) for 300 ms. The log shows that it was held, but the button was still dead. Removed.
 * The log of a dead start: the MPU sends no half-press (`06 26`, `09 18`, `09 06`, `05 00`), while other buttons arrive. The start-up messages are the same as in a good start; later, Canon's `09 24` status has bit `0x40` set, which the good start did not have (meaning unknown).
-* *Shutter button test* (XPan menu, last line): with the button dead, press SET and keep half-pressing the button. It tries ways to wake it, 5 s each, with messages that Canon itself sends at start-up, a small focus step and a Live View restart, and stops at the first half-press. Results and answers go to `ML/LOGS/XPANBOOT.LOG`.
+* *Shutter button test* (XPan menu, last line): with the button dead, press SET and keep half-pressing the button. It tries ways to wake it, 3 s each: messages that Canon itself sends at start-up, then playback and back. It stops at the first half-press. If nothing works it restarts the camera (`PROP_REBOOT`, allowed only for this), because a quick off/on is reported to clear the bug. Each step is saved in `ML/LOGS/XPANBOOT.LOG` at once; "half-presses" in the next start's section tells whether the restart helped.
+* First run of the test (2026-12-24): no result on the card, as it was only saved at the end. Its focus step and Live View restart could not work: XPan's list of allowed settings (`property.c`) blocks them. Both are gone.
 * `src/xpan-boot-mpu.c` always writes the first messages after power-on to that file, until it has 300 KB.
 
 ## Controls, AF box and HUD rework (2026-12-24, the user reports it works well on the EOS M)
