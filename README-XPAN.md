@@ -223,7 +223,6 @@ behind `CONFIG_XPAN`. Other cameras are unaffected (`CONFIG_EOSM`).
 | `src/xpan-live-native.c`, `src/xpan-live-neutral*.inc` | the same table on the Live View / movie path |
 | `src/xpan-live-color-probe.c` | guarded hooks at Canon's LCD colour-transfer writes, used by the above |
 | `src/xpan-native-jpeg.c` | 65:24 crop of Canon's JPEG encoder and JPEG/CR2 metadata |
-| `src/xpan-boot-mpu.c` | start-up log, shutter button test |
 | `src/xpan-film-grain.c` | film grain through Canon's grain engine, watermark blend |
 | `src/property.c`, `src/propvalues.c`, `src/shoot.c`, `src/gui-common.c`, `src/tweaks.c`, `src/zebra.c`, ... | small hooks: property allow-list, key routing, display filter, 1:1 movie crop |
 
@@ -250,18 +249,14 @@ Before, the LUT was the last thing loaded: a fixed 3.5 s wait, the list of LUT f
 * `src/xpan-cube.c` reads plain lines straight from the buffer: 24 instead of 126 million instructions for `CIN1EV.cube` (ARM build in an emulator), the same values. Files are read in 64 KB blocks.
 * In movie mode the tone base files were looked up on the card 10 times per second; now only after a change.
 * Measured on the camera (2026-12-24, times since the start of the clock): LUT ready 2.8 s, grain and logo 4.2 s (4.2 s and 5.5 s before the worker started 1 s earlier).
-* The times of each step are in `ML/LOGS/XPANBOOT.LOG` ("XPan start").
 * Test: `build_tools/xpan_cube_test.c` (the shipped LUTs and 60000 odd files, both ways of reading).
 
-## No photo after power-on with an EF-M zoom (2026-12-24, not solved)
+## Known issue: no photo after power-on with an extended EF-M zoom
 
-Reported with the EF-M 15-45: switched on with the lens extended, a **full press takes no photo**; the half-press works (the camera focuses). Switched on collapsed and then extended, it works. This is Magic Lantern's old EOS M "shutter bug" (forum topic 21728; EF-M zooms, not the 22 mm). The forum sees it with an autoexec.bin that only starts Canon's firmware too, so it is probably not an XPan or ML setting.
+With the EF-M 15-45 extended at power-on, a full press takes no photo, while the half-press focuses. Switch on with the lens collapsed and then extend it, and it works. This is Magic Lantern's old EOS M "shutter bug" (forum topic 21728), not solved there either. Work on it was stopped at the user's request (2026-12-29).
 
-* Tried: holding the first Live View lens request (message 52 on this camera, 53 in the forum's test) for 300 ms. The log shows that it was held, but it did not help. Removed.
-* The first logs and tests looked for a missing half-press, by mistake. Their results ("button dead", "BUTTON WORKS" with the lens data request) say nothing about the full press.
-* Custom Function 7, "Release shutter w/o lens", is a workaround reported on the forum. The camera's `PROP_CFN` message (`02 04 08 00 01 00 00 02 00 01 00`) seems to have it on already.
-* `src/xpan-boot-mpu.c` writes to `ML/LOGS/XPANBOOT.LOG` (until it has 300 KB): the first messages after power-on, and the messages around the first shutter presses ("--- shutter presses"). `05 01`, `05 02`, `05 0e` are the MPU's release events.
-* *Shutter button test* (XPan menu, last line): press SET, then keep pressing the shutter fully. Step 1 does nothing, step 2 lets the camera take a photo by itself (`Release`, as ML's intervalometer does), then come messages that Canon itself sends at start-up, and playback and back. It stops at the first photo taken with the button. If nothing works it restarts the camera (`PROP_REBOOT`, allowed only for this).
+* Holding the first Live View lens request for 300 ms (commit `330417a1c`) did not help.
+* The start-up log and the shutter button test (`src/xpan-boot-mpu.c`, commits `a28d90862` to `9fda32edc`) are removed. Do not use the build of `9fda32edc`: it did not start on the user's camera (LED on, no boot; cause not found).
 
 ## Controls, AF box and HUD rework (2026-12-24, the user reports it works well on the EOS M)
 

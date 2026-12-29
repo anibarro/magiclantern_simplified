@@ -15,15 +15,9 @@ static volatile int movie_lut_failed;
 #define START_CANON_MS 1000
 #define START_LATEST_MS 3500
 static volatile int start_extras_done;
-enum { START_WORKER,START_LIST,START_LUT,START_BASE,START_CANON,START_READY,START_EXTRAS,START_STEPS };
-static uint32_t start_ms[START_STEPS];   /* clock at the end of each step, 0: not reached */
+enum { START_WORKER,START_READY,START_STEPS };
+static uint32_t start_ms[START_STEPS];   /* clock when the worker ran, when the first LUT was ready; 0: not yet */
 static void start_mark(unsigned step) { if (!start_ms[step]) start_ms[step]=get_ms_clock(); }
-void xpan_native_look_start_report(char *text,unsigned size)
-{
-    snprintf(text,size,"worker %d, list %d, LUT file %d, tone base %d, Canon part %d, LUT ready %d, grain/logo %d",
-        (int)start_ms[START_WORKER],(int)start_ms[START_LIST],(int)start_ms[START_LUT],(int)start_ms[START_BASE],
-        (int)start_ms[START_CANON],(int)start_ms[START_READY],(int)start_ms[START_EXTRAS]);
-}
 /* Why the photo look cannot be prepared (a Canon setting the worker cannot
  * change, or a hook it cannot install), and since when. It replaces
  * "Loading..." once it has lasted XPAN_BLOCKED_MS: short waits, such as Canon
@@ -639,9 +633,7 @@ static void workflow_preload(struct card_info *card)
     look_cancel=0;
     xpan_native_cube_invalidate(); cube_reload_requested=0;
     int ok=xpan_native_cube_load(card,&look_cancel);
-    start_mark(START_LUT);
     if (ok && headroom_stops!=0) workflow_base_load(card);
-    start_mark(START_BASE);
 }
 static void xpan_workflow_task(void *unused)
 {
@@ -674,7 +666,6 @@ static void xpan_workflow_task(void *unused)
             catalogue_card=card;
             workflow_set_phase("Refreshing Cube menu");
             if (gui_menu_shown()) menu_redraw();
-            start_mark(START_LIST);
         }
         if (!card) catalogue_card=NULL;
         if (card && !preloaded) { preloaded=1; workflow_preload(card); }
@@ -683,7 +674,7 @@ static void xpan_workflow_task(void *unused)
             uint32_t since=get_ms_clock()-start;
             if (since<START_CANON_MS || (since<START_LATEST_MS && !(lv && lens_info.raw_picstyle)))
             { workflow_set_phase("Waiting for Canon to start"); continue; }
-            canon_started=1; start_mark(START_CANON);
+            canon_started=1;
             workflow_recall_canon();
         }
 #ifdef CONFIG_XPAN
@@ -692,7 +683,7 @@ static void xpan_workflow_task(void *unused)
         if (start_ms[START_READY] || selected_look!=3 || !xpan_photo_enabled() || is_movie_mode() ||
             look_settled_request==workflow_request || get_ms_clock()-start>=2*START_LATEST_MS)
         {
-            if (xpan_film_grain_poll(card) && !start_extras_done) { start_mark(START_EXTRAS); start_extras_done=1; }
+            if (xpan_film_grain_poll(card)) start_extras_done=1;
         }
 #else
         start_extras_done=1;
