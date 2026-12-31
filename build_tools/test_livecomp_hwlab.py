@@ -46,13 +46,14 @@ static void sei(unsigned i) { (void)i; }
 static const uint32_t raw_write_chan=0x12;static uint32_t rawtype=0x10;
 #define FRLV_VSYNC_RING 32u
 /* Frame timing: 7000=0 holds it; without bit 0 of 1000 the block forgets its words. */
-static unsigned tg_ok=1,off_t_,raw_ok=3;    /* raw_ok: the unit behind the clock has its two registers */
+static unsigned tg_ok=1,raw_ok=3,off_n,on_n,starts,cfg_ok=1;    /* raw_ok: the unit behind the clock has its two registers */
 static uint8_t *scene;static uint32_t scene_bytes;
 static unsigned frozen,dead,hold_t,holds,vsync_us[32],in_flight,done_pointer;static uint8_t *capture_target;
 static unsigned frame_interval_ms(unsigned n) { return n<2 ? 0:(vsync_us[(n-1)%32]-vsync_us[(n-2)%32])/1000u; }
+static void canon_frame(void);
 static void vd(void) { if (holds && (frozen || dead)) return;while (clk-last_vsync_us>=333000u) { last_vsync_us+=333000u;vsync_us[vsyncs%32]=last_vsync_us;vsyncs++;
-    if (in_flight && scene && raw_ok>=3) { memcpy(capture_target,scene,scene_bytes);done_pointer+=scene_bytes; }
-    in_flight=0; } }
+    if (in_flight && scene && raw_ok==3) { memcpy(capture_target,scene,scene_bytes);done_pointer+=scene_bytes; }
+    in_flight=0;if (holds) canon_frame(); } }
 static volatile unsigned observing;static int lv=1,lv_paused,lv_dispsize=1,pauses,resumes;
 #define LV_PAUSED lv_paused
 static unsigned get_ms_clock(void) { return clk/1000u; }
@@ -72,7 +73,7 @@ static void FIO_CloseFile(void *f) { (void)f; }
 static uint32_t reg[0x10000];
 static uint32_t shamem_read(uint32_t a) { return reg[(a&0x3FFFF)/4]; }
 /* simulated behaviour */
-enum { OK,NO_OUTPUT,STUCK,BUSY_LOCK,SWAPPED,WRONG_ORDER2,NARROW,LATCH,TAP3,KEY,KEYSHORT,NOBACK,NOHOLD };
+enum { OK,NO_OUTPUT,STUCK,BUSY_LOCK,SWAPPED,WRONG_ORDER2,NARROW,LATCH,TAP3,KEY,KEYSLOW,KEYCLK,NOHOLD };
 static int behave;static unsigned locks,armed_vs,sim_phase;
 #define LIVECOMP_HWX_RES_H
 static unsigned hwx_hold(const uint32_t *ids,unsigned n,uint32_t *h)
@@ -89,13 +90,17 @@ static void EngDrvOut(uint32_t a,uint32_t v) {
     }
     if (holds && a==0xC0F01000u && !(v&1u) && !dead) { dead=1;tg_ok=0;frozen=0; }
     hwi_put(a,v);
-    /* The unit behind clock bit 1 needs: reset, a value written only for a moment, start. */
-    if (holds && a==0xC0F01000u && !(v&2u)) { raw_ok=0;off_t_=clk; }
-    if (holds && a==0xC0F01000u && (v&2u) && !raw_ok && behave==KEYSHORT && clk-off_t_<30u) raw_ok=4;     /* open, data kept */
-    if (holds && behave!=NOBACK && (reg[0x1000/4]&2u) && raw_ok<3) {
-        if (a==0xC0F08090u && v==0x80000000u) raw_ok=1;
-        if (a==0xC0F37020u && v==5u && raw_ok==1) raw_ok=2;
-        if (a==0xC0F08090u && v==1u && raw_ok==2) raw_ok=3;
+    /* raw_ok 3: started; 0: stopped by all twelve writes, or without its settings. */
+    if (holds && a==0xC0F01000u && !(v&2u)) { raw_ok=0;cfg_ok=0;starts=0; }
+    if (holds) {
+        static const uint32_t off[12]={0x37450,0x8D68,0x8D5C,0x8130,0x37A60,0x37B7C,0x83B0,0x8180,0x37AB8,0x8020,0x37270,0x8090};
+        const uint32_t o=a-0xC0F00000u;
+        if (o==0x37020u && v==0x220000u) cfg_ok=1;
+        if (o==off[0] && v==0x80000000u) off_n=0;
+        if (off_n<12 && o==off[off_n] && v==(o==0x8D5Cu || o==0x83B0u ? 0:0x80000000u) && ++off_n==12) { raw_ok=0;starts=0; }
+        if (o==0x820Cu && v==0x50F0000u) on_n=1;
+        if (o==0x81BCu && v==0x54u && on_n==1) on_n=2;
+        if (o==0x8090u && v==1u && on_n==2 && cfg_ok) { on_n=0;starts++;if (starts>=(behave==KEYSLOW ? 2u:1u)) raw_ok=3; }
     }
     if (holds && a==0xC0F06014u && (reg[0x1000/4]&1u)) tg_ok=1;
     if (holds && a==0xC0F07000u && v && dead && tg_ok) { dead=0;last_vsync_us=clk; }
@@ -103,14 +108,27 @@ static void EngDrvOut(uint32_t a,uint32_t v) {
     if (a==0xC0F08000u && v==1) armed_vs=vsyncs;
     reg[(a&0x3FFFF)/4]=v;
 }
+static void stop_writes(void)
+{
+    static const uint32_t off[12]={0x37450,0x8D68,0x8D5C,0x8130,0x37A60,0x37B7C,0x83B0,0x8180,0x37AB8,0x8020,0x37270,0x8090};
+    for (unsigned i=0;i<12;i++) EngDrvOut(0xC0F00000u+off[i],off[i]==0x8D5C || off[i]==0x83B0 ? 0:0x80000000u);
+}
+static void canon_frame(void)
+{
+    static const uint32_t on[][2]={{0x8180,0},{0x820C,0x50F0000},{0x8208,0x11},{0x81B8,0},{0x81BC,0x54},{0x8654,1},{0x8208,0},{0x37270,1},{0x8020,1},
+        {0x37AB8,1},{0x8180,1},{0x83B0,1},{0x37B7C,1},{0x37A60,1},{0x8130,1},{0x8D5C,1},{0x8D68,1},{0x37450,1},{0x8090,1}};
+    stop_writes();
+    for (unsigned k=0;k<2;k++) for (unsigned i=0;i<COUNT(on);i++) EngDrvOut(0xC0F00000u+on[i][0],on[i][1]);
+}
 static void resume_writes(void)
 {
     if (!holds) return;
-    for (unsigned i=0;i<700;i++) EngDrvOut(0xC0F03800u+4*(i%200),i+5);
-    EngDrvOut(0xC0F04a08u,3);EngDrvOut(0xC0F08090u,0x80000000u);EngDrvOut(0xC0F11000u,9);EngDrvOut(0xC0F37020u,5);
-    EngDrvOut(0xC0F37020u,0);EngDrvOut(0xC0F06010u,7);EngDrvOut(0xC0F08090u,1);
-    for (unsigned i=0;i<300;i++) EngDrvOut(0xC0F09000u+4*i,i);
-    if (behave==NOBACK) raw_ok=3;
+    for (unsigned k=0;k<2;k++) {                         /* two modes, the last one counts */
+        EngDrvOut(0xC0F37000u,0);EngDrvOut(0xC0F37020u,k ? 0x220000u:1u);EngDrvOut(0xC0F37450u,0x80000000u);
+        for (unsigned i=0;i<300;i++) EngDrvOut(0xC0F09000u+4*i,i);
+        for (unsigned i=0;i<700;i++) EngDrvOut(0xC0F03800u+4*(i%200),i+5);
+        msleep(100);canon_frame();
+    }
 }
 static void RegisterEDmacCompleteCBR(int c,void (*f)(void *),void *x) { ch[c].cbr=f;ch[c].ctx=x; }
 static void UnregisterEDmacCompleteCBR(int c) { ch[c].cbr=0; }
@@ -134,6 +152,7 @@ static void StartEDmac(unsigned c,int m)
     if (behave==NO_OUTPUT || behave==STUCK || R(0xC0F082D0)!=0) return;
     /* Open only while the RAW unit has no settings. */
     if (behave>=KEY && raw_ok==3) return;
+    if (behave==KEYCLK && cfg_ok) return;                 /* only the clock reset opens it */
     if (behave==NOHOLD) return;
     if (behave==LATCH && !sim_phase && vsyncs==armed_vs) return;      /* settings taken over at the vsync only */
     if (w==0x12 && (behave!=TAP3 || rawtype!=3)) return;
@@ -212,30 +231,29 @@ int main(void)
         }
         printf("lab C case %d: %s (%d s)\n",cc[k],hwl_summary(),clk/1000000u);
     }
-    /* Lab I: reset, merge, the recorded writes, capture in one frame; the
-     * three writes that matter are found. */
-    static const int ec[]={KEY,KEYSHORT,NOBACK,NOHOLD};
+    /* Lab J: Canon's stop, merge, start, capture in one frame; the other
+     * ways are found when that is not enough. */
+    static const int ec[]={KEY,KEYSLOW,KEYCLK,NOHOLD};
     simbytes=r.bytes;scene_bytes=r.bytes;scene=malloc(r.bytes);
     { uint32_t s=1;for (unsigned i=0;i<r.bytes/2;i++) { s=s*1103515245u+12345u;((uint16_t *)(void *)scene)[i]=(uint16_t)(s>>13); } }
     for (unsigned k=0;k<COUNT(ec);k++) {
-        reset(ec[k]);holds=1;clk=0;last_vsync_us=0;vsyncs=0;frozen=dead=0;tg_ok=1;raw_ok=3;memset(&hwl,0,sizeof(hwl));
+        reset(ec[k]);holds=1;clk=0;last_vsync_us=0;vsyncs=0;frozen=dead=0;tg_ok=1;raw_ok=3;cfg_ok=1;off_n=on_n=starts=0;memset(&hwl,0,sizeof(hwl));
         reg[0x7000/4]=1;reg[0x6004/4]=1;reg[0x6014/4]=0x7813;reg[0x7138/4]=0xc;reg[0x1000/4]=0x2405b6e7;reg[0x1004/4]=0x240536e7;
-        reg[0x8090/4]=1;reg[0x8020/4]=1;
-        assert(!hwl_phase(&card,9,0,&r,cap,acc));
-        if (getenv("SHOW")) { puts(strstr(hwl_text,"Reference"));fflush(stdout); }
-        assert(reg[0x7000/4]==1 && reg[0x1000/4]==0x2405b6e7 && raw_ok>=3 && reg[0x8090/4]==1 && !hwi_lost && !hwi_on);
-        if (ec[k]==KEY) assert(hwl.full_ran[0] && !hwl.full_bad[0] && hwl.lv_ok==30 && strstr(hwl_text,"3 writes: 8090=80000000 37020=5 8090=1\n"));
-        else if (ec[k]==KEYSHORT) assert(hwl.full_ran[0] && !hwl.full_bad[0] && hwl.lv_ok==20);
-        else if (ec[k]==NOBACK) assert(!hwl.full_ran[0]);
-        else assert(hwl.full_bad[0] && !hwl.lv_ok);
+        reg[0x8090/4]=1;reg[0x8020/4]=1;reg[0x820C/4]=0x50F0000;reg[0x81BC/4]=0x54;
+        assert(!hwl_phase(&card,10,0,&r,cap,acc));
+        if (getenv("SHOW")) { puts(strstr(hwl_text,"  Reference"));fflush(stdout); }
+        assert(reg[0x7000/4]==1 && reg[0x1000/4]==0x2405b6e7 && raw_ok==3 && cfg_ok && reg[0x8090/4]==1 && !hwi_lost && !hwi_on);
+        if (ec[k]!=NOHOLD) assert(hwl.full_ran[0] && !hwl.full_bad[0] && hwl.lv_ok==120);
+        else assert(!hwl.full_ran[0]);
+        if (ec[k]==KEY) assert(!strstr(hwl_text,"Stop, start twice"));
         dead=1;tg_ok=0;hwl_finish(&card);assert(!dead && !locks);
         assert(hwl_n<sizeof(hwl_text)-1024);
-        printf("lab I case %d: %s, log %d bytes (%d s)\n",ec[k],hwl_summary(),hwl_n,clk/1000000u);
+        printf("lab J case %d: %s, log %d bytes (%d s)\n",ec[k],hwl_summary(),hwl_n,clk/1000000u);
         puts(strstr(hwl_text,"Reference"));
         holds=0;
     }
     free(scene);scene=NULL;
-    hwl_failed(&card,9,"test");assert(strstr(hwl_text,"Screen: test"));
+    hwl_failed(&card,10,"test");assert(strstr(hwl_text,"Screen: test"));
     puts("PASS: hardware-merge lab logic (two-pass maximum exact, failures contained)");
     return 0;
 }

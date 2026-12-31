@@ -1,10 +1,10 @@
-# Hardware-merge lab (LCX8 to LCX15)
+# Hardware-merge lab (LCX8 to LCX16)
 
 Test builds for the EOS M 2.0.2. LCX8 (labs A, B) has run on the camera: results in
 `tests/livecomp/LCX8-camera`, LCX9 (lab C) in `LCX9-camera`. LCX10 (lab D)
 in `LCX10-camera`, LCX11 in `LCX11-camera`,
 LCX12 in `LCX12-camera`, LCX13 in `LCX13-camera`, LCX14 in
-`LCX14-camera`. **LCX15 (lab I, at the end) has not.**
+`LCX14-camera`, LCX15 in `LCX15-camera`. **LCX16 (lab J, at the end) has not.**
 Background: `modules/livecomp/HARDWARE-MERGE.md` (section 5d summarises this).
 
 ## What the old engine job really is
@@ -143,6 +143,12 @@ good capture`.
 
 ## Lab I (LCX15)
 
-The menu now runs lab I only (HARDWARE-MERGE.md 5k), 2 to 3 minutes, log
+Ran as HARDWARE-MERGE.md 5k (code: commit bc5bbb2), log
 `DCIM/LIVE/LVHWLAB9.LOG` and the recorded writes in `DCIM/LIVE/LVHWREC.TXT`
 (`us register value`). The recorder is `hwx-rec.h`.
+
+## Lab J (LCX16)
+
+The menu now runs lab J only (HARDWARE-MERGE.md 5l), about 2 minutes, log
+`DCIM/LIVE/LVHWLA10.LOG`. The line to look for: `100 of 100 frames merged with a
+good capture, 100 vsyncs in all`.
