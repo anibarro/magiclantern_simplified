@@ -42,8 +42,8 @@ Camera-tested on an EOS M 2.0.2: full-res composites with 0.5, 2, 2.5, 3, 4,
 5, 6 and 10 s shutters, exact merges, LCD preview, focus-pixel fix, white
 balance and DNG. Live Bulb: 2.5, 3, 4, 6, 15 and 50 s frames, column
 correction, dark-frame subtraction (in place and with Save unprocessed) and
-single-frame bulbs; composite dark frame; hardware merge (LCM72). LCM74:
-hardware dark frames (simulator only so far). Host tests cover the register
+single-frame bulbs; composite dark frame; hardware merge (LCM72);
+hardware dark frames (LCM74). Host tests cover the register
 rewriting, a simulated session (incl. dark frames, the late timer latch, a
 simulated Canon abort), the merge/sum/subtract kernels, the column correction,
 the DNG and MLV writers, the key gating and the ARM structure layouts.

@@ -1507,4 +1507,14 @@ The dark frames of a Live Bulb are now
 summed by the image pipeline with the jobs already proven on the camera (copy, sum), and the light
 sum waits in a temporary LVTMnnnn.DNG: HOW-IT-WORKS.md 5c. No new pipeline mode. Simulated 0.5 s
 bulb of 20 frames: 11 s of dark frames instead of about a minute. The LOG line `Dark_want...` ends
-with `hw,tmp`: dark frames summed in hardware, LVTM used. No camera result yet.
+with `hw,tmp`: dark frames summed in hardware, LVTM used.
+
+Camera (tests/livecomp/LCM74-camera): 60 frames of 0.5 s and 60 dark frames, all in hardware, 120 jobs
+of at most 119.9 ms, 40.9 s for the dark frames including the 10 s countdown (one every 0.5 s), no
+partial, late or missed frame, LVTM deleted, no steps in the picture. Saving the light sum took 1.25 s,
+reading it back 2.9 s.
+
+## LCM75: v1.1
+
+LCM74 plus one message: SET during the start-up said "No LV frames after switch" (LVBL0001, SET pressed
+0.6 s after the start). It now says "Stopped before the first frame".

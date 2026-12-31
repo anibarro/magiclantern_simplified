@@ -1631,8 +1631,8 @@ unsigned livecomp_frlv_run(struct card_info *card,const struct lc_frlv_options *
         msleep(50);
     }
     r.zoom_ms=get_ms_clock()-t0;r.zoom_done_ms=get_ms_clock();vd_zoom=vsyncs;
-    if (r.error) { msg="x5 zoom did not engage";goto restore; }
-    if (!wait_vsyncs(2,3*LC_FRR_ENTRY_MS+4000,cancel)) { r.error|=*cancel ? FE_CANCEL:FE_STALL;msg="No LV frames after switch";goto restore; }
+    if (r.error) { msg=*cancel ? "Stopped before the first frame":"x5 zoom did not engage";goto restore; }
+    if (!wait_vsyncs(2,3*LC_FRR_ENTRY_MS+4000,cancel)) { r.error|=*cancel ? FE_CANCEL:FE_STALL;msg=*cancel ? "Stopped before the first frame":"No LV frames after switch";goto restore; }
     r.top_left=shamem_read(0xC0F06800);r.bottom_right=shamem_read(0xC0F06804);
     if (diag) {
         r.reg_6008=shamem_read(0xC0F06008);r.reg_6010=shamem_read(0xC0F06010);

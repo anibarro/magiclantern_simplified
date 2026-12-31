@@ -1,4 +1,4 @@
-Live Composite / Live Bulb v1.1 (LCM74) - Canon EOS M firmware 2.0.2
+Live Composite / Live Bulb v1.1 (LCM75) - Canon EOS M firmware 2.0.2
 
 Olympus-style Live Composite and Live Bulb for the EOS M at full sensor
 resolution (5208x3478): the camera keeps exposing frames of the chosen
