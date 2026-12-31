@@ -1,10 +1,13 @@
-# Hardware merge on the EOS M: what was tried and why it does not work
+# Hardware merge on the EOS M: what was tried, and what works
+
+**Since LCM72 the product merges in hardware (`hw-merge.h`), 0.12 s per frame
+with Live View running: see section 5j.** Sections 1 to 5i are the history;
+their conclusions about Canon's own maximum engine still hold.
 
 This document records the investigation into using Canon's own image
 "maximum" engine to merge full-sensor frames instead of the CPU. It covers
 module builds LCM9-LCM40 (October 2026) and the experimental builds LCX1 to
-LCX7. The product does **not** use the engine; it merges on the CPU (see
-HOW-IT-WORKS.md). The engine is fast and exact, but on this camera it cannot
+LCX7, and the DARK route that works (5d onwards). Canon's maximum engine is fast and exact, but on this camera it cannot
 run at full speed while the sensor is producing frames, and (LCX5-LCX7) it
 loses its accumulator input while a factory capture is in progress.
 
@@ -314,6 +317,164 @@ Conclusion for the FA path:
   ~430 ms, shutter >= 2.5 s (3 s bulb);
 - so the engine only helps frames shorter than ~2.5 s, where a 0.56 s gap
   is 20-40% of the time and shows as dashed trails.
+
+## 5d. LCX8: two routes not tried before
+
+`research/livecomp-hwx2/` (README there). With the register names from ML's
+QEMU sources the job of section 2 reads: UNPACK24 and DSUNPACK (inputs) ->
+DARK -> PROC24 (0xC0F0D000) and its packer -> write connection 1. In Live
+View the inputs run and the output half drops the data.
+
+- **A: another output half.** DARK -> PACK16 -> write connection 16, which
+  Live View does not lock. DARK should subtract (a - b + offset, clipped);
+  two subtractions give an exact maximum in the two existing buffers, one
+  gives the Live Bulb sum on an inverted accumulator.
+- **B: another output channel.** Section 3 only covers channels 0 and 3-6
+  ("reaches only channel 5" means: of those). ML's memcpy channel 0x13, known
+  to work in Live View, and 0x10, 0x14-0x16 were never run.
+
+Built with `make LC_HWX=1`; the product build does not contain it.
+
+Camera result (2026-12-31, `tests/livecomp/LCX8-camera`):
+
+- **Live View paused: route A works, one pass per operation**, 1.15 ms per 32
+  rows (~126 ms per frame by calculation, whole frame not run). Checked sample
+  by sample on 4 rows (21,120 samples) per setting; S is a signed 14-bit offset:
+
+  | DARK_MODE 0xC0F08004 | Output |
+  | --- | --- |
+  | 0x11014 | clip(a - b + S), dark frame subtraction |
+  | 0x31014 | max(a + S, b), Live Composite (measured with S = -1) |
+  | 0x01014 | clip(a + b + S), Live Bulb |
+
+  With DARK_KZMK_SAV A (0xC0F082A0) = 1 inputs of 0 stay 0 and other results
+  are at least 1; with 0 the subtraction was exact everywhere.
+- **Live View running: nothing written**, all 54 settings of A and channels
+  0x10, 0x13-0x16 of B; the inputs are consumed.
+- B paused: channel 5 writes, 0x13 does not and could not be aborted (reboot).
+- The screen was garbled during the run; Canon's own picture always is in this
+  mode and the lab draws no preview over it.
+
+## 5e. LCX9: start in step with the vsync
+
+Every in-Live-View job so far started its reads right after writing the
+registers, and LCX2 saw output only at vsyncs. Hypothesis: with the sensor
+timing running, the units take over their settings at the vsync, when the
+inputs are already gone. Lab C arms the units, lets one or more vsyncs pass and
+then starts the reads, with variants (enable late, no unit reset, CCDSEL
+0xC0F08100, 0xC0F06000 = 1, Live View's own units off). It also tries the RAW
+slurp, which works in Live View, as the output, with all 64 values of its source
+selector 0xC0F37014, and looks for the sensor's own stream at DARK's output. A
+start that is exact is then used for a whole frame. Log `LVHWLAB3.LOG`.
+
+Camera result (2026-12-31, `tests/livecomp/LCX9-camera`):
+
+- **Live View paused: a whole frame (3506 rows) in one pass of 117.6 ms**, 0
+  wrong of 337,920 checked samples; max, a+b-2048 and a-b+2048 all exact.
+- **Live View running: no start sequence writes anything.** Arming one to three
+  vsyncs ahead changes nothing, so the settings are not merely taken over late.
+  Without inputs, or with one, nothing comes out either: DARK does not see the
+  sensor's stream.
+- The RAW slurp taps deliver only sensor-clocked streams (several show RAW data
+  around black, 0x0E, 0x10, 0x12, 0x1C, 0x23, 0x33), never our images.
+- The 3 fps x5 frame reads out at its END, roughly 185 ms after the vsync until
+  the next one (also LCX2). The idle window is the part before that.
+
+## 5f. LCX10: what opens the route?
+
+LCM30-40 applied Live View's registers and locks while paused and nothing broke.
+Lab D looks at the transition itself: a 0.3 ms job (8 rows) runs over and over
+while Canon pauses, resumes and leaves x5, and the LOG shows the moment the
+result flips next to every change of the 204 known registers, the resource
+locks and the vsync count. Then the reverse of LCM34-38, never done one by one:
+each of the 189 registers, then the groups and the two timing enables, at its
+paused value for about 2 ms in the idle part of an x5 frame. If one opens the
+route, a whole frame is merged with it. Log `LVHWLAB4.LOG`.
+
+Camera result (2026-12-31, `tests/livecomp/LCX10-camera`):
+
+- In Live View none of the 177 routing words and flags opens the route alone.
+- Writing the paused value 0x8400 to the clock word **0xC0F01000** for ~1.5 ms
+  ended the vsyncs. From then on **the route was open in Live View**: every
+  later job was exact (9 more words, then 5317 jobs in 16 s) although 0xC0F01000
+  and everything else was back at its Live View value and Live View held its
+  locks. So the running frame timing closes the route, not a setting. This
+  agrees with 3.4 (settings applied while paused never broke it).
+- Resume: the route stays open after the timing enables, clock words and
+  sensor locks are set, and closes when the vsyncs begin (the watch was
+  starved during Canon's own calls, so the exact moment is not resolved).
+- Live View did not recover by itself; its picture stayed corrupted.
+
+## 5g. LCX11: hold the timing during the exposure (camera result: held, route closed)
+
+If the timing can be stopped for ~120 ms in the idle part of an exposure and
+then go on, the merge fits inside it and the exposure only gets longer: no gap.
+Lab E holds one candidate at a time for 20 ms from 5 ms after a vsync (timing
+words, clock words, then single bits of 0xC0F01004 and 0xC0F01000) and logs
+whether the route opened, whether the vsyncs go on, and how much longer the
+frame got. If the vsyncs stop it tries six ways to start them again. Candidates
+that open the route and survive are used for a whole frame, with a normal
+capture before and after as a check. At the end Live View is restarted through
+Canon's pause and resume if it does not run. Log `LVHWLAB5.LOG`.
+
+Result (`tests/livecomp/LCX11-camera`): `0xC0F07000=0` for 23 ms made that frame
+23 ms longer and Live View went on, but the route stayed closed. Only clearing
+**bit 0 of 0xC0F01000** opened it (9 of 9 jobs exact), and that ended the vsyncs
+for good, also after the bit was set again. Every other word and bit did nothing.
+
+## 5h. LCX12: the timing block (camera result: Live View survives, route closed)
+
+Assumption to test: bit 0 of 0xC0F01000 clocks the timing block (0xC0F06000 to
+0xC0F07FFF), which loses its words without the clock. Lab F tries three ways:
+
+1. Held by 7000=0, each non-zero word of the block at 0 for one job.
+2. Held at -1000 to +1500 us around the vsync (steps of 25 us) and 60 times
+   inside the readout, in case the gate follows the level of a sync pulse.
+3. Clock bit off, job, bit on, then every word of the block written again from
+   the shadow, without (replay 1) or with (replay 2) the enables off first.
+
+What opens the route and lets Live View go on is used for a whole frame with a
+capture before and after. At the end Live View is restarted by the replay, then
+pause/resume, then Canon's info screen, each logged. Log `LVHWLAB6.LOG`.
+
+## 5i. LCX13 to LCX18: merging in Live View, and what closes the route
+
+Details per run: `tests/livecomp/LCX13-camera` to `LCX17-camera`.
+
+- LCX13/14: bit 1 of 0xC0F01000 off for 300 us, then on, opens the route while the frame
+  timing runs on. Whole frames merged exactly in 120 ms. But the RAW path loses its registers.
+- LCX15/16: Canon stops and starts 12 units at every vsync. That does not open the route, and a
+  restart inside a frame stalls after about 8 KB, because tables on read channels 8 and 9 are
+  armed once per frame only.
+- LCX17: the route is closed by the zeros in `0xC0F37000` and `0xC0F37008`, by nothing else.
+  Writing them inside a normal frame and restoring 0 leaves that frame intact.
+- LCX18: 0xFFFF in the first and 0x7FFFFFFF in the second open the route in a normal frame. 100
+  frames merged in a row, every capture complete.
+- `edmac_memcpy` uses write channel 0x13 too and is locked for the preview during a composite:
+  the merge releases that lock for the job.
+
+## 5j. LCM72: the product
+
+Per frame, in the task, 40 ms after the vsync and before the next capture is armed:
+
+1. `0xC0F37000=0xFFFF`, `0xC0F37008=0x7FFFFFFF` (route open).
+2. UNPACK24 (accumulator) and DSUNPACK (new frame) -> DARK -> PACK16 -> accumulator, ~120 ms.
+   DARK mode 0x31014 = max(a,b); 0x01014 with S = -black = a+b-black, limited to 16383.
+3. Both registers 0 (route closed), then arm the capture. The readout begins 185 ms before the
+   next vsync, so a 0.5 s frame leaves about 150 ms to spare. The exposure is never touched.
+
+- The first frame is copied the same way (maximum of the frame with itself).
+- One warm-up frame of each session checks the copy and that the next capture is complete. If not,
+  the CPU merges and a shutter below 2 s (Bulb 2.5 s) is raised. If a job fails during a session:
+  with a short shutter it stops and saves, otherwise the CPU goes on.
+- If the task comes too late for the idle part, it waits for the next frame and counts a missed
+  one (`missed` in the LOG, `late` in the message): that is a cut of one frame.
+- Live Bulb: the sum may exceed the white level (15000) up to 16383, so noise cannot pull clipped
+  pixels below white. Dark frames are still subtracted by the CPU (~2 s each).
+- LOG line `HW_merge_want_on_jobs_max_us_end_after_vsync_us_error_lost_slowed_unsafe`.
+- Simulation: `build_tools/test_livecomp_hwmerge.py`.
+- Camera (LCM72, 2026-12-31): Live Composite sessions with 0.5 s frames and Live Bulb sessions, saved
+  and judged good by the user. Debug was OFF, so there is no LOG.
 
 ## 6. Safety lessons
 

@@ -1,4 +1,4 @@
-Live Composite / Live Bulb v0.5 (LCM71) - Canon EOS M firmware 2.0.2
+Live Composite / Live Bulb v1.0 (LCM73) - Canon EOS M firmware 2.0.2
 
 Olympus-style Live Composite and Live Bulb for the EOS M at full sensor
 resolution (5208x3478): the camera keeps exposing frames of the chosen
@@ -28,15 +28,13 @@ CAMERA SETUP
 MENU (Shoot > Live Composite; the entry is called Live Bulb in that mode)
    Live Composite   ON arms the module. Nothing starts until you press SET.
    Mode             Live Composite (default) / Live Bulb. See above.
-                    Live Bulb needs a shutter of 2.5 s or longer.
-   Shutter          2 s ... 60 s (default 2.5 s): the exposure of every
+   Shutter          0.5 s ... 60 s (default 2.5 s): the exposure of every
                     frame; frames follow each other with no gap. The right
                     side shows the camera's ISO and aperture.
                     The LCD shows the whole composite after every frame.
-                    2-6 s, 10, 15 and 50 s have run on the camera; the
-                    menu still marks the others (except 10 s) "not yet
-                    tested". Shorter shutters are not offered: merging a
-                    frame takes ~1.5 s (Live Bulb ~2.0 s).
+                    0.5, 0.8, 1 and 1.5 s need Hardware merge ON (Live
+                    Bulb: 2 s too). 0.5, 2-6, 10, 15 and 50 s have run on
+                    the camera; the others use the same timing formula.
    Base frame first OFF (default) / ON, Live Composite only. ON: the first
                     SET takes the base frame and shows it with "BASE READY.
                     Press SET to start"; the second SET starts the
@@ -69,6 +67,11 @@ MENU (Shoot > Live Composite; the entry is called Live Bulb in that mode)
                     With Debug ON the result message shows each save time,
                     e.g. "; DNG 1.9 s; MLV 0.9 s". The LVBR/LVDK extra files
                     are always DNG.
+   Hardware merge   ON (default) / OFF. ON: the camera's image processor
+                    merges each frame in ~0.12 s. OFF: the CPU does it
+                    (~1.5 s, Live Bulb ~2.0 s), so a shutter below 2 s
+                    (Live Bulb 2.5 s) is raised to that value. See
+                    HARDWARE MERGE.
    Stop on low battery ON (default) / OFF. ON: at the last (red) battery
                     level the session stops and saves (see BATTERY). OFF:
                     it keeps going, e.g. on external power; if the battery
@@ -83,7 +86,8 @@ MENU (Shoot > Live Composite; the entry is called Live Bulb in that mode)
                     the session line ("COMPOSITE 23. Press SET to stop").
                     Live Bulb always shows frames and exposure
                     ("BULB 12  30s. Press SET to stop").
-   Debug            OFF (default): only the picture is written, no log files.
+   Debug            OFF (default): only the picture is written: no log
+                    files, and the diagnostic code does not run.
                     ON: diagnostic LVFRnnnn.LOG and .CSV next to each DNG
                     (and DCIM/LIVE/LVPREVW.LOG for Preview only). Turn it on
                     when reporting a problem.
@@ -152,19 +156,29 @@ the session stops like SET and the composite is saved while there is still
 power for the card write ("Battery low: composite saved"). Menu "Stop on low
 battery" OFF turns this off.
 
+HARDWARE MERGE
+Each frame is merged by the camera's image processor in the pause before the
+next sensor readout, so frames follow each other without a gap from 0.5 s on
+and moving lights leave trails without cuts. At the start of every session
+the module checks it on a throwaway frame. If the check fails, the CPU merges
+instead with a shutter of at least 2 s (Live Bulb 2.5 s) and says so ("No
+hardware merge: shutter 2 s"). If it fails during a session, one with short
+frames stops and saves ("Hardware merge failed: stopping"); one with longer
+frames goes on with the CPU.
+Dark frames are always subtracted by the CPU: after a Live Bulb with many
+short frames they take longer than the exposure (about 3 s per dark frame at
+0.5 s). For a clean dark frame run use fewer, longer frames.
+
 LIVE BULB EXPOSURE
 In Live Bulb the image keeps getting brighter: n frames of t seconds give
 the same exposure as one n x t bulb shot. Choose ISO and aperture for the
 TOTAL time you have in mind (Preview only shows a single frame, i.e. 1/n of
 it) and stop with SET when the LCD looks right. Highlights that reach the
 white level stay white. Shadow noise adds up like in any long exposure.
-Adding a Live Bulb frame touches every pixel and takes ~2.0 s (a Live
-Composite merge ~1.5 s), so Live Bulb needs a shutter of 2.5 s or longer
-(camera-tested at 2.5 and 3 s with the LCD updated after every frame). If a frame
-cannot be added before the next one is read out, the session stops and
-saves what it has ("Too slow for n s frames: stopping", then "Bulb saved:
-n frames; use longer frames") instead of leaving part of the image with
-fewer frames: choose a longer shutter.
+If a frame cannot be added before the next one is read out (rare with the
+hardware merge), the session stops and saves what it has ("Too slow for n s
+frames: stopping", then "Bulb saved: n frames; use longer frames") instead
+of leaving part of the image with fewer frames: choose a longer shutter.
 Light painting looks much the same in both modes (a bright moving light
 reaches white either way); the difference is the scene itself, which in
 Live Bulb keeps brightening with every frame. For light painting in a lit
@@ -172,8 +186,11 @@ room Live Composite keeps the background from burning out.
 
 GOOD TO KNOW
  - A frame that arrives while the previous merge is still running is skipped
-   (a short gap) and counted; if that keeps happening the session stops and
-   saves ("Merge too slow"): use a longer shutter.
+   (a short gap) and counted ("n late" in the result message); if that keeps
+   happening the session stops and saves ("Merge too slow"): use a longer
+   shutter.
+ - With short shutters the LCD may refresh in parts: merging the frames comes
+   first.
  - A few frames after the switch to the full-sensor mode Canon's Live View
    aborts one RAW transfer (6 rows arrive). Up to LCM61 that cost one real
    frame (a gap in light trails; Live Bulb skipped it). Since LCM62 the

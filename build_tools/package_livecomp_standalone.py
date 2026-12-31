@@ -46,7 +46,7 @@ def main():
         assert z.testzip() is None and set(z.namelist())==set(payload)
         for name,p in payload.items(): assert z.read(name)==p.read_bytes()
     # Every source and header of the module plus its documents.
-    docs=[n for n in ('Makefile','README.rst','INSTALL.txt','DEVELOPMENT.md','FULLRES.md') if (mod/n).exists()]
+    docs=[n for n in ('Makefile','README.rst','INSTALL.txt','DEVELOPMENT.md','FULLRES.md','HOW-IT-WORKS.md','HARDWARE-MERGE.md') if (mod/n).exists()]
     source_files=docs+sorted(p.name for p in list(mod.glob('*.c'))+list(mod.glob('*.h')))
     with zipfile.ZipFile(out/f'livecomp-{TAG}-source.zip','w',zipfile.ZIP_DEFLATED) as z:
         for name in source_files: z.write(mod/name,'modules/livecomp/'+name)

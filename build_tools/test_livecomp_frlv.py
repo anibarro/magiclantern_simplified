@@ -111,15 +111,15 @@ int main(void) {
     struct lc_frr_config c; struct lc_frr_stats st; memset(&st,0,sizeof(st));
     lc_frr_configure(&c,LC_FRR_FPS_DEFAULT);
     assert(c.raw_h==0x538 && c.raw_v==0xDB2 && c.timer_a==0x56B && c.timer_b==57635 && c.blanking==10);
-    for (unsigned i=0;i<LC_FRR_FPS_CHOICES;i++) {   /* menu order, 2 s ... 60 s (LCM64: 2 s back) */
-        static const unsigned ms[]={2000,2500,3000,4000,5000,6000,8000,10000,13000,15000,20000,25000,30000,40000,50000,60000};
+    for (unsigned i=0;i<LC_FRR_FPS_CHOICES;i++) {   /* menu order, 0.5 s (LCM72) ... 60 s */
+        static const unsigned ms[]={500,800,1000,1500,2000,2500,3000,4000,5000,6000,8000,10000,13000,15000,20000,25000,30000,40000,50000,60000};
         assert(LC_FRR_FPS_CHOICES==sizeof(ms)/sizeof(*ms) && lc_frr_timing[i].period_ms==ms[i]);
         /* timer A = k x 1388 - 1: the reference line time stretched k times */
         assert((lc_frr_timing[i].timer_a+1)%1388==0 && lc_frr_timing[i].timer_a<=0xFFFF);
         lc_frr_configure(&c,i);assert(c.blanking==10);          /* 100% exposure, no gap */
     }
-    assert(LC_FRR_TESTED<=LC_FRR_FPS_CHOICES && LC_FRR_FPS_DEFAULT<LC_FRR_TESTED);
-    assert(lc_frr_timing_of(99)==&lc_frr_timing[LC_FRR_FPS_DEFAULT] && lc_frr_timing[0].timer_a==0x56B);   /* LCM64: 2 s, k=1 */
+    assert(LC_FRR_SHORT<=LC_FRR_FPS_DEFAULT && LC_FRR_FPS_DEFAULT<LC_FRR_FPS_CHOICES);
+    assert(lc_frr_timing_of(99)==&lc_frr_timing[LC_FRR_FPS_DEFAULT] && lc_frr_timing[0].timer_a==0x56B);   /* k=1 */
     /* Reference EOS M CROP_Full_Res constants (crop_rec 5f0cda8), 3 fps. */
     c.timer_a=0x56B;c.timer_b=0x1E03;c.blanking=lc_frr_blanking(0x1E03,100);
     /* period = (A+1)(B+1) / 32 MHz, within 0.1% of the menu value */
@@ -200,6 +200,8 @@ void RegisterEDmacCompleteCBR(int ch,void (*cbr)(void*),void *ctx);
 void RegisterEDmacAbortCBR(int ch,void (*cbr)(void*),void *ctx);
 void RegisterEDmacPopCBR(int ch,void (*cbr)(void*),void *ctx);
 void ConnectWriteEDmac(unsigned ch,unsigned where);
+void ConnectReadEDmac(unsigned ch,unsigned where); void UnregisterEDmacCompleteCBR(int ch);
+uint32_t edmac_channel_to_index(uint32_t ch);
 void SetEDmac(unsigned ch,void *addr,struct edmac_info *info,int flags);
 void StartEDmac(unsigned ch,int flags);
 struct vram_info { uint8_t *vram; int width,pitch,height; };
@@ -225,6 +227,12 @@ FILE *FIO_CreateFile(const char *p); int FIO_WriteFile(FILE *f,const void *b,int
 FILE *FIO_OpenFile(const char *p,unsigned mode); int FIO_ReadFile(FILE *f,void *b,int n);
 void FIO_CloseFile(FILE *f); int FIO_GetFileSize(const char *p,uint32_t *s);
 int FIO_CreateDirectory(const char *p); int is_dir(const char *p);
+'''
+
+# Resource locks and EDMAC calls of the hardware merge (hw-merge.h).
+HW_RES = r'''
+unsigned lchw_hold(const uint32_t *ids,unsigned n,uint32_t *h);
+unsigned lchw_release(uint32_t h);
 '''
 
 SIM = r'''
@@ -284,6 +292,11 @@ static int gui_off,notify_while_hidden;
 void NotifyBox(int ms,const char *fmt,...){ (void)ms;(void)fmt; if (gui_off) notify_while_hidden++; }
 uint32_t edmac_get_address(uint32_t ch){ (void)ch; return 0; }
 struct vram_info *get_yuv422_vram(void){ return &vram; }
+#ifndef SIM_HW   /* no hardware merge in this simulation: test_livecomp_hwmerge.py has one */
+unsigned lchw_hold(const uint32_t *ids,unsigned n,uint32_t *h){ (void)ids;(void)n;(void)h;return 4; } unsigned lchw_release(uint32_t h){ (void)h;return 0; }
+void ConnectReadEDmac(unsigned ch,unsigned where){ (void)ch;(void)where; } void UnregisterEDmacCompleteCBR(int ch){ (void)ch; }
+uint32_t edmac_channel_to_index(uint32_t ch){ return ch; }
+#endif
 static void (*sim_cb)(void*);static void *sim_cb_ctx;
 void RegisterEDmacCompleteCBR(int ch,void (*cbr)(void*),void *ctx){ (void)ch; sim_cb=cbr; sim_cb_ctx=ctx; }
 void RegisterEDmacAbortCBR(int ch,void (*cbr)(void*),void *ctx){ (void)ch;(void)cbr;(void)ctx; }
@@ -431,7 +444,7 @@ int main(void)
     setvbuf(stdout,0,_IONBF,0);
     volatile unsigned cancel=0;const char *status="";
     struct lc_frlv_options o={LC_FRR_FPS_DEFAULT,6,0,1,LC_MODE_COMPOSITE,0,0,LC_FORMAT_DNG,0,
-        LC_INFO_BATTERY|LC_INFO_TEMP|LC_INFO_TIME|LC_INFO_FRAMES,1};   /* 2.5 s shutter, stop after 6 frames, Debug ON, composite */
+        LC_INFO_BATTERY|LC_INFO_TEMP|LC_INFO_TIME|LC_INFO_FRAMES,1,0};   /* 2.5 s shutter, stop after 6 frames, Debug ON, composite */
     sim_period_us=2500000;
     /* Happy path: composite of 6 frames, geometry from registers, restore,
      * unhook, DNG + LOG + CSV, every buffer freed. */
@@ -443,7 +456,7 @@ int main(void)
     assert(!unsafe && slurp_frames>=6 && unpatched==5 && zoom==1 && lv_dispsize==1);
     assert(slurp_w==(int)(w*14/8) && slurp_h==(int)h && allocs==frees);
     assert(strstr(status,"saved: 6 frames") && dng_bytes==2048+bytes && locked==0 && csv_written);
-    assert(!strstr(last_log,"HW_"));               /* no engine code in the product */
+    assert(strstr(last_log,"HW_merge_want_on_jobs_max_us_end_after_vsync_us_error_lost_slowed_unsafe: 0,0,0,"));   /* menu OFF: not touched */
     /* Output folder DCIM/LIVE (created), LOG next to the DNG with Debug. */
     assert(dirs_created==2 && dng_in_live && log_in_live && strstr(last_log,"DNG: B:/DCIM/LIVE/LVFR0000.DNG"));
     /* Fast start (LCM50): x5 entered at 3 fps, shutter switched in at a
@@ -687,10 +700,11 @@ int main(void)
     assert(!unsafe && nhooks==0 && strstr(status,"Global Draw"));gd_setting=0;
     /* Every sub-exposure choice runs; slower ones have longer timeouts. */
     for (unsigned i=0;i<LC_FRR_FPS_CHOICES;i++) {
-        reset();o.fps_index=i;sim_period_us=lc_frr_timing[i].period_ms*1000u;dng_size_ok=2048+bytes;
+        reset();o.fps_index=i;sim_period_us=MAX(2000u,lc_frr_timing[i].period_ms)*1000u;dng_size_ok=2048+bytes;   /* CPU merge: 2 s at least */
         unsafe=livecomp_frlv_run(&card,&o,&cancel,&status);
         printf("sub-exposure %u: %s\n",i,status);
         assert(!unsafe && strstr(status,"saved: 6 frames") && zoom==1);
+        assert(!strstr(status,"no hardware merge")==(i>=LC_FRR_SHORT));
     }
     o.fps_index=LC_FRR_FPS_DEFAULT;sim_period_us=2500000;
     /* No frame limit: runs until SET (simulated at frame 9), then saves. */
@@ -817,6 +831,7 @@ def main():
         sim = SIM.replace('static uint32_t *pdm_word(void){ static uint32_t w; return &w; }\n', '')
         # Hook list pointers are stored in 32-bit regs on the camera; on the host
         # the simulated lists live in a low static arena so they fit.
+        (tmp / 'hw-res.h').write_text(HW_RES)
         run(sim, 'sim', tmp, [str(tmp / 'fullres-lv-host.c'), '-no-pie'])
     print('PASS: full-res register rewriting matches the reference preset; simulated gate '
           'switches, captures, merges, saves, restores and unhooks; refusals and DMA quarantine')

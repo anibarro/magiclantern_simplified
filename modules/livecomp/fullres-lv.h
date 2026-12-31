@@ -18,7 +18,7 @@ struct lc_frlv_options {
     unsigned fps_index;    /* lc_frr_timing entry = sub-exposure length */
     unsigned limit;        /* frames to merge before stopping; 0 = no limit */
     unsigned preview_only; /* 1: one frame shown on the LCD until SET, nothing saved */
-    unsigned debug;        /* 1: LOG/CSV next to the DNG; 0: no log files at all */
+    unsigned debug;        /* 1: LOG/CSV next to the DNG; 0: none, and no diagnostic code runs */
     unsigned mode;         /* LC_MODE_COMPOSITE or LC_MODE_BULB */
     unsigned dark_frame;   /* 1: dark frames at the end (lens covered): Bulb N, Composite 1 */
     unsigned save_orig;    /* 1: also save LVBR/LVCR (unprocessed) and LVDK/LVCK (dark) */
@@ -26,6 +26,10 @@ struct lc_frlv_options {
     unsigned base_first;   /* 1: Live Composite takes the base frame, then waits for SET (LCM69) */
     unsigned info;         /* LC_INFO_* bits shown under the session line */
     unsigned battery_guard;/* 1: stop and save at the last (red) battery level (LCM71) */
+    unsigned hw_merge;     /* 1: merge in the image pipeline if it works (LCM72); shutters below 2 s need it */
+#ifdef LC_HWX
+    unsigned hw_lab;       /* research build: 1 = lab A, 2 = lab B (research/livecomp-hwx2) */
+#endif
 };
 /* Returns nonzero if DMA/hook ownership is uncertain; caller blocks retries. */
 unsigned livecomp_frlv_run(struct card_info *card,const struct lc_frlv_options *options,
