@@ -140,7 +140,7 @@ static void run(void *unused)
         (unsigned)base_first,(show_battery ? LC_INFO_BATTERY:0u)|(show_temp ? LC_INFO_TEMP:0u)|
         (show_time ? LC_INFO_TIME:0u)|(show_frames ? LC_INFO_FRAMES:0u),(unsigned)battery_stop
 #ifdef LC_HWX
-        ,(unsigned)hw_lab
+        ,hw_lab ? 3u:0u   /* labs 1 and 2 (LCX8) are answered */
 #endif
         };
 #ifdef LC_HWX
@@ -300,10 +300,10 @@ static struct menu_entry lv_children[]={
     {.name="Show frames",.priv=&show_frames,.max=1,.update=update_show_frames,
      .help="While running: Live Composite frame count on the status line."},
 #ifdef LC_HWX
-    {.name="HW merge lab",.priv=&hw_lab,.max=2,
-     .choices=CHOICES("OFF","A: subtract unit","B: max engine"),
+    {.name="HW merge lab",.priv=&hw_lab,.max=1,
+     .choices=CHOICES("OFF","C: vsync start"),
      .help="Research: SET runs the hardware-merge tests instead of a session (~1 min).",
-     .help2="Logs: DCIM/LIVE/LVHWLAB1/2. If it says reboot: take the battery out."},
+     .help2="Log: DCIM/LIVE/LVHWLAB3. If it says reboot: take the battery out."},
 #endif
     {.name="Debug",.priv=&debug,.max=1,
      .help="ON: write diagnostic LOG/CSV files next to the DNG (DCIM/LIVE).",

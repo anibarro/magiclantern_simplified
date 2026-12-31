@@ -1,6 +1,7 @@
-# Hardware-merge lab (LCX8)
+# Hardware-merge lab (LCX8, LCX9)
 
-Test build for the EOS M 2.0.2. **Nothing here has run on a camera yet.**
+Test builds for the EOS M 2.0.2. LCX8 (labs A, B) has run on the camera: results in
+`tests/livecomp/LCX8-camera`. **LCX9 (lab C, at the end) has not.**
 Background: `modules/livecomp/HARDWARE-MERGE.md` (section 5d summarises this).
 
 ## What the old engine job really is
@@ -78,5 +79,19 @@ one: in LCM28 a stuck channel with Live View paused needed a reboot.
     make -C modules/livecomp LC_HWX=1 build/module_complete
     python3 build_tools/test_livecomp_hwlab.py     # simulated pipeline
 
-Clean `modules/livecomp/build` when switching between this and the product.
+Clean `modules/livecomp/build` and `modules/build` when switching between this and the product.
 `native-max.c` is the copy from `../livecomp-hwx` with the extra channels.
+
+## Lab C (LCX9)
+
+LCX8 answered labs A and B (HARDWARE-MERGE.md 5d); the menu now runs lab C only,
+about one minute with Live View on and a few seconds paused. Files in
+`DCIM/LIVE`: `LVHWLAB3.LOG`, `.BNL` (Live View on), `.BNP` (paused).
+
+LOG columns: `test op` (0 = max, 1 = a+b-2048, 2 = a-b+2048), the start sequence
+(`struct hwl_sync` in hwx-lab.h: vds, delay, late, noreset, ccdsel, apply,
+quiet, drvlv, mask, slurp, rawtype), `rc us`, bytes written before the reads /
+after 5 ms / at the end, `done state aborts vsyncs`, then `dirty` (512-byte
+steps that changed, of 578) and `wrong` samples of 21,120. `EXACT` marks a
+start that works. BNL/BNP: for every test that wrote something, 8 bytes
+("HWBC", test number) and the first two output rows.

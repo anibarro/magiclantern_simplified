@@ -36,7 +36,13 @@ static void *fio_malloc(unsigned n) { uint32_t p=heap;heap+=(n+127)&~63u;assert(
 static void fio_free(void *p) { (void)p; }
 static void sync_caches(void) {}
 static unsigned clk;static unsigned get_us_clock(void) { return clk+=7; }
-static void msleep(unsigned ms) { clk+=ms*1000u; }
+static unsigned vsyncs,last_vsync_us;static void EngDrvOut(uint32_t a,uint32_t v);
+#define EngDrvOutLV EngDrvOut
+#define FRLV_RAW_TYPE_REG 0xC0F37014u
+#define FRLV_RAW_TYPE 0x10u
+static const uint32_t raw_write_chan=0x12;static uint32_t rawtype=0x10;
+static void vd(void) { while (clk-last_vsync_us>=333000u) { last_vsync_us+=333000u;vsyncs++; } }
+static void msleep(unsigned ms) { clk+=ms*1000u;vd(); }
 static void show_text(const char *s) { (void)s; }
 #define FILE_ int
 #define FILE void
@@ -48,8 +54,8 @@ static void FIO_CloseFile(void *f) { (void)f; }
 static uint32_t reg[0x4000];
 static uint32_t shamem_read(uint32_t a) { return reg[(a&0xFFFF)/4]; }
 /* simulated behaviour */
-enum { OK,NO_OUTPUT,STUCK,BUSY_LOCK,SWAPPED,WRONG_ORDER2,NARROW };
-static int behave;static unsigned locks;
+enum { OK,NO_OUTPUT,STUCK,BUSY_LOCK,SWAPPED,WRONG_ORDER2,NARROW,LATCH,TAP3 };
+static int behave;static unsigned locks,armed_vs,sim_phase;
 #define LIVECOMP_HWX_RES_H
 static unsigned hwx_hold(const uint32_t *ids,unsigned n,uint32_t *h)
 { assert(n<=16);for (unsigned i=0;i<n;i++) assert(ids[i]!=0x50005 && ids[i]!=5);if (behave==BUSY_LOCK) return 4;assert(!locks);locks=1;*h=1;return 0; }
@@ -57,10 +63,15 @@ static unsigned hwx_release(uint32_t h) { assert(h==1 && locks);locks=0;return 0
 static unsigned hwx_resource_list(uint32_t *a,uint32_t *b,unsigned n) { (void)n;a[0]=5;b[0]=1;return 1; }
 static uint32_t edmac_channel_to_index(uint32_t c) { return c==0x13 ? 10:c-28; }
 static struct { uint32_t addr,ptr,flags,state,bytes,conn;void (*cbr)(void *);void *ctx; } ch[64];
-static void EngDrvOut(uint32_t a,uint32_t v) { assert(locks);reg[(a&0xFFFF)/4]=v; }
+static void EngDrvOut(uint32_t a,uint32_t v) {
+    assert(locks);
+    if (a==FRLV_RAW_TYPE_REG) { rawtype=v;return; }
+    if (a==0xC0F08000u && v==1) armed_vs=vsyncs;
+    reg[(a&0xFFFF)/4]=v;
+}
 static void RegisterEDmacCompleteCBR(int c,void (*f)(void *),void *x) { ch[c].cbr=f;ch[c].ctx=x; }
 static void UnregisterEDmacCompleteCBR(int c) { ch[c].cbr=0; }
-static void ConnectWriteEDmac(unsigned c,unsigned w) { assert(c==0x13);ch[c].conn=w; }
+static void ConnectWriteEDmac(unsigned c,unsigned w) { assert((c==0x13 && w==16) || (c==0x12 && !w));ch[c].conn=w; }
 static void ConnectReadEDmac(unsigned c,unsigned w) { assert(c==40||c==41);ch[c].conn=w; }
 static void SetEDmac(unsigned c,void *a,struct edmac_info *i,int f)
 { assert(locks && !ch[c].state);ch[c].addr=ch[c].ptr=(uint32_t)(uintptr_t)a;ch[c].bytes=i->xb*(i->yb+1);ch[c].flags=(uint32_t)f;assert(ch[c].addr>=LOW && ch[c].addr+ch[c].bytes<=LOW+SPAN); }
@@ -72,26 +83,34 @@ static void finish(unsigned c) { ch[c].state=0;ch[c].ptr=ch[c].addr+ch[c].bytes;
 static void StartEDmac(unsigned c,int m)
 {
     (void)m;ch[c].state=1;
-    if (!(ch[40].state && ch[41].state && ch[0x13].state)) return;
+    const unsigned w=ch[0x12].state ? 0x12:0x13;
+    if (!(ch[40].state && ch[41].state && ch[w].state)) return;
     #define R(a) reg[((a)&0xFFFF)/4]
-    assert(R(0xC0F08000)==1 && R(0xC0F08060)==1 && R(0xC0F08070)==1 && R(0xC0F08120)==1);
+    assert(R(0xC0F08000)==1 && R(0xC0F08060)==1 && R(0xC0F08070)==1 && (R(0xC0F08120)==1)==(w==0x13));
     finish(40);finish(41);
     if (behave==NO_OUTPUT || behave==STUCK || R(0xC0F082D0)!=0) return;
-    assert(ch[0x13].conn==16 && ch[40].conn==0 && ch[41].conn==1);
-    const uint16_t *a=(void *)(uintptr_t)ch[40].addr,*b=(void *)(uintptr_t)ch[41].addr;uint16_t *o=(void *)(uintptr_t)ch[0x13].addr;
+    if (behave==LATCH && !sim_phase && vsyncs==armed_vs) return;      /* settings taken over at the vsync only */
+    if (w==0x12 && (behave!=TAP3 || rawtype!=3)) return;
+    if (w==0x13 && behave==TAP3 && !sim_phase) return;
+    assert(ch[40].conn==0 && ch[41].conn==1);
+    const uint16_t *a=(void *)(uintptr_t)ch[40].addr,*b=(void *)(uintptr_t)ch[41].addr;uint16_t *o=(void *)(uintptr_t)ch[w].addr;
     const int s=(int)(R(0xC0F08010)&(behave==NARROW ? 0x1FFFu:0x3FFFu)),l=(int)R(0xC0F08014);
-    for (unsigned k=0;k<ch[0x13].bytes/14;k++,a+=7,b+=7,o+=7) {
+    for (unsigned k=0;k<ch[w].bytes/14;k++,a+=7,b+=7,o+=7) {
         uint16_t x[8],y[8],z[8];lc_raw14_unpack(a,x);lc_raw14_unpack(b,y);
-        for (unsigned i=0;i<8;i++) { int v=(behave==SWAPPED ? y[i]-x[i]:x[i]-y[i])+s;z[i]=(uint16_t)(v<0 ? 0:v>l ? l:v); }
+        for (unsigned i=0;i<8;i++) { int v=(behave==SWAPPED ? y[i]-x[i]:x[i]-y[i])+s;
+            const int g=(s^0x2000)-0x2000;                       /* LCX8 on the camera: signed offset */
+            if (R(0xC0F08004)==0x31014u) v=MAX(x[i]+g,y[i]);
+            if (R(0xC0F08004)==0x1014u) v=x[i]+y[i]+g;
+            z[i]=(uint16_t)(v<0 ? 0:v>l ? l:v); }
         lc_raw14_pack(o,z);
         if (behave==WRONG_ORDER2 && ch[40].flags==0x20000000u) { uint16_t t=o[0];o[0]=o[1];o[1]=t; }
     }
-    finish(0x13);
+    finish(w);
 }
 #include "hwx-lab.h"
 static void reset(int b)
 {
-    memset(ch,0,sizeof(ch));memset(reg,0,sizeof(reg));locks=0;behave=b;heap=LOW+0x5000000u;hwl.alloc=0;hwl_n=0;
+    memset(ch,0,sizeof(ch));memset(reg,0,sizeof(reg));locks=0;behave=b;heap=LOW+0x5000000u;hwl.alloc=0;hwl_n=0;rawtype=0x10;sim_phase=0;
     for (unsigned i=0;i<G_N;i++) reg[(hwl_reg[i]&0xFFFF)/4]=0x100+i;
 }
 int main(void)
@@ -123,6 +142,27 @@ int main(void)
     }
     /* A unit Canon has running is never touched. */
     reset(OK);reg[0x8120/4]=1;assert(!hwl_phase(&card,1,0,&r,cap,acc) && !hwl.ndone && reg[0x8120/4]==1);
+    /* Lab C: finds the start that works, uses it for the whole frame. */
+    static const int cc[]={LATCH,TAP3,NO_OUTPUT,OK,STUCK};
+    for (unsigned k=0;k<COUNT(cc);k++) {
+        reset(cc[k]);clk=0;last_vsync_us=0;vsyncs=0;
+        uint32_t s=1;for (unsigned i=0;i<r.bytes/2;i++) { s=s*1103515245u+12345u;((uint16_t *)(void *)cap)[i]=(uint16_t)(s>>13); }
+        const unsigned u=hwl_phase(&card,3,0,&r,cap,acc),none=cc[k]==NO_OUTPUT || cc[k]==STUCK;
+        assert(u==(cc[k]==STUCK));
+        assert(hwl.full_ran[0]==!none && !hwl.full_bad[0]);
+        if (cc[k]==LATCH) assert(hwc_best.vds==1 && !hwc_best.slurp);
+        if (cc[k]==TAP3) assert(hwc_best.slurp && hwc_best.rawtype==3 && !hwc_best.vds);
+        if (cc[k]==OK) assert(!hwc_best.vds && !hwc_best.slurp);
+        if (none) assert(!hwl.lv_ok);
+        if (!u) {
+            assert(!locks && rawtype==0x10 && hwl_n<sizeof(hwl_text)-1024);
+            for (unsigned i=0;i<G_N;i++) assert(reg[(hwl_reg[i]&0xFFFF)/4]==0x100+i);
+            sim_phase=1;
+            assert(!hwl_phase(&card,3,1,&r,cap,acc));
+            if (!none) assert(hwl.full_ran[1] && !hwl.full_bad[1]);
+        }
+        printf("lab C case %d: %s (%d s)\n",cc[k],hwl_summary(),clk/1000000u);
+    }
     puts("PASS: hardware-merge lab logic (two-pass maximum exact, failures contained)");
     return 0;
 }

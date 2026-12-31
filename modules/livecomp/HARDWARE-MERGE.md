@@ -315,7 +315,7 @@ Conclusion for the FA path:
 - so the engine only helps frames shorter than ~2.5 s, where a 0.56 s gap
   is 20-40% of the time and shows as dashed trails.
 
-## 5d. LCX8: two routes not tried before (test build, no camera result yet)
+## 5d. LCX8: two routes not tried before
 
 `research/livecomp-hwx2/` (README there). With the register names from ML's
 QEMU sources the job of section 2 reads: UNPACK24 and DSUNPACK (inputs) ->
@@ -331,6 +331,38 @@ View the inputs run and the output half drops the data.
   to work in Live View, and 0x10, 0x14-0x16 were never run.
 
 Built with `make LC_HWX=1`; the product build does not contain it.
+
+Camera result (2026-12-31, `tests/livecomp/LCX8-camera`):
+
+- **Live View paused: route A works, one pass per operation**, 1.15 ms per 32
+  rows (~126 ms per frame by calculation, whole frame not run). Checked sample
+  by sample on 4 rows (21,120 samples) per setting; S is a signed 14-bit offset:
+
+  | DARK_MODE 0xC0F08004 | Output |
+  | --- | --- |
+  | 0x11014 | clip(a - b + S), dark frame subtraction |
+  | 0x31014 | max(a + S, b), Live Composite (measured with S = -1) |
+  | 0x01014 | clip(a + b + S), Live Bulb |
+
+  With DARK_KZMK_SAV A (0xC0F082A0) = 1 inputs of 0 stay 0 and other results
+  are at least 1; with 0 the subtraction was exact everywhere.
+- **Live View running: nothing written**, all 54 settings of A and channels
+  0x10, 0x13-0x16 of B; the inputs are consumed.
+- B paused: channel 5 writes, 0x13 does not and could not be aborted (reboot).
+- The screen was garbled during the run; Canon's own picture always is in this
+  mode and the lab draws no preview over it.
+
+## 5e. LCX9: start in step with the vsync (test build, no camera result yet)
+
+Every in-Live-View job so far started its reads right after writing the
+registers, and LCX2 saw output only at vsyncs. Hypothesis: with the sensor
+timing running, the units take over their settings at the vsync, when the
+inputs are already gone. Lab C arms the units, lets one or more vsyncs pass and
+then starts the reads, with variants (enable late, no unit reset, CCDSEL
+0xC0F08100, 0xC0F06000 = 1, Live View's own units off). It also tries the RAW
+slurp, which works in Live View, as the output, with all 64 values of its source
+selector 0xC0F37014, and looks for the sensor's own stream at DARK's output. A
+start that is exact is then used for a whole frame. Log `LVHWLAB3.LOG`.
 
 ## 6. Safety lessons
 

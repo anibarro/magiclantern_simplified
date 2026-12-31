@@ -102,7 +102,22 @@ static const struct hwl_cfg hwl_cfgs[]={
 #define HWL_CANDS 8u
 static const char *const hwl_cand[HWL_CANDS]={"a-b+S","b-a+S","max","min","a","b","zero","a+b-S"};
 
-struct hwl_run { unsigned rc,us,got,done,state,aborted; };
+struct hwl_run { unsigned rc,us,got,done,state,aborted,g0,g1,vds; };
+/* Lab C (LCX9): when and how a job starts relative to the vsync, where its
+ * output goes. NULL in hwl.sync = the plain job of lab A. */
+struct hwl_sync {
+    uint8_t vds;                     /* vsyncs to wait between arming and starting the reads */
+    uint8_t delay_ms;                /* then this long after the last vsync */
+    uint8_t late;                    /* 1: registers before that wait, unit enables after it */
+    uint8_t noreset;                 /* 1: do not reset the units before use */
+    uint8_t ccdsel;                  /* 0xC0F08100 during the job */
+    uint8_t apply;                   /* 1: 0xC0F06000=1 after arming (what ML's FPS code does in LV) */
+    uint8_t quiet;                   /* 1: Live View's own pre-processing units reset during the job */
+    uint8_t drvlv;                   /* 1: unit enables through EngDrvOutLV */
+    uint8_t mask;                    /* reads to start: 1 = a, 2 = b */
+    uint8_t slurp;                   /* 1: output through the RAW slurp (channel 0x12, connection 0) */
+    uint8_t rawtype;                 /* 0xC0F37014 for the slurp route */
+};
 static struct {
     uint8_t *alloc,*a,*b,*out;       /* uncached planes, 64-byte aligned */
     unsigned unsafe,ready,phase,exact,exact_max,ndone;
@@ -111,6 +126,9 @@ static struct {
     unsigned swap;                   /* 1: DARK gives b - a */
     int one;                         /* config that is a maximum by itself */
     unsigned full_us[2][2],full_bad[2],full_ran[2];
+    const struct hwl_sync *sync;     /* lab C */
+    const struct hwl_cfg *max_cfg;   /* lab C: the one-pass maximum */
+    unsigned lv_ok,partial;          /* lab C: exact jobs / jobs with any output in Live View */
 } hwl;
 static char hwl_text[40000];static unsigned hwl_n;
 /* The core does not export vsnprintf to modules. */
@@ -172,8 +190,27 @@ static unsigned hwl_lock(uint32_t *handle)
 static void hwl_units(unsigned on)
 {
     static const uint32_t u[4]={PACK16_ENB,DARK_ENB,DSUNPACK_ENB,UNPACK24_ENB};
-    if (on) for (unsigned i=0;i<4;i++) EngDrvOut(u[i],1);
+    const unsigned first=hwl.sync && hwl.sync->slurp;             /* slurp route: PACK16 stays out */
+    if (on) for (unsigned i=first;i<4;i++) { if (hwl.sync && hwl.sync->drvlv) EngDrvOutLV(u[i],1); else EngDrvOut(u[i],1); }
     else for (unsigned i=4;i-->0;) EngDrvOut(u[i],0x80000000u);
+}
+/* The pre-processing units Live View keeps started: SHAD, PACK32, DEFM, HIV,
+ * RSHD. Reset them only between two readouts, then start them again. */
+static void hwl_quiet(unsigned on)
+{
+    static const uint32_t u[5]={0xC0F08020u,0xC0F08090u,0xC0F08130u,0xC0F08180u,0xC0F08540u};
+    static uint32_t was[5];
+    for (unsigned i=0;i<5;i++) {
+        if (on) { was[i]=shamem_read(u[i]);if (was[i]==1) EngDrvOut(u[i],0x80000000u); }
+        else if (was[i]==1) EngDrvOut(u[i],1);
+    }
+}
+/* Wait for n vsyncs (bounded), then until ms after the last one. */
+static void hwl_wait_vd(unsigned n,unsigned ms)
+{
+    const unsigned v=vsyncs,t0=(unsigned)get_us_clock();
+    while (vsyncs-v<n && (unsigned)get_us_clock()-t0<1500000u) msleep(1);
+    while ((unsigned)get_us_clock()-last_vsync_us<ms*1000u && (unsigned)get_us_clock()-t0<2500000u) msleep(1);
 }
 /* Our own transfer only: the programmed address must still be ours. */
 static unsigned hwl_idle(unsigned ch,uint32_t addr,struct hwl_run *r)
@@ -190,14 +227,17 @@ enum { HR_LOCK=1,HR_BUSY=2,HR_TIMEOUT=4,HR_SHORT=8,HR_STUCK=16,HR_UNLOCK=32 };
 static unsigned hwl_job(const struct hwl_cfg *c,const void *a,const void *b,void *out,unsigned rows,unsigned timeout_us,struct hwl_run *r)
 {
     memset(r,0,sizeof(*r));
+    static const struct hwl_sync plain={.mask=3};
+    const struct hwl_sync *const y=hwl.sync ? hwl.sync:&plain;
+    const unsigned wr=y->slurp ? raw_write_chan:HWL_WR;
     uint32_t lock;
     if (hwl_lock(&lock)) return r->rc=HR_LOCK;
-    if (edmac_get_state(HWL_WR) || edmac_get_state(HWL_RA) || edmac_get_state(HWL_RB)) {
+    if (edmac_get_state(wr) || edmac_get_state(HWL_RA) || edmac_get_state(HWL_RB)) {
         r->rc=HR_BUSY;if (hwx_release(lock)) { r->rc|=HR_UNLOCK;hwl.unsafe=1; }
         return r->rc;
     }
     const uint32_t rf=c->rflags ? c->rflags:hwl.rf,wf=c->wflags ? c->wflags:hwl.wf;
-    hwl_units(0);
+    if (!y->noreset) hwl_units(0);
     uint32_t v[G_N];
     v[G_DS_SEL]=0;v[G_ISEL]=c->isel;v[G_ISEL2]=0;v[G_WISEL]=0;
     v[G_DSM]=v[G_UPM]=v[G_PM]=0x20;v[G_DSDM]=v[G_UPDM]=v[G_PDM]=c->dm;       /* 0x20: 14 bits */
@@ -205,37 +245,54 @@ static unsigned hwl_job(const struct hwl_cfg *c,const void *a,const void *b,void
     v[G_SETUP]=c->setup;v[G_LIMIT]=c->limit;v[G_SAT]=c->sat;
     v[G_KZA]=c->kz&1u;v[G_KZB]=c->kz>>1;v[G_PDEFM]=1;v[G_PILIM]=HWL_K;
     for (unsigned i=0;i<G_N;i++) EngDrvOut(hwl_reg[i],v[i]);
+    const uint32_t ccd0=shamem_read(0xC0F08100u);
+    if (y->ccdsel) EngDrvOut(0xC0F08100u,y->ccdsel);
+    if (y->slurp) EngDrvOut(FRLV_RAW_TYPE_REG,y->rawtype);
     const uint32_t pa=physical(a),pb=physical(b),po=physical(out),bytes=rows*HWL_PITCH;
     struct edmac_info info={0};info.xb=HWL_PITCH;info.yb=rows-1;
     hwl_cb=0;
-    RegisterEDmacCompleteCBR(HWL_WR,hwl_cbr,(void *)1);
+    RegisterEDmacCompleteCBR(wr,hwl_cbr,(void *)1);
     RegisterEDmacCompleteCBR(HWL_RA,hwl_cbr,(void *)2);
     RegisterEDmacCompleteCBR(HWL_RB,hwl_cbr,(void *)4);
-    ConnectWriteEDmac(HWL_WR,HWL_CONN_OUT);
+    ConnectWriteEDmac(wr,y->slurp ? 0:HWL_CONN_OUT);
     ConnectReadEDmac(HWL_RA,HWL_CONN_A);
     ConnectReadEDmac(HWL_RB,HWL_CONN_B);
-    SetEDmac(HWL_WR,(void *)(uintptr_t)po,&info,wf);
+    SetEDmac(wr,(void *)(uintptr_t)po,&info,wf);
     SetEDmac(HWL_RA,(void *)(uintptr_t)pa,&info,rf);
     SetEDmac(HWL_RB,(void *)(uintptr_t)pb,&info,rf);
-    const unsigned t0=(unsigned)get_us_clock();
-    StartEDmac(HWL_WR,0);
-    hwl_units(1);
-    StartEDmac(HWL_RA,2);
-    StartEDmac(HWL_RB,2);
+    if (y->quiet) hwl_quiet(1);
+    const unsigned v0=vsyncs;
+    unsigned t0=(unsigned)get_us_clock();
+    StartEDmac(wr,0);
+    if (!y->late) hwl_units(1);
+    if (y->apply) EngDrvOutLV(0xC0F06000,1);
+    if (y->vds) {
+        hwl_wait_vd(y->vds,y->delay_ms);
+        r->g0=physical((void *)(uintptr_t)edmac_get_pointer(wr))-po;   /* written before any input */
+        t0=(unsigned)get_us_clock();
+    }
+    if (y->late) hwl_units(1);
+    if (y->mask&1u) StartEDmac(HWL_RA,2);
+    if (y->mask&2u) StartEDmac(HWL_RB,2);
     while (!(hwl_cb&1u)) {
         const unsigned el=(unsigned)get_us_clock()-t0;
         if (el>timeout_us) break;
+        if (!r->g1 && el>5000u) r->g1=physical((void *)(uintptr_t)edmac_get_pointer(wr))-po;
         if (el>3000u) msleep(1);
     }
+    r->vds=vsyncs-v0;
     r->us=(unsigned)get_us_clock()-t0;r->done=hwl_cb;
-    r->state=edmac_get_state(HWL_WR)|edmac_get_state(HWL_RA)<<4|edmac_get_state(HWL_RB)<<8;
-    r->got=physical((void *)(uintptr_t)edmac_get_pointer(HWL_WR))-po;
+    r->state=edmac_get_state(wr)|edmac_get_state(HWL_RA)<<4|edmac_get_state(HWL_RB)<<8;
+    r->got=physical((void *)(uintptr_t)edmac_get_pointer(wr))-po;
     if (!(r->done&1u)) r->rc|=HR_TIMEOUT;
     if (r->got!=bytes) r->rc|=HR_SHORT;
     hwl_units(0);
+    if (y->quiet) hwl_quiet(0);
+    if (y->ccdsel) EngDrvOut(0xC0F08100u,ccd0);
+    if (y->slurp) EngDrvOut(FRLV_RAW_TYPE_REG,FRLV_RAW_TYPE);
     /* All three, whatever the first answers. */
-    const unsigned i0=hwl_idle(HWL_RA,pa,r),i1=hwl_idle(HWL_RB,pb,r),i2=hwl_idle(HWL_WR,po,r);
-    UnregisterEDmacCompleteCBR(HWL_WR);
+    const unsigned i0=hwl_idle(HWL_RA,pa,r),i1=hwl_idle(HWL_RB,pb,r),i2=hwl_idle(wr,po,r);
+    UnregisterEDmacCompleteCBR(wr);
     UnregisterEDmacCompleteCBR(HWL_RA);
     UnregisterEDmacCompleteCBR(HWL_RB);
     if (!i0 || !i1 || !i2) { r->rc|=HR_STUCK;hwl.unsafe=1;return r->rc; }   /* keep the lock */
@@ -310,7 +367,7 @@ static unsigned hwl_max(void *acc,void *frame,unsigned rows,unsigned us[2])
 {
     struct hwl_run r;us[0]=us[1]=0;
     if (hwl.one>=0) {
-        const unsigned e=hwl_job(&hwl_cfgs[hwl.one],acc,frame,acc,rows,1000000u,&r);
+        const unsigned e=hwl_job(hwl.max_cfg ? hwl.max_cfg:&hwl_cfgs[hwl.one],acc,frame,acc,rows,1000000u,&r);
         us[0]=r.us;return e;
     }
     const struct hwl_cfg *c=&hwl_cfgs[hwl.best];
@@ -364,6 +421,120 @@ static void hwl_full(const struct frlv_result *r,uint8_t *cap,uint8_t *acc)
     hwl_log("Full frame %d rows: rc %x, passes %d + %d us, wrong samples %d of %d\n",r->height,e,hwl.full_us[p][0],hwl.full_us[p][1],
         hwl.full_bad[p],HWL_BLOCKS*HWL_BROWS*HWL_WIDTH);
     fio_free(save);
+}
+/* ---- Lab C (LCX9): start the job in step with Live View's vsync ----
+ * LCX8 on the camera (tests/livecomp/LCX8-camera), Live View paused, one pass
+ * of 32 rows in 1.15 ms, signed 14-bit offset S, exact with KZMK_SAV = 0:
+ *   mode 0x11014: clip(a - b + S)     mode 0x01014: clip(a + b + S)
+ *   mode 0x31014: max(a + S, b)       (Canon's max job uses this mode, S = 0)
+ * With Live View running the inputs are swallowed and nothing is written.
+ * Every in-LV job so far started its reads right after writing the registers.
+ * LCX2 saw output only at vsyncs, so the units may take over their settings at
+ * the vsync, too late for inputs that are long gone. Not tried before: arm,
+ * let a vsync pass, then start the reads. Also: RAW slurp as the output (it
+ * works in Live View; its source selector 0xC0F37014 has other taps). */
+#define HWC_MAX 0x31014u
+#define HWC_SUM 0x01014u
+#define HWC_SUB 0x11014u
+#define HWC_CFG(m,s) {0,m,s,HWL_K,HWL_K,0,0,F2,F2}
+static const struct hwl_cfg hwc_cfg[3]={HWC_CFG(HWC_MAX,0),HWC_CFG(HWC_SUM,0x3800u),HWC_CFG(HWC_SUB,0x800u)};
+static const char *const hwc_op[3]={"max(a,b)","a+b-2048","a-b+2048"};
+static unsigned hwc_expect(unsigned op,unsigned a,unsigned b)
+{
+    return op==0 ? (a>b ? a:b):op==1 ? hwl_clip((int)(a+b)-2048,HWL_K):hwl_clip((int)a-(int)b+2048,HWL_K);
+}
+static const struct hwl_sync hwc_sync[]={
+    /* vds,delay,late,noreset,ccdsel,apply,quiet,drvlv,mask,slurp,rawtype */
+    {0,0,0,0,0,0,0,0,3,0,0},                             /* control: as in lab A */
+    {1,1,0,0,0,0,0,0,3,0,0},{1,20,0,0,0,0,0,0,3,0,0},{1,100,0,0,0,0,0,0,3,0,0},{1,200,0,0,0,0,0,0,3,0,0},
+    {2,1,0,0,0,0,0,0,3,0,0},{2,200,0,0,0,0,0,0,3,0,0},{3,200,0,0,0,0,0,0,3,0,0},
+    {1,1,1,0,0,0,0,0,3,0,0},{1,200,1,0,0,0,0,0,3,0,0},{2,200,1,0,0,0,0,0,3,0,0},
+    {0,0,0,1,0,0,0,0,3,0,0},{1,1,0,1,0,0,0,0,3,0,0},{1,200,0,1,0,0,0,0,3,0,0},
+    {0,0,0,0,0,1,0,0,3,0,0},{1,1,0,0,0,1,0,0,3,0,0},{1,200,0,0,0,1,0,0,3,0,0},
+    {0,0,0,0,0,0,0,1,3,0,0},{1,1,0,0,0,0,0,1,3,0,0},{1,200,0,0,0,0,0,1,3,0,0},
+    {0,0,0,0,1,0,0,0,3,0,0},{0,0,0,0,2,0,0,0,3,0,0},{0,0,0,0,3,0,0,0,3,0,0},
+    {1,200,0,0,1,0,0,0,3,0,0},{1,200,0,0,2,0,0,0,3,0,0},{1,200,0,0,3,0,0,0,3,0,0},
+    /* does the sensor's own stream come through? no input, one input */
+    {1,1,0,0,0,0,0,0,0,0,0},{1,1,0,0,0,0,0,0,2,0,0},{1,1,0,0,0,0,0,0,1,0,0},
+    {1,1,0,0,1,0,0,0,0,0,0},{1,1,0,0,1,0,0,0,2,0,0},
+};
+#define HWC_SYNCS ((unsigned)COUNT(hwc_sync))
+static struct hwl_sync hwc_best;     /* first start sequence that is exact in Live View */
+static unsigned hwc_wrong(unsigned op,unsigned rows)
+{
+    unsigned bad=0;
+    for (unsigned y=0;y<rows;y+=8) for (unsigned x=0;x<HWL_WIDTH;x+=8) {
+        uint16_t o[8];lc_raw14_unpack((const uint16_t *)(void *)(hwl.out+y*HWL_PITCH+x/8*14),o);
+        for (unsigned i=0;i<8;i++) { unsigned a,b;hwl_value(x+i,y,&a,&b);bad+=o[i]!=hwc_expect(op,a,b); }
+    }
+    return bad;
+}
+/* One job, one log line. Returns 1 if complete and exact. */
+static unsigned hwc_try(unsigned n,unsigned op,const struct hwl_sync *y,unsigned timeout_us,FILE *bin)
+{
+    struct hwl_run r;
+    memset(hwl.out,HWL_GUARD,HWL_PLANE);
+    /* After the readout, with 60 ms or more left before the next vsync. */
+    if (!hwl.phase) hwl_wait_vd((unsigned)get_us_clock()-last_vsync_us>265000u,200);
+    hwl.sync=y;hwl_job(&hwc_cfg[op],hwl.a,hwl.b,hwl.out,HWL_ROWS,timeout_us,&r);hwl.sync=NULL;
+    const unsigned bad=hwc_wrong(op,HWL_ROWS),good=!r.rc && !bad;
+    unsigned dirty=0;
+    for (unsigned k=0;k<HWL_ROWS*HWL_PITCH;k+=512) dirty+=hwl.out[k]!=HWL_GUARD || hwl.out[k+1]!=HWL_GUARD;
+    hwl_log("%d %d %d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%x | %x %d %d,%d,%d %x %x %d %d | %d %d %s\n",n,op,
+        y->vds,y->delay_ms,y->late,y->noreset,y->ccdsel,y->apply,y->quiet,y->drvlv,y->mask,y->slurp,y->rawtype,
+        r.rc,r.us,r.g0,r.g1,r.got,r.done,r.state,r.aborted,r.vds,dirty,bad,good ? "EXACT":"");
+    /* First 2 rows of anything that wrote, for the computer. */
+    if (bin && dirty) { uint32_t h[2]={0x43425748u,n};FIO_WriteFile(bin,h,sizeof(h));FIO_WriteFile(bin,hwl.out,2*HWL_PITCH); }
+    if (!hwl.phase) { hwl.lv_ok+=good;hwl.partial+=dirty!=0; }
+    if (good && !hwl.phase && !hwc_best.mask) hwc_best=*y;
+    return good;
+}
+static void hwc_run(struct card_info *card,const struct frlv_result *r,uint8_t *cap,uint8_t *acc)
+{
+    static const struct hwl_sync plain={.mask=3};
+    static char line[48];
+    char p[48];hwl_path(p,sizeof(p),card,hwl.phase ? "BNP":"BNL");
+    FILE *bin=FIO_CreateFile(p);
+    if (bin==(void *)-1) bin=NULL;
+    hwl_log("test op vds,delay,late,noreset,ccdsel,apply,quiet,drvlv,mask,slurp,rawtype | rc us before,5ms,end done state aborts vsyncs | dirty wrong(of 21120)\n");
+    unsigned n=0,paused_ok=0;
+    if (!hwl.phase) {
+        memset(&hwc_best,0,sizeof(hwc_best));
+        for (unsigned i=0;i<HWC_SYNCS && !hwl.unsafe && !ml_shutdown_requested;i++,n++) {
+            snprintf(line,sizeof(line),"HW lab C: start %d/%d",i+1,HWC_SYNCS);show_text(line);
+            /* No or one input: follow it over a whole frame. */
+            hwc_try(n,0,&hwc_sync[i],hwc_sync[i].mask==3 ? HWL_TIMEOUT_US:700000u,bin);
+            if (i%8==7) hwl_flush(card);
+        }
+        hwl_flush(card);
+        /* RAW slurp as output: every source of its selector, idle window. */
+        for (unsigned i=0;i<128 && !hwl.unsafe && !ml_shutdown_requested;i++,n++) {
+            struct hwl_sync y={.mask=3,.slurp=1};y.rawtype=(uint8_t)(i&63u);
+            if (i>=64) { y.vds=1;y.delay_ms=200; }       /* second round: armed one vsync ahead */
+            snprintf(line,sizeof(line),"HW lab C: tap %d/128",i+1);show_text(line);
+            hwc_try(n,0,&y,HWL_TIMEOUT_US,bin);
+            if (i%16==15) hwl_flush(card);
+        }
+        /* Last: Live View's own units off for the length of one job. */
+        static const struct hwl_sync q[2]={{.quiet=1,.mask=3},{.quiet=1,.mask=3,.noreset=1}};
+        show_text("HW lab C: units off");
+        for (unsigned i=0;i<2 && !hwl.unsafe && !ml_shutdown_requested;i++,n++) hwc_try(n,0,&q[i],HWL_TIMEOUT_US,bin);
+        hwl_flush(card);
+        if (hwc_best.mask && !hwl.unsafe) for (unsigned op=1;op<3;op++,n++) hwc_try(n,op,&hwc_best,HWL_TIMEOUT_US,bin);
+        hwl_log("Live View: exact %d, any output %d\n",hwl.lv_ok,hwl.partial);
+    } else {
+        for (unsigned op=0;op<3 && !hwl.unsafe;op++,n++) paused_ok+=hwc_try(n,op,&plain,HWL_TIMEOUT_US,bin);
+        hwl_log("Paused: exact %d of 3\n",paused_ok);
+    }
+    if (bin) FIO_CloseFile(bin);
+    hwl_flush(card);
+    /* A whole 32 MB frame, one pass. */
+    if (!hwl.unsafe && r->pitch==HWL_PITCH && (hwl.phase ? paused_ok:hwc_best.mask)) {
+        hwl.one=0;hwl.max_cfg=&hwc_cfg[0];
+        hwl.sync=hwl.phase ? &plain:&hwc_best;
+        hwl_full(r,cap,acc);
+        hwl.sync=NULL;hwl.max_cfg=NULL;hwl.one=-1;
+    }
 }
 #ifdef LC_HWX_NATIVE
 /* B: Canon's max job (native-max.c), 64 rows, then a whole frame. */
@@ -429,14 +600,14 @@ static void hwl_native(struct card_info *card,const struct frlv_result *r,uint8_
     if (!hwl.unsafe && lc_native_engine_close()) hwl.unsafe=1;
 }
 #endif
-/* lab: 1 = A, 2 = B. phase 0: x5 full-res Live View running at 3 fps;
+/* lab: 1 = A, 2 = B, 3 = C. phase 0: x5 full-res Live View running at 3 fps;
  * phase 1: Live View paused by the caller. Returns 1 if DMA is uncertain. */
 static unsigned hwl_phase(struct card_info *card,unsigned lab,unsigned phase,const struct frlv_result *r,uint8_t *cap,uint8_t *acc)
 {
     if (!phase) {
         uint8_t *keep=hwl.alloc;                         /* never freed: a stuck DMA may own it */
         memset(&hwl,0,sizeof(hwl));hwl.alloc=keep;hwl.ready=lab;hwl_n=0;
-        hwl_log(LIVECOMP_BUILD_ID "\nHardware-merge lab %s\n",lab==2 ? "B: max job on other channels":"A: DARK subtract route");
+        hwl_log(LIVECOMP_BUILD_ID "\nHardware-merge lab %s\n",lab==3 ? "C: start in step with the vsync":lab==2 ? "B: max job on other channels":"A: DARK subtract route");
         if (!hwl.alloc) hwl.alloc=fio_malloc(3*(HWL_PLANE+128)+64);
         if (!hwl.alloc) { hwl_log("No memory\n");hwl_flush(card);return 0; }
         uint8_t *p=hwl_uncached((void *)(((uintptr_t)hwl.alloc+63)&~(uintptr_t)63));
@@ -464,8 +635,8 @@ static unsigned hwl_phase(struct card_info *card,unsigned lab,unsigned phase,con
         if (e[0]==1 || e[1]==1 || e[2]==1 || e[3]==1) hwl_log("Refused: units in use %x %x %x %x\n",e[0],e[1],e[2],e[3]);
         else {
             for (unsigned i=0;i<G_N;i++) hwl_saved[i]=shamem_read(hwl_reg[i]);
-            hwl_sweep(card);
-            hwl_full(r,cap,acc);
+            if (lab==3) hwc_run(card,r,cap,acc);
+            else { hwl_sweep(card);hwl_full(r,cap,acc); }
             uint32_t lock;                               /* units powered while restoring */
             if (!hwl.unsafe && !hwl_lock(&lock)) {
                 for (unsigned i=0;i<G_N;i++) EngDrvOut(hwl_reg[i],hwl_saved[i]);
@@ -481,7 +652,12 @@ static const char *hwl_summary(void)
 {
     static char s[96];
     const unsigned t0=(hwl.full_us[0][0]+hwl.full_us[0][1])/1000u,t1=(hwl.full_us[1][0]+hwl.full_us[1][1])/1000u;
-    snprintf(s,sizeof(s),"HW lab %s: LV %s %d ms, paused %s %d ms",hwl.ready==2 ? "B":"A",
+    if (hwl.ready==3) {
+        snprintf(s,sizeof(s),"HW lab C: LV exact %d, partial %d, frame %s %d ms; paused %s %d ms",hwl.lv_ok,hwl.partial-MIN(hwl.lv_ok,hwl.partial),
+            !hwl.full_ran[0] ? "-":hwl.full_bad[0] ? "WRONG":"OK",t0,!hwl.full_ran[1] ? "-":hwl.full_bad[1] ? "WRONG":"OK",t1);
+        return s;
+    }
+    snprintf(s,sizeof(s),"HW lab %s: LV %s %d ms, paused %s %d ms",hwl.ready==3 ? "C":hwl.ready==2 ? "B":"A",
         !hwl.full_ran[0] ? "no merge":hwl.full_bad[0] ? "WRONG":"MERGE OK",t0,!hwl.full_ran[1] ? "no merge":hwl.full_bad[1] ? "WRONG":"OK",t1);
     return s;
 }
