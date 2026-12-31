@@ -419,7 +419,7 @@ Result (`tests/livecomp/LCX11-camera`): `0xC0F07000=0` for 23 ms made that frame
 **bit 0 of 0xC0F01000** opened it (9 of 9 jobs exact), and that ended the vsyncs
 for good, also after the bit was set again. Every other word and bit did nothing.
 
-## 5h. LCX12: the timing block (test build, no camera result yet)
+## 5h. LCX12: the timing block (camera result: Live View survives, route closed)
 
 Assumption to test: bit 0 of 0xC0F01000 clocks the timing block (0xC0F06000 to
 0xC0F07FFF), which loses its words without the clock. Lab F tries three ways:

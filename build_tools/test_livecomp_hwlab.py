@@ -43,7 +43,7 @@ static unsigned vsyncs,last_vsync_us;static void EngDrvOut(uint32_t a,uint32_t v
 static const uint32_t raw_write_chan=0x12;static uint32_t rawtype=0x10;
 #define FRLV_VSYNC_RING 32u
 /* Frame timing: 7000=0 holds it; without bit 0 of 1000 the block forgets its words. */
-static unsigned tg_ok=1;
+static unsigned tg_ok=1,key;
 static unsigned frozen,dead,hold_t,holds,vsync_us[32],in_flight,done_pointer;static uint8_t *capture_target;
 static unsigned frame_interval_ms(unsigned n) { return n<2 ? 0:(vsync_us[(n-1)%32]-vsync_us[(n-2)%32])/1000u; }
 static void vd(void) { if (holds && (frozen || dead)) return;while (clk-last_vsync_us>=333000u) { last_vsync_us+=333000u;vsync_us[vsyncs%32]=last_vsync_us;vsyncs++;in_flight=0; } }
@@ -65,7 +65,7 @@ static void FIO_CloseFile(void *f) { (void)f; }
 static uint32_t reg[0x10000];
 static uint32_t shamem_read(uint32_t a) { return reg[(a&0x3FFFF)/4]; }
 /* simulated behaviour */
-enum { OK,NO_OUTPUT,STUCK,BUSY_LOCK,SWAPPED,WRONG_ORDER2,NARROW,LATCH,TAP3,CLOCK,WORD,PULSE,NOHOLD };
+enum { OK,NO_OUTPUT,STUCK,BUSY_LOCK,SWAPPED,WRONG_ORDER2,NARROW,LATCH,TAP3,KEY,KEYCLK,ALLOFF,NOHOLD };
 static int behave;static unsigned locks,armed_vs,sim_phase;
 #define LIVECOMP_HWX_RES_H
 static unsigned hwx_hold(const uint32_t *ids,unsigned n,uint32_t *h)
@@ -81,6 +81,9 @@ static void EngDrvOut(uint32_t a,uint32_t v) {
         if (v && frozen) { frozen=0;last_vsync_us+=clk-hold_t; }
     }
     if (holds && a==0xC0F01000u && !(v&1u) && !dead) { dead=1;tg_ok=0;frozen=0; }
+    if (holds && a==0xC0F01004u && v==0x400u) key|=1;
+    if (holds && a==0xC0F01000u && !(v&(1u<<5)) && (v&1u)) key|=2;
+    if (holds && a==0xC0F01000u && v==0x8400u) key|=4;
     if (holds && a==0xC0F06014u && (reg[0x1000/4]&1u)) tg_ok=1;
     if (holds && a==0xC0F07000u && v && dead && tg_ok) { dead=0;last_vsync_us=clk; }
     if (a==FRLV_RAW_TYPE_REG) { rawtype=v;return; }
@@ -107,9 +110,10 @@ static void StartEDmac(unsigned c,int m)
     assert(R(0xC0F08000)==1 && R(0xC0F08060)==1 && R(0xC0F08070)==1 && (R(0xC0F08120)==1)==(w==0x13));
     finish(40);finish(41);
     if (behave==NO_OUTPUT || behave==STUCK || R(0xC0F082D0)!=0) return;
-    if (behave==CLOCK && (reg[0x1000/4]&1u)) return;                /* open only without the clock */
-    if (behave==WORD && !(frozen && !reg[0x7138/4])) return;
-    if (behave==PULSE && !(frozen && (hold_t-last_vsync_us<60u || last_vsync_us+333000u-hold_t<20u))) return;
+    /* The key: a unit that lost its state without its clock; then open while the timing stands. */
+    if (behave==KEY && !(key&1u && (frozen || dead))) return;
+    if (behave==KEYCLK && !(key&2u && dead)) return;
+    if (behave==ALLOFF && !(key&4u && (frozen || dead))) return;
     if (behave==NOHOLD) return;
     if (behave==LATCH && !sim_phase && vsyncs==armed_vs) return;      /* settings taken over at the vsync only */
     if (w==0x12 && (behave!=TAP3 || rawtype!=3)) return;
@@ -188,26 +192,27 @@ int main(void)
         }
         printf("lab C case %d: %s (%d s)\n",cc[k],hwl_summary(),clk/1000000u);
     }
-    /* Lab F: each of the three ways is found and merges a whole frame; Live
-     * View is started again when it stopped. */
-    static const int ec[]={CLOCK,WORD,PULSE,NOHOLD};
+    /* Lab G: the hold that leaves the route open is found, a whole frame is
+     * merged with it, every register comes back and Live View goes on. */
+    static const int ec[]={KEY,KEYCLK,ALLOFF,NOHOLD};
+    static const char *const how[]={"Whole frame with 7000=0:","Whole frame with clock bit 0 off:","Whole frame with",0};
     simbytes=r.bytes;
     for (unsigned k=0;k<COUNT(ec);k++) {
-        reset(ec[k]);holds=1;clk=0;last_vsync_us=0;vsyncs=0;frozen=dead=0;tg_ok=1;
+        reset(ec[k]);holds=1;clk=0;last_vsync_us=0;vsyncs=0;frozen=dead=0;tg_ok=1;key=0;
         reg[0x7000/4]=1;reg[0x6004/4]=1;reg[0x6014/4]=0x7813;reg[0x7138/4]=0xc;reg[0x1000/4]=0x2405b6e7;reg[0x1004/4]=0x240536e7;
         uint32_t s=1;for (unsigned i=0;i<r.bytes/2;i++) { s=s*1103515245u+12345u;((uint16_t *)(void *)cap)[i]=(uint16_t)(s>>13); }
-        assert(!hwl_phase(&card,6,0,&r,cap,acc));
+        assert(!hwl_phase(&card,7,0,&r,cap,acc));
         assert(reg[0x7000/4]==1 && reg[0x6004/4]==1 && reg[0x6014/4]==0x7813 && reg[0x7138/4]==0xc && reg[0x1000/4]==0x2405b6e7 && reg[0x1004/4]==0x240536e7);
-        if (ec[k]!=NOHOLD) assert(hwl.full_ran[0] && !hwl.full_bad[0]);else assert(!hwl.full_ran[0]);
-        assert(!strstr(hwl_text,"ended early") && strstr(hwl_text,"Whole frame with")==(ec[k]==NOHOLD ? 0:strstr(hwl_text,ec[k]==CLOCK ? "Whole frame with clock":ec[k]==WORD ? "Whole frame with 7000=0 7138":"Whole frame with 7000=0 at")));
+        if (how[k]) assert(hwl.full_ran[0] && !hwl.full_bad[0] && strstr(hwl_text,how[k]));else assert(!hwl.full_ran[0] && !strstr(hwl_text,"Whole frame"));
+        assert(!strstr(hwl_text,"ended early"));
         const int p0=pauses;
         dead=1;tg_ok=0;hwl_finish(&card);assert(pauses==p0 && !dead && !locks);                 /* the replay is enough */
         assert(hwl_n<sizeof(hwl_text)-1024);
-        printf("lab F case %d: %s, log %d bytes (%d s)\n",ec[k],hwl_summary(),hwl_n,clk/1000000u);
-        if (ec[k]==PULSE || ec[k]==CLOCK) puts(strstr(hwl_text,"Frame 333"));
+        printf("lab G case %d: %s, log %d bytes (%d s)\n",ec[k],hwl_summary(),hwl_n,clk/1000000u);
+        if (ec[k]!=KEY) puts(strstr(hwl_text,"Frame before"));
         holds=0;
     }
-    hwl_failed(&card,6,"test");assert(strstr(hwl_text,"Screen: test"));
+    hwl_failed(&card,7,"test");assert(strstr(hwl_text,"Screen: test"));
     puts("PASS: hardware-merge lab logic (two-pass maximum exact, failures contained)");
     return 0;
 }
