@@ -223,19 +223,31 @@ behind `CONFIG_XPAN`. Other cameras are unaffected (`CONFIG_EOSM`).
 | `src/xpan-live-native.c`, `src/xpan-live-neutral*.inc` | the same table on the Live View / movie path |
 | `src/xpan-live-color-probe.c` | guarded hooks at Canon's LCD colour-transfer writes, used by the above |
 | `src/xpan-native-jpeg.c` | 65:24 crop of Canon's JPEG encoder and JPEG/CR2 metadata |
-| `src/xpan-film-grain.c` | film grain through Canon's grain engine, watermark blend |
+| `src/xpan-film-grain.c` | film grain (CPU or Canon's grain engine), halation, watermark blend |
+| `src/xpan-film-pixels.inc`, `src/xpan-halation.inc` | the pixel loops of Film grain and Halation |
 | `src/property.c`, `src/propvalues.c`, `src/shoot.c`, `src/gui-common.c`, `src/tweaks.c`, `src/zebra.c`, ... | small hooks: property allow-list, key routing, display filter, 1:1 movie crop |
 
-## Halation (2026-11-13, works on the EOS M; faster loops 2026-12-24)
+## Halation (2026-11-13, works on the EOS M; faster loops 2026-12-24 and 2026-12-31)
 
 XPan > **Halation** (right below Film grain), SET: ON/OFF, PLAY: **Strength** 1-100 % (default 50; 70 % = the prototype's strength 1.0). A red-orange glow around strong highlights, as on film without an anti-halation layer; the highlight itself stays white, nothing under the threshold changes. Saved JPEG only, with XPan on, in photo mode.
 
-* Same result as the M50's pixel code (camera-tested there), in faster loops (`src/xpan-halation.inc`); `build_tools/xpan_halation_test.c` runs it on the host at every build (`build_xpan.sh`), `build_tools/xpan_halation_proto.py` is the offline prototype.
+* The look of the M50's pixel code (camera-tested there), in faster loops (`src/xpan-halation.inc`); `build_tools/xpan_halation_test.c` runs it on the host at every build (`build_xpan.sh`), `build_tools/xpan_halation_proto.py` is the offline prototype.
 * EOS M: in Canon's capture hook on the finished YUV image, the same descriptor checks as the Film grain, before the grain and the watermark (both go over the glow), only on the rows the JPEG keeps (65:24: the 1920-row crop). One task, in place on the uncached buffer, like `film_apply`: histogram of every 8th row -> white, 1/16 key map, blur, then the glow.
 * Memory: heap only while Halation is ON (about 280 KB in three blocks).
 * The menu help shows the last photo's time, white and share of pixels changed. The user reports several seconds per photo with the first version.
-* Speed (2026-12-24, camera time not measured yet): the output is unchanged, bit for bit. The image sits in uncached memory, so it is read and written 8 words at a time instead of one; parts without glow are not read a second time; cells without a highlight are rejected with one test; the glow itself uses stepped positions, fewer table lookups and the ARM's one-cycle multiplies. In an ARM emulator with an estimated memory cost, on three made-up 65:24 scenes, the work drops to about 1/2.7 (night, many lamps), 1/3.9 (landscape, few highlights) and 1/1.9 (a third of the image glowing). To compare on the camera: same scene, same settings, old and new build, the time in the Halation menu help.
-* Tests: `xpan_halation_test.c` keeps the first version as the reference and compares every word; `build_tools/xpan_halation_arm_test.py` does the same with the camera's compiler flags and assembly in an emulator (skipped without the Python package `unicorn`).
+* Speed: see "Faster grain and halation" below.
+* Tests: `xpan_halation_test.c` keeps the first version as the reference. Highlight pixels must be equal; the rest may not be further from the exact formula than the first version (mean 0.32 against 0.36 levels, most 2.9 against 5.1). `build_tools/xpan_halation_arm_test.py` runs the camera's build of the halation and grain loops, with its assembly, in an emulator (skipped without the Python package `unicorn`).
+
+## Faster grain and halation (2026-12-31, not camera-tested yet)
+
+Grain type *Film* and Halation are per-pixel work for the CPU: 5 million words in 65:24, 10 million in 3:2. Both are computed after Canon has developed the picture and before it encodes the JPEG.
+
+* **Film grain**, same result bit for bit (`src/xpan-film-pixels.inc`): 8 words per memory access instead of one, a multiply-accumulate per pixel in assembly, no texture wrapping.
+* **Halation**: the glow colour is worked out once per 16 x 16 cell instead of per pixel pair, and the change of a colour value comes from a table instead of a linear-light blend; dark cells are skipped faster when the map is made.
+* **Watermark**: its wait for Canon's writer (up to 0.4 s) now counts from the start of the photo's processing, so after grain or halation there is none.
+* Canon may still be writing the lower rows when XPan's hook starts. Halation samples the picture before and after making its map and repeats the part that changed; Film grain does so for each row.
+* Estimates, from the camera's code in an ARM emulator with memory costs based on measurements on the EOS M (livecomp LCB1-3), 65:24: grain 2.5 -> 0.9 s; halation 3.0 -> 1.5 s with a fifth of the picture glowing, 5.4 -> 2.7 s with half. 3:2 takes 1.8 times as long. The real times are in the menu help of *Grain type* and *Halation*.
+* **Dedicated hardware.** Grain type *Canon* already runs on Canon's image engine: it subtracts a noise plane from the luma and applies a tone table. It cannot make the *Film* grain, whose strength follows each pixel's brightness, nor the glow, which changes the colour depending on the picture's own colour. Canon's other known engine (`research/livecomp-hwx`, commit `23c2c5354`) takes the maximum of two RAW pictures. The DMA channels only copy.
 
 ## Video LUT selector (2026-11-13, not camera-tested on the EOS M)
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Run the ARM build of the halation code (its assembly too) in an emulator.
+"""Run the ARM build of the halation or grain code, with its assembly, in an
+emulator.
 
-xpan_halation_arm_test.py TEST.elf   (built by xpan_host_tests.sh)
+xpan_halation_arm_test.py TEST.elf NAME   (built by xpan_host_tests.sh)
 Needs the Python package "unicorn"; says so and passes when it is missing.
 """
 import subprocess, sys
@@ -9,7 +10,7 @@ try:
     from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM
     from unicorn.arm_const import UC_ARM_REG_SP, UC_ARM_REG_LR, UC_ARM_REG_R0, UC_ARM_REG_PC
 except ImportError:
-    print("skipped: ARM halation test (pip install unicorn)")
+    print("skipped: ARM", sys.argv[2], "test (pip install unicorn)")
     sys.exit(0)
 elf = open(sys.argv[1], "rb").read()
 word = lambda a, n=4: int.from_bytes(elf[a:a + n], "little")
@@ -28,6 +29,6 @@ uc.reg_write(UC_ARM_REG_LR, end)
 uc.emu_start(sym["arm_main"], end)
 bad = uc.reg_read(UC_ARM_REG_R0)
 if uc.reg_read(UC_ARM_REG_PC) != end or bad:
-    print("FAIL: ARM halation code, result", bad)
+    print("FAIL: ARM", sys.argv[2], "code, result", bad)
     sys.exit(1)
-print("ok: the ARM build gives the reference's result, bit for bit (24 images)")
+print("ok: the camera's build of the", sys.argv[2], "code gives the same result")

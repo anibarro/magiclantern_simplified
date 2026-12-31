@@ -1,7 +1,7 @@
 /* Host test of src/xpan-halation.inc (README-XPAN-M50.md "Halation").
  *
  *   xpan_halation_test selftest
- *       synthetic 6000 x 4000 night scene in Canon's YCbCr 4:2:2 words:
+ *       synthetic 6000 x 3888 night scene in Canon's YCbCr 4:2:2 words:
  *       checks the glow is red-orange outside a lamp, the lamp core and far
  *       pixels unchanged, and an image without highlights untouched; run by
  *       build_xpan.sh.
@@ -10,7 +10,10 @@
  *       for comparing with build_tools/xpan_halation_proto.py.
  *
  * Every run also goes through ref_*: the first, camera-tested version of the
- * pixel code, one word at a time. The result must be the same, bit for bit. */
+ * pixel code, one word at a time. Words with a highlight pixel must be the
+ * same, bit for bit. For the others the faster code rounds differently: both
+ * are compared with the same formula in floating point, and the faster one
+ * may not be further from it (check_quality). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -100,12 +103,85 @@ static void ref_run(struct hal_job *j, uint32_t *img, unsigned width, unsigned r
     for (unsigned y=0;y<rows;y++) { ref_hal_row_prep(j,y,ri,rt); ref_hal_row(j,img+y*pitch,img+y*pitch,ri,rt); }
 }
 
+/* The formula without rounding (glow as in ref_hal_row), then Y0 Y1 U V. */
+static double ideal_code(const uint8_t *m, unsigned stride, unsigned w, unsigned h, int px, int py)
+{
+    unsigned c0,c1,f,r0,r1,g;
+    hal_pos(px,w,&c0,&c1,&f); hal_pos(py,h,&r0,&r1,&g);
+    return ((m[r0*stride+c0]*(256.0-g)+m[r1*stride+c0]*g)*(256.0-f)+(m[r0*stride+c1]*(256.0-g)+m[r1*stride+c1]*g)*f)/65536.0;
+}
+static double inv22[65537];
+static void ideal(const struct hal_job *j, uint32_t w, unsigned x, unsigned y, double *o)
+{
+    const double gi=pow(ideal_code((const uint8_t *)j->acc,HAL_STRIDE,j->mw,j->mh,(int)(32*x)-112,(int)(2*y+1)*8-128)/255,2.2);
+    const double gt=pow(ideal_code((const uint8_t *)j->tail,HAL_TSTRIDE,j->tw,j->th,(int)(16*x)-120,(int)(2*y+1)*4-128)/255,2.2);
+    const int u=(int8_t)w, v=(int8_t)(w>>16);
+    const double off[3]={1.402*v,-0.344136*u-0.714136*v,1.772*u};
+    double s[3]={0,0,0};
+    for (int p=0;p<2;p++) {
+        const double yy=p ? w>>24 : (w>>8)&255u;
+        double e[3];
+        for (int c=0;c<3;c++) {
+            double d=yy+off[c], g=(gi*j->ai[c]+gt*j->at[c])/4096;
+            d=d<0 ? 0 : d>255 ? 255 : d; g=g>1 ? 1 : g;
+            const double l=pow(d/255,2.2), at=(l+(1-l)*g)*65536;
+            const int i=(int)at<65535 ? (int)at:65535;
+            e[c]=255*(at<2048 ? pow(at/65536,1/2.2) : inv22[i]+(inv22[i+1]-inv22[i])*(at-i))-d; s[c]+=e[c];
+        }
+        o[p]=fmin(yy+0.299*e[0]+0.587*e[1]+0.114*e[2],255);
+    }
+    o[2]=fmax(-128,fmin(127,u+(-0.168736*s[0]-0.331264*s[1]+0.5*s[2])/2));
+    o[3]=fmax(-128,fmin(127,v+(0.5*s[0]-0.418688*s[1]-0.081312*s[2])/2));
+}
+#ifdef __arm__
+void plain_run(uint32_t *img, unsigned width, unsigned rows, int pct);     /* xpan_pixels_plain.c */
+#endif
 static int differences;
+/* Distance from the formula, over all runs: [0] the reference, [1] this code */
+static struct { double sum[4], bias[4], most[4]; } off[2];
+static double off_words;
+static void check_quality(const struct hal_job *j, const uint32_t *img, const uint32_t *ref, const uint32_t *out, unsigned pitch, unsigned rows)
+{
+    if (!inv22[65536]) for (int i=0;i<=65536;i++) inv22[i]=pow(i/65536.0,1/2.2);
+    unsigned n=0;
+    for (unsigned y=0;y<rows;y++) for (unsigned x=0;x<pitch;x++) {
+        const unsigned i=y*pitch+x; const uint32_t w=img[i];
+        if (((w>>8)&255u)>j->dark || (w>>24)>j->dark) {
+            if (ref[i]!=out[i]) { if (!differences++) printf("FAIL: highlight word %u,%u: %08lx -> %08lx, not %08lx\n",x,y,(unsigned long)w,(unsigned long)out[i],(unsigned long)ref[i]); }
+            continue;
+        }
+        if (w==ref[i] && w==out[i]) continue;
+#ifdef __arm__
+        continue;                                       /* the host does this */
+#endif
+        if (pitch<5184u/2u || ++n%7) continue;          /* photo width (smaller: the map is hardly blurred); a sample, this is slow */
+        double o[4];
+        ideal(j,w,x,y,o);
+        off_words++;
+        for (int k=0;k<2;k++) {
+            const uint32_t r=k ? out[i]:ref[i];
+            const double d[4]={(double)((r>>8)&255u)-o[0],(double)(r>>24)-o[1],(int8_t)r-o[2],(int8_t)(r>>16)-o[3]};
+            for (int c=0;c<4;c++) { off[k].sum[c]+=fabs(d[c]); off[k].bias[c]+=d[c]; if (fabs(d[c])>off[k].most[c]) off[k].most[c]=fabs(d[c]); }
+        }
+    }
+}
+static int quality(void)
+{
+    int bad=0;
+    static const char *const name[4]={"Y0","Y1","U","V"};
+    for (int c=0;c<4;c++) {
+        printf("distance from the exact formula, %-2s: mean %.3f (first version %.3f), bias %+.3f (%+.3f), most %.2f (%.2f)\n",name[c],
+            off[1].sum[c]/off_words,off[0].sum[c]/off_words,off[1].bias[c]/off_words,off[0].bias[c]/off_words,off[1].most[c],off[0].most[c]);
+        if (off[1].sum[c]>off[0].sum[c]*1.1 || off[1].most[c]>off[0].most[c]+0.5) bad=1;
+    }
+    printf(bad ? "FAIL: further from the formula than the first version\n" : "ok: no further from the formula than the first version (%.0f words)\n",off_words);
+    return bad;
+}
 static unsigned run(uint32_t *img, uint32_t *out, unsigned width, unsigned rows, int pct, unsigned *white)
 {
     static struct hal_tables t;
     static uint32_t acc[HAL_STRIDE*HAL_MH/2], tail[HAL_TSTRIDE*HAL_TH/2];
-    static struct hal_rows r;
+    static struct hal_node r[HAL_NODES];
     static struct hal_job j;
     j.acc=(uint16_t *)acc; j.tail=(uint16_t *)tail; j.t=&t;
     hal_tables_init(&t);
@@ -114,8 +190,12 @@ static unsigned run(uint32_t *img, uint32_t *out, unsigned width, unsigned rows,
     size_t bytes=(size_t)width*rows*2;
     uint32_t *ref=malloc(bytes); memcpy(ref,img,bytes); ref_run(&j,ref,width,rows);
     memcpy(out,img,bytes);
-    unsigned changed=hal_run(&j,out,width,rows,&r);
-    if (memcmp(ref,out,bytes)) { printf("FAIL: %u x %u, strength %d: not the reference's result\n",width,rows,pct); differences++; }
+    unsigned changed=hal_run(&j,out,width,rows,r);
+    check_quality(&j,img,ref,out,width/2,rows);
+#ifdef __arm__
+    memcpy(ref,img,bytes); plain_run(ref,width,rows,pct);
+    if (memcmp(ref,out,bytes)) differences++;
+#endif
     free(ref);
     *white=j.white;
     return changed;
@@ -153,7 +233,7 @@ static unsigned against_reference(uint32_t *img, uint32_t *out, const unsigned s
 }
 #ifdef __arm__
 /* The camera's compiler and assembly, run by xpan_halation_arm_test.py:
- * 0 = every image equals the reference. */
+ * 0 = highlights equal the reference, all else the build without assembly. */
 int arm_main(void)
 {
     static uint32_t img[5184/2*131], out[5184/2*131];
@@ -165,13 +245,13 @@ int arm_main(void)
 
 static int selftest(void)
 {
-    const unsigned W=6000,H=4000,P=W/2;
+    const unsigned W=6000,H=3888,P=W/2;
     uint32_t *img=malloc(W*H*2), *out=malloc(W*H*2);
     int fails=0;
-    /* 0. the camera's allocations (xpan-m50.c hal_poll), each under 512 KB */
+    /* 0. the camera's allocations (hal_poll), each under 512 KB */
     {
         unsigned sz[4]={HAL_STRIDE*HAL_MH*2u,HAL_TSTRIDE*HAL_TH*2u,(unsigned)sizeof(struct hal_tables),
-                        2u*(2u*(HAL_MW+8)+2u*(HAL_TW+8)+4u*(HAL_MAX_W/2))+64u};
+                        HAL_NODES*(unsigned)sizeof(struct hal_node)};
         for (int i=0;i<4;i++) if (sz[i]+32u>=512u*1024u) { printf("FAIL: allocation %d is %u bytes\n",i,sz[i]); fails++; }
         printf("ok: halation allocations %u + %u + %u + %u bytes\n",sz[0],sz[1],sz[2],sz[3]);
     }
@@ -203,7 +283,8 @@ static int selftest(void)
     /* 3. against the reference */
     static const unsigned size[][2]={{5184,1920},{1040,333},{64,16},{80,17},{5184,3456}};
     const unsigned images=against_reference(img,out,size,5,20);
-    if (differences) fails++; else printf("ok: same result as the reference, bit for bit (%u images)\n",images+2);
+    if (differences) fails++; else printf("ok: highlights as the reference, bit for bit (%u images)\n",images+2);
+    fails+=quality();
     free(img); free(out);
     printf(fails ? "HALATION TEST FAILED\n" : "HALATION TEST OK\n");
     return fails ? 1 : 0;

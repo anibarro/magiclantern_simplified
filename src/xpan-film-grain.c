@@ -107,33 +107,45 @@ static int idle(void)
     return !busy && !lens_info.job_state && !get_halfshutter_pressed() && !ml_shutdown_requested;
 }
 
+/* Change detector: 16 words (pixel pairs) spread across a row.
+ * Canon rewrites whole rows, and sensor noise changes every word, so a few
+ * samples catch it; reading whole rows from uncached RAM is slow. */
+#define FRAME_SAMPLES 16u
+static uint32_t frame_sample(const volatile uint32_t *p,unsigned words)
+{
+    uint32_t h=2166136261u;
+    unsigned step=MAX(1u,words/FRAME_SAMPLES);
+    for (unsigned i=step/2;i<words;i+=step) h=(h^p[i])*16777619u;
+    return h;
+}
 /* ---------------------------------------------------------------------------
  * Halation (README-XPAN.md "Halation"): a red-orange glow around strong
  * highlights, as on film without an anti-halation layer. The pixel code is
- * src/xpan-halation.inc: the M50's look, bit for bit, in faster loops (host
+ * src/xpan-halation.inc: the M50's look in faster loops (host
  * test build_tools/xpan_halation_test.c). Here it runs in Canon's capture hook on
  * the finished YUV image (the same descriptor checks as the Film grain),
  * before the grain and the watermark, only on the rows the JPEG keeps
  * (65:24: the 1920-row crop). One task, in place, uncached.
- * Buffers (heap, about 284 KB) only while Halation is ON.
+ * Buffers (heap, about 280 KB) only while Halation is ON.
  * --------------------------------------------------------------------------- */
 #include "math.h"
 #include "xpan-halation.inc"
+#include "xpan-film-pixels.inc"
 static CONFIG_INT("xpan.film.halation",halation_on,0);
 static CONFIG_INT("xpan.film.halation.strength",halation_strength,50);
 int xpan_halation_enabled(void) { return halation_on && halation_strength>0; }
 static struct hal_job hal_job;
 static void *hal_raw[3];
-static struct hal_rows *hal_rows;
+static struct hal_node *hal_nodes_buf;
 static int hal_ready, hal_pct=-1;
-static unsigned hal_applied, hal_skipped, hal_us, hal_white, hal_permille;
+static unsigned hal_applied, hal_skipped, hal_again, hal_us, hal_white, hal_permille;
 static struct card_info *hal_last_card;
 static unsigned hal_last_file=0xffffffffu, hal_last_folder=0xffffffffu;
 static const char *hal_status="OFF";
 static void hal_free(void)
 {
     for (int i=0;i<3;i++) { if (hal_raw[i]) free(hal_raw[i]); hal_raw[i]=0; }
-    hal_job.acc=0; hal_job.tail=0; hal_job.t=0; hal_rows=0; hal_ready=0;
+    hal_job.acc=0; hal_job.tail=0; hal_job.t=0; hal_nodes_buf=0; hal_ready=0;
 }
 static void *hal_align(void *p) { return (void *)(((uintptr_t)p+31u)&~(uintptr_t)31u); }
 /* Idle task (xpan_film_grain_poll): buffers and tables while ON. Never while
@@ -144,23 +156,45 @@ static void hal_poll(void)
     if (!want) { if (hal_raw[0]) hal_free(); hal_pct=-1; hal_status="OFF"; return; }
     if (hal_ready && pct==hal_pct) return;
     if (!hal_raw[0]) {
-        const unsigned sizes[3]={HAL_STRIDE*HAL_MH*2u,HAL_TSTRIDE*HAL_TH*2u,(unsigned)sizeof(struct hal_tables)+(unsigned)sizeof(struct hal_rows)+32u};
+        const unsigned sizes[3]={HAL_STRIDE*HAL_MH*2u,HAL_TSTRIDE*HAL_TH*2u,(unsigned)sizeof(struct hal_tables)+HAL_NODES*(unsigned)sizeof(struct hal_node)+32u};
         for (int i=0;i<3;i++) hal_raw[i]=malloc(sizes[i]+32u);
         if (!hal_raw[0] || !hal_raw[1] || !hal_raw[2]) { hal_free(); hal_status="No memory for halation"; return; }
         hal_job.acc=hal_align(hal_raw[0]); hal_job.tail=hal_align(hal_raw[1]);
         hal_job.t=hal_align(hal_raw[2]);
-        hal_rows=hal_align((uint8_t *)hal_job.t+sizeof(struct hal_tables));
+        hal_nodes_buf=hal_align((uint8_t *)hal_job.t+sizeof(struct hal_tables));
         hal_tables_init(hal_job.t);
     }
     hal_set_strength(&hal_job,pct); hal_pct=pct;
     hal_ready=1; hal_status="Ready; halation on saved JPEG";
 }
-/* Capture hook: the image's rows [top, top+rows) at address, in place. */
+/* Capture hook: the image's rows [top, top+rows) at address, in place.
+ * Canon may still be writing the lower rows (see wm_apply), so one row per
+ * cell row is sampled before the map is made and again after it; from the
+ * first one that changed, the map is made again. */
 static void hal_apply(unsigned address,unsigned top,unsigned rows)
 {
+    static uint32_t probe[FULL_ROWS/HAL_CELL];
     const unsigned pitch=WIDTH/2u;
-    unsigned changed=hal_run(&hal_job,(uint32_t *)address+top*pitch,WIDTH,rows,hal_rows);
-    hal_white=hal_job.white; hal_permille=changed*1000u/MAX(pitch*rows,1u);
+    uint32_t *image=(uint32_t *)address+top*pitch;
+    #define HAL_PROBE(n) frame_sample(image+((n)*HAL_CELL+HAL_CELL/2u)*pitch,pitch)
+    hal_job_size(&hal_job,WIDTH,rows);
+    const unsigned cells=rows/HAL_CELL;
+    unsigned first=0;
+    hal_again=0;
+    for (unsigned n=0;n<cells;n++) probe[n]=HAL_PROBE(n);
+    for (;;) {
+        hal_map(&hal_job,image,first);
+        first=cells;
+        for (unsigned n=cells;n-->0;) {
+            uint32_t now=HAL_PROBE(n);
+            if (now!=probe[n]) { probe[n]=now; first=n; }
+        }
+        if (first==cells || ++hal_again>4) break;
+        if (first) first--;                     /* its lower rows may be new too */
+    }
+    #undef HAL_PROBE
+    unsigned done=hal_finish(&hal_job,image,hal_nodes_buf);
+    hal_white=hal_job.white; hal_permille=done*1000u/MAX(pitch*rows,1u);
 }
 static void hal_capture_hook(uint32_t *regs,uint32_t pc)
 {
@@ -555,10 +589,11 @@ static void config_hook(uint32_t *regs,uint32_t *stack,uint32_t pc)
  * (seeded per photo), so the texture never repeats visibly; grain is only a
  * few pixels wide, so the block seams cannot be seen. Chroma is unchanged.
  * --------------------------------------------------------------------------- */
-#define FILM_TEX 512u
 static int8_t *film_tex;
-static int16_t film_amp[256];
-static unsigned film_ready,film_strength=0xffffffffu,film_size=0xffffffffu,film_us;
+static uint32_t *film_rows;                 /* frame_sample of each finished row */
+static int32_t film_amp[256];
+static unsigned native_us;                  /* Canon's grain engine, last photo */
+static unsigned film_ready,film_strength=0xffffffffu,film_size=0xffffffffu,film_us,film_again;
 static uint32_t film_rng(uint32_t *state)
 {
     uint32_t x=*state; x^=x<<13; x^=x>>17; x^=x<<5; return *state=x;
@@ -575,10 +610,11 @@ static int film_prepare(void)
     unsigned strength=(unsigned)COERCE(grain_strength,1,100),size=(unsigned)COERCE(grain_size,0,2);
     if (film_ready && film_tex && film_strength==strength && film_size==size) return 1;
     film_ready=0;
-    if (!film_tex) film_tex=malloc(FILM_TEX*FILM_TEX);
+    if (!film_tex) film_tex=malloc(FILM_STRIDE*FILM_TEX);
+    if (!film_rows) film_rows=malloc(FULL_ROWS*sizeof(uint32_t));
     int16_t *g=malloc(FILM_TEX*FILM_TEX*sizeof(int16_t));
     int16_t *line=malloc(FILM_TEX*sizeof(int16_t));
-    if (!film_tex || !g || !line) { if (g) free(g); if (line) free(line); status="No memory for film grain"; return 0; }
+    if (!film_tex || !film_rows || !g || !line) { if (g) free(g); if (line) free(line); status="No memory for film grain"; return 0; }
     uint32_t rng=0x9e3779b9u;
     for (unsigned i=0;i<FILM_TEX*FILM_TEX;i++) {
         uint32_t r=film_rng(&rng);
@@ -607,8 +643,9 @@ static int film_prepare(void)
     if (!sd) sd=1;
     for (unsigned i=0;i<FILM_TEX*FILM_TEX;i++) {
         int v=(g[i]-mean)*32/(int)sd;
-        film_tex[i]=(int8_t)COERCE(v,-127,127);
+        film_tex[i/FILM_TEX*FILM_STRIDE+i%FILM_TEX]=(int8_t)COERCE(v,-127,127);
     }
+    film_tex_wrap(film_tex);
     free(line); free(g);
     /* Peak grain (8-bit levels, 1 sigma) = strength*0.12: 25 -> 3, 100 -> 12.
      * Shape 0.15+0.85*sqrt(4t(1-t)): 1 at mid grey, 0.15 at black/white.
@@ -617,29 +654,26 @@ static int film_prepare(void)
         /* q = 1000*sqrt(4t(1-t)), t=y/255: 4y(255-y)*15378 ~ 1e9*4t(1-t) (fits 32 bits). */
         unsigned q=film_isqrt(4u*y*(255u-y)*15378u)*1000u/31623u;
         unsigned shape=150u+850u*MIN(q,1000u)/1000u;                                       /* x1000 */
-        film_amp[y]=(int16_t)(strength*12u*shape*8u/100000u);
+        film_amp[y]=(int32_t)(strength*12u*shape*8u/100000u);
     }
     film_strength=strength; film_size=size; film_ready=1;
     return 1;
 }
+/* Rows [first_row, first_row+rows), top down like Canon's writer, which may
+ * still be busy below (see wm_apply): a row that changed after it was done
+ * is new from Canon and gets its grain now. */
 static void film_apply(unsigned address,unsigned first_row,unsigned rows,unsigned seed)
 {
-    for (unsigned y=0;y<rows;y++) {
-        volatile uint32_t *row=(volatile uint32_t *)(address+(first_row+y)*WIDTH*2u);
-        unsigned by=(first_row+y)>>7;
-        for (unsigned bx=0;bx<WIDTH/64u;bx++) {
-            uint32_t h=(bx*0x9e3779b1u)^(by*0x85ebca77u)^seed; h^=h>>15; h*=0x2c1b3c6du; h^=h>>12;
-            unsigned ox=h&(FILM_TEX-1),oy=(h>>9)&(FILM_TEX-1);
-            const int8_t *tex=film_tex+(((first_row+y+oy)&(FILM_TEX-1))*FILM_TEX);
-            for (unsigned x=bx*64u;x<bx*64u+64u;x+=2) {
-                uint32_t w=row[x>>1];                 /* U Y0 V Y1 */
-                int y0=(w>>8)&255,y1=w>>24;
-                y0+=(tex[(x+ox)&(FILM_TEX-1)]*film_amp[y0])>>8;
-                y1+=(tex[(x+1+ox)&(FILM_TEX-1)]*film_amp[y1])>>8;
-                y0=COERCE(y0,0,255); y1=COERCE(y1,0,255);
-                row[x>>1]=(w&0x00ff00ffu)|((uint32_t)y0<<8)|((uint32_t)y1<<24);
-            }
-        }
+    uint32_t *image=(uint32_t *)address;
+    film_again=0;
+    for (unsigned y=first_row;y<first_row+rows;y++) {
+        uint32_t *row=image+y*(WIDTH/2u);
+        film_row(row,WIDTH,y,film_tex,film_amp,seed);
+        film_rows[y]=frame_sample(row,WIDTH/2u);
+    }
+    for (unsigned y=first_row;y<first_row+rows;y++) {
+        uint32_t *row=image+y*(WIDTH/2u);
+        if (frame_sample(row,WIDTH/2u)!=film_rows[y]) { film_row(row,WIDTH,y,film_tex,film_amp,seed); film_again++; }
     }
 }
 static void wm_capture_hook(uint32_t *regs,uint32_t pc);
@@ -680,8 +714,9 @@ static void grain_capture_hook(uint32_t *regs,uint32_t *stack,uint32_t pc)
         film_apply(source_address,panoramic ? PANORAMIC_CROP_TOP:0,
             panoramic ? PANORAMIC_CROP_ROWS:FULL_ROWS,
             (unsigned)card->file_number*2654435761u^(unsigned)get_ms_clock());
+        film_us=(uint32_t)get_us_clock()-started;
         wm_capture_hook(regs,pc);              /* logo on top of the grain */
-        film_us=elapsed_us=(uint32_t)get_us_clock()-started; busy=0;
+        elapsed_us=(uint32_t)get_us_clock()-started; busy=0;
         last_card=card; last_file=card->file_number; last_folder=card->folder_number;
         applied++; status="Ready; last JPEG film grain"; epoch++;
         return;
@@ -758,6 +793,7 @@ static void grain_capture_hook(uint32_t *regs,uint32_t *stack,uint32_t pc)
     } else {
         reason=1024;
     }
+    native_us=(uint32_t)get_us_clock()-started;
     if (!private_run) wm_capture_hook(regs,pc);   /* still holding the resources */
     if (*(volatile uint32_t *)0x54cb0)
         cleanup_result=((unsigned (*)(void))0xff41ab74)();
@@ -1014,25 +1050,14 @@ static int wm_text_prepare(unsigned sel,unsigned x0,unsigned w,unsigned h)
     wm_text.baseline=(int)(h/2+wf_cap[sel]/2);
     return n>0;
 }
-/* Change detector: 16 words (pixel pairs) spread across the logo row.
- * Canon rewrites whole rows, and sensor noise changes every word, so a few
- * samples catch it; reading the full row from uncached RAM cost ~10 ms per
- * check for the big logo, this costs well under 1 ms. */
-#define WM_SAMPLES 16u
-static uint32_t wm_hash_words(const volatile uint32_t *p,unsigned words)
-{
-    uint32_t h=2166136261u;
-    unsigned step=MAX(1u,words/WM_SAMPLES);
-    for (unsigned i=step/2;i<words;i+=step) h=(h^p[i])*16777619u;
-    return h;
-}
 /* At this hook Canon is still writing the lower part of the frame (top-down):
  * without grain (which takes long) a bottom-corner logo was overwritten,
  * fully or in its upper rows (IMG_9631/9636); top corners always survived.
  * So blend, then keep checking the logo rows: any row that changes was
  * rewritten by Canon and is blended again on the new data. Stop once the
  * band just below the logo has changed (Canon's writer has passed it), or
- * after WM_WAIT_MS if nothing changes (the frame was already complete).
+ * WM_WAIT_MS after the hook began if nothing changes (the frame was already
+ * complete; after grain or halation it is, without any more waiting).
  * Canon writes top-down, so rows above the lowest changed row are final and
  * are not checked again. The LUT name sits on the logo rows, so the same
  * rows (hashed across logo and text) cover it. */
@@ -1040,6 +1065,7 @@ static uint32_t wm_hash_words(const volatile uint32_t *p,unsigned words)
 #define WM_MAX_ROWS 1700u
 static uint32_t *wm_row_hash;
 static unsigned wm_repairs;
+static int hook_ms;                         /* start of this photo's capture_hook */
 static void wm_apply(unsigned address,unsigned top,unsigned rows)
 {
     unsigned sel=wm_selected();
@@ -1059,28 +1085,28 @@ static void wm_apply(unsigned address,unsigned top,unsigned rows)
     /* Sentinel band: 8 rows just below the logo (inside the frame margin). */
     unsigned band_y=y0+h,band_rows=MIN(8u,top+rows-band_y);
     uint32_t band0=0;
-    for (unsigned r=0;r<band_rows;r++) band0^=wm_hash_words(WM_ROW(h+r),span)+r;
+    for (unsigned r=0;r<band_rows;r++) band0^=frame_sample(WM_ROW(h+r),span)+r;
     for (unsigned y=0;y<h;y++) {
         WM_BLEND(y);
-        if (wm_row_hash) wm_row_hash[y]=wm_hash_words(WM_ROW(y),span);
+        if (wm_row_hash) wm_row_hash[y]=frame_sample(WM_ROW(y),span);
     }
     wm_repairs=0;
     if (wm_row_hash) {
-        int start=get_ms_clock(),passed=0;
+        int passed=0;
         unsigned first=0;                      /* rows above this are final */
-        while (get_ms_clock()-start<WM_WAIT_MS) {
+        while (get_ms_clock()-hook_ms<WM_WAIT_MS) {
             msleep(10);
             unsigned lowest=first;
             for (unsigned y=first;y<h;y++) {
-                if (wm_hash_words(WM_ROW(y),span)==wm_row_hash[y]) continue;
+                if (frame_sample(WM_ROW(y),span)==wm_row_hash[y]) continue;
                 WM_BLEND(y);
-                wm_row_hash[y]=wm_hash_words(WM_ROW(y),span); wm_repairs++;
+                wm_row_hash[y]=frame_sample(WM_ROW(y),span); wm_repairs++;
                 lowest=y;
             }
             first=lowest;                      /* re-check that row: it may be mid-write */
             if (passed) break;                 /* one last pass after the writer */
             uint32_t band=0;
-            for (unsigned r=0;r<band_rows;r++) band^=wm_hash_words(WM_ROW(h+r),span)+r;
+            for (unsigned r=0;r<band_rows;r++) band^=frame_sample(WM_ROW(h+r),span)+r;
             if (band!=band0) passed=1;
         }
     }
@@ -1118,6 +1144,7 @@ static void wm_capture_hook(uint32_t *regs,uint32_t pc)
 /* One Canon hook: grain first (it may be OFF), then the watermark on top. */
 static void capture_hook(uint32_t *regs,uint32_t *stack,uint32_t pc)
 {
+    hook_ms=get_ms_clock();
     hal_capture_hook(regs,pc);              /* the glow first: grain and logo go over it */
     grain_capture_hook(regs,stack,pc);      /* may already have placed the logo */
     if (!xpan_watermark_enabled() || !wm_ready || pc!=CAPTURE_SITE || !xpan_native_jpeg_is_job(regs[7])) return;
@@ -1172,7 +1199,8 @@ static MENU_UPDATE_FUNC(display_engine)
 {
     MENU_SET_VALUE("%s",grain_engine ? "Canon":"Film");
     if (!film_grain) MENU_SET_WARNING(MENU_WARN_NOT_WORKING,"Film grain is OFF.");
-    MENU_SET_HELP("Film: soft, brightness-dependent grain added by the CPU (%d ms last). Canon: native Grainy filter.",(int)(film_us/1000));
+    MENU_SET_HELP("Film: soft, brightness-dependent grain (last %d ms). Canon: native Grainy filter (last %d ms).",
+        (int)(film_us/1000),(int)(native_us/1000));
 }
 static MENU_SELECT_FUNC(select_size)
 {
@@ -1199,7 +1227,7 @@ static MENU_UPDATE_FUNC(display_halation)
 {
     MENU_SET_ENABLED(halation_on);
     MENU_SET_VALUE("%s",halation_on ? "ON":"OFF");
-    MENU_SET_HELP("Red-orange glow around strong highlights on the saved JPEG. %s. Last %d ms, white %d, %d.%d%% changed.",
+    MENU_SET_HELP("Red-orange glow around strong highlights on the saved JPEG. %s. Last %d ms, white %d, %d.%d%% glows.",
         hal_status,(int)(hal_us/1000),(int)hal_white,(int)(hal_permille/10),(int)(hal_permille%10));
     if (halation_on && !hal_ready) MENU_SET_WARNING(MENU_WARN_ADVICE,"%s",hal_status);
 }

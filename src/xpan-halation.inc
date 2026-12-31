@@ -17,22 +17,26 @@
  *   4. hal_blur: cell means -> the inner map (1/16) and the tail map (1/32,
  *      2 x 2 means), Gaussian blurs (sigma 0.25 % and 1.2 % of the width),
  *      stored gamma-coded in 8 bits (fine steps near zero) in place.
- *   5. hal_row: per word, the glow from both maps (bilinear), minus the
+ *   5. hal_glow: per word, the glow from both maps (bilinear), minus the
  *      pixel's own key (only outside the highlight), screen blend in linear
- *      light with the tints; words with no glow are copied unchanged.
- * Integers only per pixel; expf/log2f only for the tables and kernels.
+ *      light with the tints; parts without glow are not touched.
+ * Integers only per pixel; float only for the tables and kernels.
  *
  * Speed (the EOS M's image is in uncached memory and has 9 million words):
- *   - pixels are read and written 8 words (one 16-pixel cell) at a time, one
- *     burst instead of eight single accesses;
- *   - cells whose glow is zero everywhere are not read again at all, rows of
- *     them are skipped with one test;
- *   - inside the glow the bilinear positions are stepped, not recomputed,
- *     and equal neighbours are computed once.
- * None of this changes a result: the test compares every word with the plain
- * per-word version kept in build_tools/xpan_halation_test.c. */
-#if defined(__arm__) && !defined(__thumb__) && defined(__ARM_FEATURE_DSP)
+ *   - pixels are read and written 8 words at a time, one burst instead of
+ *     eight single accesses;
+ *   - the image is done in tiles between the map's cell centres; a tile
+ *     without glow is skipped, inside one the glow is only stepped;
+ *   - the glow colour is worked out once per cell, gamma-coded, and the
+ *     change of a colour value by a glow comes from one table
+ *     (hal_change_table) instead of a linear-light blend per value.
+ *     Highlight pixels keep the exact way (hal_word_key).
+ * build_tools/xpan_halation_test.c compares this with the first, plain
+ * per-word version: highlights equal, the rest no further from the exact
+ * formula. */
+#if defined(__arm__) && !defined(__thumb__) && defined(__ARM_FEATURE_DSP) && !defined(HAL_PLAIN)
 #define HAL_FAST __attribute__((optimize("-O3")))
+#define HAL_TILE __attribute__((optimize("-O2")))     /* as fast, half the size */
 /* p[0..7] into w0..w7 with one LDM */
 #define HAL_LOAD8(p) \
     register uint32_t w0 __asm__("r3"); register uint32_t w1 __asm__("r4"); \
@@ -46,26 +50,44 @@ static inline void hal_copy8(uint32_t *d, const uint32_t *s)
     __asm__ __volatile__("ldmia %1,{r3-r10}\n\tstmia %0,{r3-r10}" : : "r"(d),"r"(s)
         : "r3","r4","r5","r6","r7","r8","r9","r10","memory");
 }
+/* hal_copy8, plus: *y = all words ORed (Y bits), *c = their w ^ w<<1 ORed */
+static inline void hal_scan8(uint32_t *d, const uint32_t *s, uint32_t *y, uint32_t *c)
+{
+    uint32_t o;
+    __asm__ __volatile__("ldmia %1,{r3-r10}\n\tstmia %2,{r3-r10}\n\t"
+        "orr %0,r3,r4\n\torr %0,%0,r5\n\torr %0,%0,r6\n\torr %0,%0,r7\n\torr %0,%0,r8\n\torr %0,%0,r9\n\torr %0,%0,r10\n\t"
+        "eor r3,r3,r3,lsl#1\n\teor r4,r4,r4,lsl#1\n\teor r5,r5,r5,lsl#1\n\teor r6,r6,r6,lsl#1\n\t"
+        "eor r7,r7,r7,lsl#1\n\teor r8,r8,r8,lsl#1\n\teor r9,r9,r9,lsl#1\n\teor r10,r10,r10,lsl#1\n\t"
+        "orr r3,r3,r4\n\torr r5,r5,r6\n\torr r7,r7,r8\n\torr r9,r9,r10\n\torr r3,r3,r5\n\torr r7,r7,r9\n\torr %1,r3,r7"
+        : "=&r"(o),"+&r"(s) : "r"(d) : "r3","r4","r5","r6","r7","r8","r9","r10","memory");
+    *y=o; *c=(uint32_t)s;
+}
 /* acc + e*(low, high half of k): one cycle each */
 static inline int hal_mlab(int acc, int e, int k)
 { int d; __asm__("smlabb %0,%1,%2,%3" : "=r"(d) : "r"(e),"r"(k),"r"(acc)); return d; }
 static inline int hal_mlat(int acc, int e, int k)
 { int d; __asm__("smlabt %0,%1,%2,%3" : "=r"(d) : "r"(e),"r"(k),"r"(acc)); return d; }
+static inline int hal_mul(int e, int k)
+{ int d; __asm__("smulbb %0,%1,%2" : "=r"(d) : "r"(e),"r"(k)); return d; }
 /* 0..255 */
 static inline int hal_clamp8(int v)
 { __asm__("cmp %0,#255\n\tmvnhi %0,%0,asr #31\n\tandhi %0,%0,#255" : "+r"(v) : : "cc"); return v; }
 #else
 #define HAL_FAST
+#define HAL_TILE
 static inline int hal_mlab(int acc, int e, int k) { return acc+(int16_t)e*(int16_t)k; }
 static inline int hal_mlat(int acc, int e, int k) { return acc+(int16_t)e*(k>>16); }
+static inline int hal_mul(int e, int k) { return e*k; }
 static inline int hal_clamp8(int v) { return (unsigned)v<=255u ? v : v<0 ? 0 : 255; }
 #define HAL_LOAD8(p) uint32_t w0=(p)[0],w1=(p)[1],w2=(p)[2],w3=(p)[3],w4=(p)[4],w5=(p)[5],w6=(p)[6],w7=(p)[7]
 static inline void hal_copy8(uint32_t *d, const uint32_t *s) { memcpy(d,s,32); }
+static inline void hal_scan8(uint32_t *d, const uint32_t *s, uint32_t *y, uint32_t *c)
+{ uint32_t a=0,b=0; for (int i=0;i<8;i++) { uint32_t w=d[i]=s[i]; a|=w; b|=w^(w<<1); } *y=a; *c=b; }
 #endif
 
 #define HAL_CELL        16u
 #define HAL_MAX_W       6016u
-#define HAL_MAX_ROWS    4000u
+#define HAL_MAX_ROWS    4000u                                  /* room for the maps; images: hal_fits */
 #define HAL_MW          (HAL_MAX_W/HAL_CELL)                  /* 376 */
 #define HAL_MH          ((HAL_MAX_ROWS+HAL_CELL-1)/HAL_CELL)  /* 250 */
 #define HAL_STRIDE      ((HAL_MW+15u)&~15u)                   /* 384 cells: rows start on 32-byte lines */
@@ -75,6 +97,8 @@ static inline void hal_copy8(uint32_t *d, const uint32_t *s) { memcpy(d,s,32); }
 #define HAL_THR         30
 #define HAL_WHITE_MIN   210
 #define HAL_KMAX        12                                    /* kernel radius cap */
+#define HAL_VLO         64u                                   /* hal_change_table: rows for v < 0 */
+#define HAL_VN          384u                                  /* and all its rows */
 #define HAL_TMP         (HAL_MW+2u*HAL_KMAX+8u)
 
 struct hal_tables {
@@ -88,6 +112,7 @@ struct hal_tables {
      * its index is 4095 - ((M*(65536-g) + 65535) >> 20), exactly. */
     uint32_t rem[256];          /* M */
     uint8_t blend[4096];        /* inv[] backwards */
+    uint16_t enc[3072];         /* hal_enc: linear -> gamma-coded, 8.4 bits */
     int32_t tmp[HAL_TMP];       /* blur line */
 };
 struct hal_job {
@@ -96,6 +121,7 @@ struct hal_job {
     uint16_t *acc;              /* HAL_STRIDE x HAL_MH: key sums -> inner glow -> coded bytes */
     uint16_t *tail;             /* HAL_TSTRIDE x HAL_TH: tail glow -> coded bytes */
     struct hal_tables *t;
+    uint8_t *change;            /* hal_change_table, in acc's second half */
     int ai[3], at[3];           /* tint x share x strength, 1/4096 */
     uint8_t ilive[HAL_MH], tlive[HAL_TH];   /* map rows with any glow */
 };
@@ -110,6 +136,11 @@ static void hal_tables_init(struct hal_tables *t)
         float d=65535.0f*hal_pow(MIN(i,4080)/4080.0f,2.2f)+0.5f;
         t->dec[i]=(uint16_t)MIN(d,65535.0f);
         t->inv[i]=(uint8_t)(255.0f*hal_pow(i/4095.0f,1/2.2f)+0.5f);
+    }
+    for (int i=0;i<1024;i++) {
+        t->enc[i]=(uint16_t)(4080.0f*hal_pow(i/65535.0f,1/2.2f)+0.5f);
+        t->enc[1024+i]=(uint16_t)(4080.0f*hal_pow((i*16+8)/65535.0f,1/2.2f)+0.5f);
+        t->enc[2048+i]=(uint16_t)(4080.0f*hal_pow((i*64+32)/65535.0f,1/2.2f)+0.5f);
     }
     for (int i=0;i<4096;i++) t->blend[i]=t->inv[4095-i];
     for (int v=0;v<256;v++) t->rem[v]=65535u-t->lin[v];
@@ -131,11 +162,12 @@ static void hal_job_size(struct hal_job *j, unsigned width, unsigned rows)
 {
     j->width=width; j->rows=rows;
     j->mw=width/HAL_CELL; j->mh=(rows+HAL_CELL-1)/HAL_CELL;
-    j->tw=(j->mw+1)/2; j->th=(j->mh+1)/2;
+    j->tw=(j->mw+1)/2; j->th=(j->mh+1)/2; j->white=0;
 }
 static int hal_fits(unsigned width, unsigned rows)
 {
-    return width>=64 && width<=HAL_MAX_W && !(width%HAL_CELL) && rows>=HAL_CELL && rows<=HAL_MAX_ROWS;
+    return width>=64 && width<=HAL_MAX_W && !(width%HAL_CELL) && rows>=HAL_CELL &&
+        ((rows+HAL_CELL-1)/HAL_CELL)*HAL_STRIDE+HAL_VN*256u<=HAL_STRIDE*HAL_MH*2u;
 }
 
 /* Phase 1: one row of the histogram (rows with (y & 7) == 0). */
@@ -177,6 +209,7 @@ static void HAL_FAST hal_acc_row(const struct hal_job *j, const uint32_t *src, u
     const uint32_t ys=0x00ff00ffu, up=(255u-j->dark)*0x00010001u;
     for (;a<end;a++,src+=8) {
         HAL_LOAD8(src);
+        if (!((w0|w1|w2|w3|w4|w5|w6|w7)&0x80008000u)) continue;     /* all Y under 128 */
         uint32_t over=((w0>>8)&ys)+up;
         over|=((w1>>8)&ys)+up; over|=((w2>>8)&ys)+up; over|=((w3>>8)&ys)+up;
         over|=((w4>>8)&ys)+up; over|=((w5>>8)&ys)+up; over|=((w6>>8)&ys)+up;
@@ -270,39 +303,6 @@ static inline void hal_pos(int p, unsigned n, unsigned *c0, unsigned *c1, unsign
     if (c>=n-1) { *c0=*c1=n-1; *f=0; return; }
     *c0=c; *c1=c+1; *f=(unsigned)p&255u;
 }
-/* a*(256-f)+b*f for n cells (rounded up to 4), four at a time in 16-bit
- * halves: 255*256 fits. a and b are 32-byte aligned map rows. */
-static inline void hal_mix(uint32_t *d, const uint8_t *a, const uint8_t *b, unsigned f, unsigned n)
-{
-    const uint32_t *p=(const uint32_t *)(const void *)a, *q=(const uint32_t *)(const void *)b, *end=p+(n+3)/4;
-    const uint32_t even=0x00ff00ffu, g=256u-f;
-    for (;p<end;p++,q++,d+=2) {
-        uint32_t u=*p, v=*q;
-        if (!(u|v)) { d[0]=0; d[1]=0; continue; }
-        uint32_t e=(u&even)*g+(v&even)*f, o=((u>>8)&even)*g+((v>>8)&even)*f;
-        d[0]=(e&0xffffu)|(o<<16); d[1]=(e>>16)|(o&0xffff0000u);
-    }
-}
-/* The two map rows for one image row (8.8 coded), with the edge values
- * repeated at [-1] and [n]. */
-struct hal_rows { uint32_t i[(HAL_MW+8u)/2u], t[(HAL_TW+8u)/2u]; };
-#define HAL_RI(r) ((uint16_t *)(r)->i+2)
-#define HAL_RT(r) ((uint16_t *)(r)->t+2)
-/* Phase 5, per row. Returns 0 when the row has no glow (nothing to do). */
-static int HAL_FAST hal_row_prep(const struct hal_job *j, unsigned y, struct hal_rows *r)
-{
-    unsigned i0,i1,fi,t0,t1,ft;
-    hal_pos((int)(2*y+1)*8-128,j->mh,&i0,&i1,&fi);
-    hal_pos((int)(2*y+1)*4-128,j->th,&t0,&t1,&ft);
-    if (!(j->ilive[i0]|j->ilive[i1]|j->tlive[t0]|j->tlive[t1])) return 0;
-    const uint8_t *im=(const uint8_t *)j->acc, *tm=(const uint8_t *)j->tail;
-    uint16_t *ri=HAL_RI(r), *rt=HAL_RT(r);
-    hal_mix(r->i+1,im+i0*HAL_STRIDE,im+i1*HAL_STRIDE,fi,j->mw);
-    hal_mix(r->t+1,tm+t0*HAL_TSTRIDE,tm+t1*HAL_TSTRIDE,ft,j->tw);
-    ri[-1]=ri[0]; ri[j->mw]=ri[j->mw-1];
-    rt[-1]=rt[0]; rt[j->tw]=rt[j->tw-1];
-    return 1;
-}
 /* Two YCbCr factors in one register, for hal_mlab / hal_mlat */
 #define HAL_K(low,high) ((int)(((uint32_t)(high)<<16)|((uint32_t)(low)&0xffffu)))
 /* The word w with glow g0 on its first and g1 on its second pixel; both are
@@ -350,7 +350,7 @@ static inline void hal_tint(const struct hal_job *j, int gi, int gt, uint32_t *g
     g[2]=(uint32_t)(65536-((gi*j->ai[2]+gt*j->at[2])>>12));
 }
 /* A word with a highlight pixel: each pixel's own key comes off its glow. */
-static uint32_t HAL_FAST __attribute__((noinline)) hal_word_key(const struct hal_job *j, uint32_t w, int gi, int gt)
+static uint32_t HAL_TILE __attribute__((noinline)) hal_word_key(const struct hal_job *j, uint32_t w, int gi, int gt)
 {
     uint32_t g[2][3];
     int k0=j->t->key16[(w>>8)&255u], k1=j->t->key16[w>>24], most=gi>gt ? gi:gt;
@@ -359,62 +359,192 @@ static uint32_t HAL_FAST __attribute__((noinline)) hal_word_key(const struct hal
     hal_tint(j,gi>k1 ? gi-k1:0,gt>k1 ? gt-k1:0,g[1]);
     return hal_word(j->t,w,g[0],g[1],(most<=k0 ? 1:0)|(most<=k1 ? 2:0));
 }
-/* Phase 5: one row, in place. Returns words changed.
- * Word i sits at 32i-112 (1/256 cell) of the inner map and 16i-120 of the
- * tail map. So in cell n the inner glow runs from cell n-1 to n (words 0-3)
- * and n to n+1 (words 4-7), the tail between one pair of its cells. */
-static unsigned HAL_FAST hal_row(const struct hal_job *j, uint32_t *row, const struct hal_rows *r)
+/* Glow of the inner and the tail map (linear) at word x of row y. */
+static void __attribute__((noinline)) hal_glow_at(const struct hal_job *j, unsigned x, unsigned y, int *gi, int *gt)
 {
-    const uint16_t *ri=HAL_RI(r), *rt=HAL_RT(r), *dec=j->t->dec;
+    unsigned c0,c1,f,r0,r1,g;
+    const uint8_t *m=(const uint8_t *)j->acc;
+    hal_pos((int)(32*x)-112,j->mw,&c0,&c1,&f); hal_pos((int)(2*y+1)*8-128,j->mh,&r0,&r1,&g);
+    r0*=HAL_STRIDE; r1*=HAL_STRIDE;
+    *gi=j->t->dec[((m[r0+c0]*(256u-g)+m[r1+c0]*g)*(256u-f)+(m[r0+c1]*(256u-g)+m[r1+c1]*g)*f)>>12];
+    m=(const uint8_t *)j->tail;
+    hal_pos((int)(16*x)-120,j->tw,&c0,&c1,&f); hal_pos((int)(2*y+1)*4-128,j->th,&r0,&r1,&g);
+    r0*=HAL_TSTRIDE; r1*=HAL_TSTRIDE;
+    *gt=j->t->dec[((m[r0+c0]*(256u-g)+m[r1+c0]*g)*(256u-f)+(m[r0+c1]*(256u-g)+m[r1+c1]*g)*f)>>12];
+}
+/* Linear 0..65535 -> gamma-coded, 8.4 bits. */
+static inline unsigned hal_enc(const struct hal_tables *t, unsigned v)
+{
+    return t->enc[v<1024u ? v : v<16384u ? 1024u+(v>>4) : 2048u+(v>>6)];
+}
+/* The change of a colour value v (rows -HAL_VLO .. HAL_VN-HAL_VLO-1, those
+ * outside 0..255 as if clamped) by a glow of code q: screen blend in linear
+ * light. Lies behind the inner map, which hal_encode has halved. */
+static void HAL_FAST hal_change_table(struct hal_job *j)
+{
     const struct hal_tables *t=j->t;
-    const uint32_t up=(255u-j->dark)*0x00010001u;
-    unsigned changed=0;
-    uint32_t line[8];
-    /* per word: 65536 - the glow of R, G, B; the linear inner | tail << 16 */
-    uint32_t glow[8][4];
-    for (unsigned n=0;n<j->mw;n++,row+=8) {
-        const uint16_t *ip=ri+n, *tp=rt+(n>>1)-!(n&1);
-        int i0=ip[-1], i1=ip[0], i2=ip[1], t0=tp[0], t1=tp[1];
-        /* a glow code needs 16 (>>12 of value*256) */
-        if ((i0|i1|i2|t0|t1)<16) continue;
-        int b=t0*256+(t1-t0)*((n&1) ? 8:136), db=(t1-t0)*16;
-        int a=i0*256+(i1-i0)*144, da=(i1-i0)*32;
-        uint32_t *g=glow[0], *end=glow[8];
-        for (;;) {
-            const int gi=dec[a>>12], gt=dec[b>>12];
-            hal_tint(j,gi,gt,g);
-            g[3]=(uint32_t)gi|((uint32_t)gt<<16);
-            g+=4; a+=da; b+=db;
-            if (g==glow[4]) { a=i1*256+(i2-i1)*16; da=(i2-i1)*32; }
-            else if (g==end) break;
+    uint8_t *o=j->change=(uint8_t *)j->acc+HAL_STRIDE*j->mh;
+    uint32_t dec[256];
+    for (unsigned q=0;q<256u;q++) dec[q]=t->dec[q*16u];
+    memset(o+(HAL_VLO+256u)*256u,0,(HAL_VN-HAL_VLO-256u)*256u);
+    for (unsigned v=0;v<256u;v++) {
+        uint8_t *row=o+(HAL_VLO+v)*256u;
+        const uint32_t l=t->lin[v], m=65535u-l;
+        row[0]=0;
+        for (unsigned q=1;q<256u;q++) {
+            unsigned n=(hal_enc(t,l+((m*dec[q])>>16))+8u)>>4;
+            row[q]=(uint8_t)(n>v ? n-v:0);
         }
-        hal_copy8(line,row);
-        const unsigned was=changed;
-        g=glow[0];
-        for (uint32_t *p=line;g<end;p++,g+=4) {
-            const uint32_t w=*p;
-            uint32_t now;
-            if (!g[3]) continue;
-            if ((((w>>8)&0x00ff00ffu)+up)&0x01000100u) now=hal_word_key(j,w,(int)(g[3]&0xffffu),(int)(g[3]>>16));
-            else now=hal_word(t,w,g,g,0);
-            if (now!=w) { *p=now; changed++; }
-        }
-        if (changed!=was) hal_copy8(row,line);
     }
-    return changed;
+    for (unsigned v=0;v<HAL_VLO;v++) memcpy(o+v*256u,o+HAL_VLO*256u,256u);
+}
+/* Glow of R, G and B (8.4 codes) at the centres of cell row n; the edge
+ * values repeated at [-1] and [mw]. Returns 0 when there is none. */
+struct hal_node { uint16_t c[3]; };
+#define HAL_NODES (2u*(HAL_MW+2u))      /* two rows, with both ends */
+static unsigned hal_nodes(const struct hal_job *j, int n, struct hal_node *o)
+{
+    unsigned r0,r1,f,any=0;
+    n=n<0 ? 0 : n>=(int)j->mh ? (int)j->mh-1 : n;
+    hal_pos((2*n-1)*64,j->th,&r0,&r1,&f);
+    const uint8_t *im=(const uint8_t *)j->acc+(unsigned)n*HAL_STRIDE;
+    const uint8_t *ta=(const uint8_t *)j->tail+r0*HAL_TSTRIDE, *tb=(const uint8_t *)j->tail+r1*HAL_TSTRIDE;
+    if (!(j->ilive[n]|j->tlive[r0]|j->tlive[r1])) { memset(o-1,0,(j->mw+2u)*sizeof(*o)); return 0; }
+    for (unsigned x=0;x<j->mw;x++) {
+        unsigned c0,c1,g;
+        hal_pos((2*(int)x-1)*64,j->tw,&c0,&c1,&g);
+        const unsigned t=((ta[c0]*(256u-f)+tb[c0]*f)*(256u-g)+(ta[c1]*(256u-f)+tb[c1]*f)*g)>>12, i=im[x]*16u;
+        if (!(t|i)) { o[x].c[0]=o[x].c[1]=o[x].c[2]=0; continue; }
+        const int gi=j->t->dec[i], gt=j->t->dec[t];
+        for (unsigned c=0;c<3u;c++) {
+            unsigned v=(unsigned)(gi*j->ai[c]+gt*j->at[c])>>12;
+            o[x].c[c]=(uint16_t)hal_enc(j->t,MIN(v,65535u));
+        }
+        any|=o[x].c[0];
+    }
+    o[-1]=o[0]; o[j->mw]=o[j->mw-1];
+    return any;
+}
+/* One word below the highlights. r: glow code of R, 8.20; gb: of G and B,
+ * 8.8 each. The change of each value from the table, then back to YCbCr
+ * (weights in 1/256; U and V, half of both pixels' changes, in one sum).
+ * wide: any U and V, else Y under 128 and U, V within +-32; there R is far
+ * from 255, so a glow too weak to change it changes nothing (G, B get less). */
+static inline __attribute__((always_inline)) void hal_pair(uint32_t *p, const uint8_t *zero, unsigned r, unsigned gb, int wide)
+{
+    uint8_t *b=(uint8_t *)p;
+    int v=(int8_t)b[2], k;
+    unsigned y0=b[1], y1=b[3], e0, e1, ey;
+    const uint8_t *t;
+    #define HAL_LOOK(q,d) \
+        t=zero+(q); k=(d); \
+        if (wide) { k>>=8; e0=t[hal_clamp8((int)y0+k)<<8]; e1=t[hal_clamp8((int)y1+k)<<8]; } \
+        else { t+=k&~255; e0=t[y0<<8]; e1=t[y1<<8]; }
+    HAL_LOOK(r>>20,hal_mul(v,360))
+    if (!wide && !(e0|e1)) return;
+    int u=(int8_t)b[0];
+    ey=0x00800080u+(e0|(e1<<16))*77u; e0+=e1;
+    int uv=(128<<16)+128+(int)e0*((64<<16)-22);
+    HAL_LOOK(gb>>24,-hal_mlab(hal_mul(v,183),u,88))
+    ey+=(e0|(e1<<16))*150u; e0+=e1;
+    uv+=(int)e0*(-(54<<16)-42);
+    HAL_LOOK((gb>>8)&255u,hal_mul(u,452))
+    ey+=(e0|(e1<<16))*29u; e0+=e1;
+    uv+=(int)e0*(-(10<<16)+64);
+    #undef HAL_LOOK
+    y0+=(ey>>8)&255u; y1+=ey>>24;
+    v+=uv>>24; u+=(int)((uint32_t)uv<<16)>>24;
+    if (__builtin_expect((y0|y1|(unsigned)(v+128)|(unsigned)(u+128))>>8,0)) {
+        y0=MIN(y0,255u); y1=MIN(y1,255u);
+        v=hal_clamp8(v+128)-128; u=hal_clamp8(u+128)-128;
+    }
+    b[0]=(uint8_t)u; b[1]=(uint8_t)y0; b[2]=(uint8_t)v; b[3]=(uint8_t)y1;
+}
+/* Phase 5: the words between two cell centres each way (8 x 16, half at the
+ * image's edges), where the glow is bilinear between the nodes a, a+1, b,
+ * b+1. f: the first row's place, 1/256. */
+static void HAL_TILE __attribute__((noinline)) hal_tile(const struct hal_job *j, uint32_t *img, unsigned x, unsigned y, unsigned words, unsigned rows, unsigned f, const struct hal_node *a, const struct hal_node *b)
+{
+    const uint8_t *zero=j->change+HAL_VLO*256u;
+    const uint32_t up=(255u-j->dark)*0x00010001u;
+    const unsigned pitch=j->width/2u, k0=x ? 0:4;    /* the left edge starts in the middle */
+    int s[3], ds[3], d[3], dd[3];                    /* value and step per row; the same per word */
+    for (unsigned c=0;c<3u;c++) {
+        const int l=a[0].c[c], r=a[1].c[c], dl=(int)b[0].c[c]-l, dr=(int)b[1].c[c]-r;
+        const int left=l*256+dl*(int)f, right=r*256+dr*(int)f;
+        s[c]=left*256+(right-left)*16+(1<<19); ds[c]=(dl*256+(dr-dl)*16)*16;
+        d[c]=(right-left)*32; dd[c]=(dr-dl)*16*32;
+        s[c]+=d[c]*(int)k0; ds[c]+=dd[c]*(int)k0;
+    }
+    uint32_t line[8];
+    img+=y*pitch+x;
+    for (unsigned r=0;r<rows;r++,img+=pitch) {
+        unsigned cr=(unsigned)s[0], cgb=((unsigned)(s[1]>>12)<<16)+(unsigned)(s[2]>>12);
+        const unsigned dr=(unsigned)d[0], dgb=((unsigned)(d[1]>>12)<<16)+(unsigned)(d[2]>>12);
+        uint32_t ys, cs;
+        for (unsigned c=0;c<3u;c++) { s[c]+=ds[c]; d[c]+=dd[c]; }
+        if (words==8u) hal_scan8(line,img,&ys,&cs);
+        else { for (unsigned i=0;i<words;i++) line[i]=img[i]; ys=cs=~0u; }
+        uint32_t *p=line, *end=line+words;
+        /* Y under 128 (key 0) and U, V within +-32: the common case */
+        if (!((ys&0x80008000u)|(cs&0x00c000c0u))) {
+            for (;p<end;p++) { hal_pair(p,zero,cr,cgb,0); cr+=dr; cgb+=dgb; }
+        } else for (;p<end;p++) {
+            const uint32_t w=*p;
+            if (!((((w>>8)&0x00ff00ffu)+up)&0x01000100u)) hal_pair(p,zero,cr,cgb,1);
+            else if (j->t->key8[(w>>8)&255u]<255u || j->t->key8[w>>24]<255u) {
+                int gi,gt;
+                hal_glow_at(j,x+(unsigned)(p-line),y+r,&gi,&gt);
+                if (gi|gt) *p=hal_word_key(j,w,gi,gt);
+            }
+            cr+=dr; cgb+=dgb;
+        }
+        if (words==8u) hal_copy8(img,line);
+        else for (unsigned i=0;i<words;i++) img[i]=line[i];
+    }
+}
+/* Phase 5 for the whole image. Returns the words in cells with glow. */
+static unsigned hal_glow(struct hal_job *j, uint32_t *img, struct hal_node *nodes)
+{
+    struct hal_node *a=nodes+1, *b=nodes+HAL_MW+3u, *swap;
+    const unsigned pitch=j->width/2u;
+    unsigned done=0, la=hal_nodes(j,-1,a), lb;
+    for (int cy=-1;cy<(int)j->mh;cy++) {
+        const unsigned y=cy<0 ? 0:(unsigned)cy*HAL_CELL+8u, end=MIN(j->rows,(unsigned)(cy+1)*HAL_CELL+8u);
+        lb=hal_nodes(j,cy+1,b);
+        if ((la|lb) && y<end) for (int cx=-1;cx<(int)j->mw;cx++) {
+            if (!(a[cx].c[0]|a[cx+1].c[0]|b[cx].c[0]|b[cx+1].c[0])) continue;
+            const unsigned x=cx<0 ? 0:(unsigned)cx*8u+4u, words=MIN(8u,cx<0 ? 4u:pitch-x);
+            hal_tile(j,img,x,y,words,end-y,8u,a+cx,b+cx);
+            done+=words*(end-y);
+        }
+        swap=a; a=b; b=swap; la=lb;
+    }
+    return done;
+}
+/* Phases 1-3 for the cell rows from 'first' on (all of them when the white
+ * is not the one of the last call; hal_job_size starts afresh). */
+static void hal_map(struct hal_job *j, const uint32_t *img, unsigned first)
+{
+    const unsigned pitch=j->width/2u, white=j->white;
+    memset(j->t->hist,0,sizeof(j->t->hist));
+    for (unsigned y=0;y<j->rows;y+=8) hal_hist_row(j->t->hist[0],img+y*pitch,j->width);
+    hal_set_white(j);
+    if (j->white!=white) first=0;
+    memset(j->acc+first*HAL_STRIDE,0,HAL_STRIDE*(j->mh-first)*2u);
+    for (unsigned y=first*HAL_CELL;y<j->rows;y++) hal_acc_row(j,img+y*pitch,y);
+}
+/* Phases 4 and 5. Returns the words inside the glow. */
+static unsigned hal_finish(struct hal_job *j, uint32_t *img, struct hal_node *nodes)
+{
+    hal_blur(j);
+    hal_change_table(j);
+    return hal_glow(j,img,nodes);
 }
 /* All phases for an image in place (one task). */
-static unsigned hal_run(struct hal_job *j, uint32_t *img, unsigned width, unsigned rows, struct hal_rows *r)
+static unsigned hal_run(struct hal_job *j, uint32_t *img, unsigned width, unsigned rows, struct hal_node *nodes)
 {
-    const unsigned pitch=width/2u;
-    unsigned changed=0;
     hal_job_size(j,width,rows);
-    memset(j->t->hist,0,sizeof(j->t->hist));
-    for (unsigned y=0;y<rows;y+=8) hal_hist_row(j->t->hist[0],img+y*pitch,width);
-    hal_set_white(j);
-    memset(j->acc,0,HAL_STRIDE*j->mh*2u);
-    for (unsigned y=0;y<rows;y++) hal_acc_row(j,img+y*pitch,y);
-    hal_blur(j);
-    for (unsigned y=0;y<rows;y++) if (hal_row_prep(j,y,r)) changed+=hal_row(j,img+y*pitch,r);
-    return changed;
+    hal_map(j,img,0);
+    return hal_finish(j,img,nodes);
 }

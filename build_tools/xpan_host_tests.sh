@@ -15,12 +15,18 @@ halation() {
   gcc -std=gnu99 -O2 -fno-strict-aliasing -Wall -Werror -o "$T/halation" build_tools/xpan_halation_test.c -lm
   "$T/halation" selftest
 }
-# The same as the camera compiles it (ARM assembly), in an emulator
-halation_arm() {
-  command -v arm-none-eabi-gcc >/dev/null || { echo "skipped: ARM halation test (no arm-none-eabi-gcc)"; return 0; }
+# Film grain pixel code (src/xpan-film-pixels.inc)
+grain() {
+  gcc -std=gnu99 -O2 -fno-strict-aliasing -Wall -Werror -o "$T/grain" build_tools/xpan_grain_test.c
+  "$T/grain"
+}
+# Both as the camera compiles them (ARM assembly), in an emulator
+pixels_arm() {
+  command -v arm-none-eabi-gcc >/dev/null || { echo "skipped: ARM $1 test (no arm-none-eabi-gcc)"; return 0; }
+  local name=$1; shift
   arm-none-eabi-gcc -std=gnu99 -Os -march=armv5te -marm -mfloat-abi=soft -fno-strict-aliasing -fomit-frame-pointer \
-    -Wall -Werror -static --specs=nosys.specs -Wl,--no-warnings -Wl,-Ttext=0x10000 -o "$T/halation.elf" build_tools/xpan_halation_test.c -lm
-  python3 -I build_tools/xpan_halation_arm_test.py "$T/halation.elf"
+    -Wall -Werror -static --specs=nosys.specs -Wl,--no-warnings -Wl,-Ttext=0x10000 -o "$T/$name.elf" "$@" -lm
+  python3 -I build_tools/xpan_halation_arm_test.py "$T/$name.elf" "$name"
 }
 # Setting steps, AF box, kept Canon settings
 ui() {
@@ -60,8 +66,10 @@ halation > "$T/1.log" 2>&1 & A=$!
 ui       > "$T/2.log" 2>&1 & B=$!
 controls > "$T/3.log" 2>&1 & D=$!
 hud "$@" > "$T/4.log" 2>&1 & E=$!
-halation_arm > "$T/5.log" 2>&1 & F=$!
+pixels_arm halation build_tools/xpan_halation_test.c build_tools/xpan_pixels_plain.c > "$T/5.log" 2>&1 & F=$!
 cube     > "$T/6.log" 2>&1 & G=$!
+grain    > "$T/7.log" 2>&1 & H=$!
+pixels_arm grain build_tools/xpan_grain_test.c > "$T/8.log" 2>&1 & I=$!
 RC=0
 wait $A || RC=1
 wait $B || RC=1
@@ -69,5 +77,7 @@ wait $D || RC=1
 wait $E || RC=1
 wait $F || RC=1
 wait $G || RC=1
-cat "$T"/[1-6].log
+wait $H || RC=1
+wait $I || RC=1
+cat "$T"/[1-8].log
 exit $RC
