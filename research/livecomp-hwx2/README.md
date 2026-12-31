@@ -137,14 +137,14 @@ OPEN]` = the route worked after that hold while the frame was held.
 
 ## Lab H (LCX14)
 
-Ran as HARDWARE-MERGE.md 5j (code: commit 966eee4), log
+Ran as HARDWARE-MERGE.md 5i (code: commit 966eee4), log
 `DCIM/LIVE/LVHWLAB8.LOG`. `GOOD` = all bytes and row means within 1/6 of the
 reference; the lines to look for are `merges exact` and `frames merged with a
 good capture`.
 
 ## Lab I (LCX15)
 
-Ran as HARDWARE-MERGE.md 5k (code: commit bc5bbb2), log
+Ran as HARDWARE-MERGE.md 5i (code: commit bc5bbb2), log
 `DCIM/LIVE/LVHWLAB9.LOG` and the recorded writes in `DCIM/LIVE/LVHWREC.TXT`
 (`us register value`). The recorder is `hwx-rec.h`.
 
