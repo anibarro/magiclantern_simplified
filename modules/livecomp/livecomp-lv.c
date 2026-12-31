@@ -51,7 +51,8 @@ static CONFIG_INT("livecomp.shutter2",shutter,LC_FRR_FPS_DEFAULT);
 static CONFIG_INT("livecomp.frames",frame_limit,0);
 /* Preview only: one frame with the current settings on the LCD, not saved. */
 static CONFIG_INT("livecomp.preview",preview_only,0);
-/* Debug: LOG/CSV diagnostics next to the DNG. OFF: no log files at all. */
+/* Debug: LOG/CSV diagnostics next to the DNG. OFF: no log files, and none of
+ * the code that collects them runs. */
 static CONFIG_INT("livecomp.debug",debug,0);
 /* Dark frame (LCM58): Live Bulb ends with one frame with the lens covered. */
 static CONFIG_INT("livecomp.dark",dark_frame,0);
@@ -194,7 +195,6 @@ static MENU_UPDATE_FUNC(update_shutter)
      * 2.00-2.04 s, the maximum ~1.5 s. */
     else if (!hw_merge && lc_frr_timing[shutter>=0 && shutter<(int)LC_FRR_FPS_CHOICES ? shutter:(int)LC_FRR_FPS_DEFAULT].period_ms<(bulb() ? 2500u:2000u))
         MENU_SET_WARNING(MENU_WARN_ADVICE,"Hardware merge is OFF: %s s is used.",bulb() ? "2.5":"2");
-    else if (shutter>=(int)LC_FRR_TESTED && lc_frr_timing[shutter].period_ms!=10000u) MENU_SET_WARNING(MENU_WARN_ADVICE,"This shutter is not yet tested on the camera.");
 }
 static MENU_UPDATE_FUNC(update_mode)
 {
@@ -310,8 +310,8 @@ static struct menu_entry lv_children[]={
      .help2="Log: DCIM/LIVE/LVHWLA12. If it says reboot: take the battery out."},
 #endif
     {.name="Debug",.priv=&debug,.max=1,
-     .help="ON: write diagnostic LOG/CSV files next to the DNG (DCIM/LIVE).",
-     .help2="OFF: no log files; only the composite DNG is saved."},
+     .help="ON: write diagnostic LOG/CSV files next to the picture (DCIM/LIVE).",
+     .help2="OFF: only the picture is saved; no diagnostics run."},
     {.name="Status",.update=update_status,
      .help="SET: start (or preview). SET again: stop and save."},
     MENU_EOL

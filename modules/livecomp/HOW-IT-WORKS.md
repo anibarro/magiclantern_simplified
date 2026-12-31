@@ -14,7 +14,7 @@ sum builds up (section 5b), and both modes can subtract dark frames taken
 with the lens covered at the end (section 5c).
 
 Usage is in INSTALL.txt. This document explains the implementation. The
-development history is in FULLRES.md, and the failed hardware-merge work in
+development history is in FULLRES.md, and how the hardware merge was found in
 HARDWARE-MERGE.md.
 
 ## 1. Overview
@@ -24,13 +24,14 @@ SET (Movie Live View, x1)
  |- checks: model/firmware fingerprints, camera state, fixed ISO, no other RAW user
  |- allocate 2 x 32.5 MB (capture buffer + accumulator); create DCIM/LIVE
  |- install 4 hooks (inert unless this session is active AND Canon is in x5)
- |  + a trace-only hook on AbortEDmac
+ |  (Debug ON: + a trace-only hook on AbortEDmac)
  |- request x5 zoom  ->  Canon reprograms the sensor through the hooks:
  |                        full-sensor readout at 3 fps
- |- warm-up: 12 frames at 3 fps with throwaway RAW captures ("Tactical delay")
+ |- warm-up: 12 frames at 3 fps with throwaway RAW captures ("Tactical delay");
+ |  one of them checks the hardware merge
  |- switch the frame timers to the chosen shutter at a vsync
- |- loop: arm RAW DMA -> frame done -> merge into accumulator -> LCD preview
- |        (the next exposure is already running while merging)
+ |- loop: frame done -> hardware merge into accumulator (0.12 s) -> arm the
+ |        next RAW DMA -> LCD preview (the next exposure is already running)
  |- SET / frame limit / low battery: finish the frame in flight
  |- Dark frame ON: countdown, dark frames at the same shutter, subtracted
  |- back to 3 fps, wait until frames are short again, leave x5, remove hooks
@@ -46,8 +47,9 @@ Files:
 | `livecomp-lv.c` | menu, start/stop logic, Global Draw handling, worker task |
 | `fullres-lv.c` | the session: hooks, x5 switch, timers, RAW DMA, merge, preview, DNG, LOG |
 | `fullres-regs.h` | sensor register values and the shutter (timer) table; pure, host-tested |
-| `raw14-max.h` | merge kernel on packed 14-bit RAW (Live Composite) |
-| `raw14-add.h` | sum kernel (Live Bulb) and subtract kernel (dark frames) on packed 14-bit RAW |
+| `hw-merge.h`, `hw-res.h` | merge by the image pipeline, and its Canon resource locks |
+| `raw14-max.h` | CPU merge kernel on packed 14-bit RAW (Live Composite) |
+| `raw14-add.h` | CPU sum kernel (Live Bulb) and subtract kernel (dark frames) on packed 14-bit RAW |
 | `fullres-fix.h` | column correction, focus-pixel fix and DNG white balance |
 | `fullres-gamma.h` | preview gamma table |
 | `lv-dng.h` | DNG header writer |
@@ -93,8 +95,8 @@ Every row integrates for the whole period (the shutter blanking is set to the
 minimum), so each frame is a 100 % exposure and consecutive frames have no gap.
 Timer B is 16 bits wide, so long shutters also stretch timer A in multiples of
 the reference value 1388 (factor k). The readout then lasts about
-150 ms x k at the end of each period. The table in `fullres-regs.h` has 15
-shutters from 2 s (k=1) to 60 s (k=22).
+150 ms x k at the end of each period. The table in `fullres-regs.h` has 20
+shutters from 0.5 s (k=1) to 60 s (k=22).
 
 **Fast start.** Entering x5 directly with a long timer would make Canon's
 first, transitional frame last a whole shutter time, and the first usable
@@ -115,9 +117,9 @@ LCM21 traced Canon's Evf VD handler running a "LastRamClear" around then. The
 session therefore stays at 3 fps for 12 vsyncs after x5, arming a throwaway
 capture on each, so that abort falls on a throwaway frame whether Canon
 counts vsyncs or captures. The screen says "Tactical delay... first frame in
-n s". Preview only has no warm-up (its single frame ends earlier). A
-trace-only hook on `AbortEDmac` (RAM 0x1CA60, installed only if the entry is
-an STMFD) logs every abort of the RAW channel: vsyncs since x5, caller LR,
+n s". Preview only has no warm-up (its single frame ends earlier). With
+Debug ON a trace-only hook on `AbortEDmac` (RAM 0x1CA60, installed only if the
+entry is an STMFD) logs every abort of the RAW channel: vsyncs since x5, caller LR,
 time, own abort or not, transfer in flight (LOG `Abort_hook`, and
 `Warmup_vds_slurps_done_ms_aborts`).
 
@@ -196,8 +198,8 @@ One frame overlaps the next exposure.
 pipeline merges the whole frame in ~0.12 s, before the next capture is armed (`hw-merge.h`,
 HARDWARE-MERGE.md 5j), for shutters from 0.5 s.
 
-Canon's hardware max engine (~0.12 s per frame) cannot be used while the
-sensor runs; see HARDWARE-MERGE.md.
+Canon's own hardware maximum engine is a different path and cannot be used
+while the sensor runs; see HARDWARE-MERGE.md.
 
 ## 5a. Live Bulb
 
@@ -397,7 +399,9 @@ failure is declared only after 3 s without it.
   counters, timings, keys, vsync intervals) and `.CSV` (one line per frame)
   are written next to the DNG; the LOG is rewritten at each stage, so an
   interrupted session still leaves evidence. With Debug OFF no log file is
-  written.
+  written and nothing that only feeds the LOG and CSV runs (`diag` in
+  fullres-lv.c, v1.0): no AbortEDmac hook, hook counters, key and frame
+  records or image statistics.
 
 ## 9. Safety rules
 
@@ -408,7 +412,7 @@ failure is declared only after 3 s without it.
   RAW user (raw video, silent pictures, crop_rec), Global Draw still on, the
   menu open, or not in Movie mode.
 - The hooks are inert outside the session and outside x5, and they are
-  removed at the end. The AbortEDmac hook only records (no change to the
+  removed at the end. The AbortEDmac hook (Debug ON) only records (no change to the
   call) and is skipped if the function does not start with an STMFD.
 - Battery: when the indicator reaches its last (red) level, the session
   stops like SET and saves while there is still power for the card write.
@@ -420,10 +424,11 @@ failure is declared only after 3 s without it.
 - Shortest shutter 0.5 s with the hardware merge (LCM72), without it 2 s (Live Bulb 2.5 s). The latter is set by the CPU merge
   (1.5 s, Bulb 2.0 s) plus
   the preview, the ~150 ms readout and the time the GUI task needs.
-  Olympus goes down to 1/2 s. A further idea (merge chasing the readout)
-  is in FULLRES.md, LCM64.
-- Shutters run on the camera: 2, 2.5, 3, 4, 5, 6, 10, 15 and 50 s. The menu
-  still marks shutters other than 2-5 and 10 s "not yet tested".
+  The former by the merge (up to 0.14 s) and the readout (0.185 s), which
+  must not overlap, plus time for the task to be scheduled. Olympus goes
+  down to 1/2 s too.
+- Dark frames are subtracted by the CPU: about 3 s each with 0.5 s frames.
+- Shutters run on the camera: 0.5, 2, 2.5, 3, 4, 5, 6, 10, 15 and 50 s.
 - Start-up is about 4 s longer than LCM61 (warm-up). It moved Canon's
   recurring abort onto a throwaway frame (camera: abort at VD 7, inside the
   warm-up; no partial frame since).

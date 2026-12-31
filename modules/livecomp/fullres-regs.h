@@ -23,7 +23,6 @@
 #define LC_FRR_FPS_CHOICES 20u
 #define LC_FRR_SHORT 4u              /* the first ones need the hardware merge (LCM72) */
 #define LC_FRR_FPS_DEFAULT 5u        /* 2.5 s */
-#define LC_FRR_TESTED 9u             /* 2, 2.5, 3, 4, 5 s ran on the camera (10 s: LCM50) */
 /* Shutter (= frame period) choices, in menu order; register values = timer-1.
  * period = (A+1)(B+1) / 32 MHz, every row exposed for the whole period (no
  * gap between frames). B is 16 bits, so long periods stretch timer A in
@@ -122,20 +121,21 @@ static inline void lc_frr_configure(struct lc_frr_config *c,unsigned fps_index)
     c->blanking=lc_frr_blanking(c->timer_b,100u);
 }
 
+/* st: what the hooks saw and changed (Debug), or NULL. */
 /* CMOS list: 16-bit (reg<<12)|value entries, 0xFFFF terminated. Copied so
  * Canon's own list stays unchanged. Returns 0 on overflow (caller keeps the
  * original list). */
 static inline int lc_frr_cmos(const uint16_t *in,uint16_t *out,unsigned cap,struct lc_frr_stats *st)
 {
     unsigned n=0;
-    st->cmos_calls++;
+    if (st) st->cmos_calls++;
     for (;;) {
-        if (n>=cap) { st->overflow++;return 0; }
+        if (n>=cap) { if (st) st->overflow++;return 0; }
         uint16_t v=in[n];
         if (v==0xFFFFu) { out[n]=v;return 1; }
         unsigned reg=v>>12;
-        if (reg==5) { v=(uint16_t)((5u<<12)|0x000u);st->cmos_changes++; }
-        else if (reg==7) { v=(uint16_t)((7u<<12)|0x3A0u);st->cmos_changes++; }
+        if (reg==5) { v=(uint16_t)((5u<<12)|0x000u);if (st) st->cmos_changes++; }
+        else if (reg==7) { v=(uint16_t)((7u<<12)|0x3A0u);if (st) st->cmos_changes++; }
         out[n++]=v;
     }
 }
@@ -167,18 +167,18 @@ static inline int lc_frr_adtg(uint32_t cs,const uint32_t *in,uint32_t *out,unsig
 {
     struct lc_frr_adtg t[LC_FRR_ADTG_ENTRIES];
     unsigned entries=lc_frr_adtg_table(c,t),n=0,dst=cs&0xF;
-    st->adtg_calls++;
+    if (st) st->adtg_calls++;
     for (;;) {
-        if (n>=cap) { st->overflow++;return 0; }
+        if (n>=cap) { if (st) st->overflow++;return 0; }
         uint32_t v=in[n];
         if (v==0xFFFFFFFFu) { out[n]=v;return 1; }
         uint32_t reg=v>>16;
         for (unsigned i=0;i<entries;i++) if (reg==t[i].reg && (dst&t[i].dst)) {
-            if (reg==0x805F || reg==0x8061) {
+            if (st && (reg==0x805F || reg==0x8061)) {
                 st->blanking_seen++;
                 if (!st->orig_blanking) st->orig_blanking=lc_frr_nrzi_decode(v&0xFFFFu)|0x10000u;
             }
-            v=(v&0xFFFF0000u)|(t[i].val&0xFFFFu);st->adtg_changes++;
+            v=(v&0xFFFF0000u)|(t[i].val&0xFFFFu);if (st) st->adtg_changes++;
         }
         out[n++]=v;
     }
@@ -201,14 +201,17 @@ static inline uint32_t lc_frr_engio_value(uint32_t reg,const struct lc_frr_confi
 }
 static inline void lc_frr_engio(uint32_t *list,unsigned cap,const struct lc_frr_config *c,struct lc_frr_stats *st)
 {
-    st->engio_calls++;
+    if (st) st->engio_calls++;
     for (unsigned n=0;n+1<cap && list[n]!=0xFFFFFFFFu;n+=2) {
         int hit;uint32_t reg=list[n],v=lc_frr_engio_value(reg,c,&hit);
         if (!hit) continue;
-        if (reg==0xC0F06804 && !st->orig_6804) st->orig_6804=list[n+1];
-        if (reg==0xC0F06010 && !st->orig_timer_a) st->orig_timer_a=list[n+1]|0x10000000u;
-        if (reg==0xC0F06014 && !st->orig_timer_b) st->orig_timer_b=list[n+1]|0x10000000u;
-        if (list[n+1]!=v) { list[n+1]=v;st->engio_changes++; }
+        if (st) {
+            if (reg==0xC0F06804 && !st->orig_6804) st->orig_6804=list[n+1];
+            if (reg==0xC0F06010 && !st->orig_timer_a) st->orig_timer_a=list[n+1]|0x10000000u;
+            if (reg==0xC0F06014 && !st->orig_timer_b) st->orig_timer_b=list[n+1]|0x10000000u;
+            st->engio_changes+=list[n+1]!=v;
+        }
+        if (list[n+1]!=v) list[n+1]=v;
     }
 }
 /* EngDrvOut: basic Canon preview window for the enlarged RAW. */

@@ -472,7 +472,9 @@ Per frame, in the task, 40 ms after the vsync and before the next capture is arm
 - Live Bulb: the sum may exceed the white level (15000) up to 16383, so noise cannot pull clipped
   pixels below white. Dark frames are still subtracted by the CPU (~2 s each).
 - LOG line `HW_merge_want_on_jobs_max_us_end_after_vsync_us_error_lost_slowed_unsafe`.
-- Simulation: `build_tools/test_livecomp_hwmerge.py`. No camera result yet.
+- Simulation: `build_tools/test_livecomp_hwmerge.py`.
+- Camera (LCM72, 2026-12-31): Live Composite sessions with 0.5 s frames and Live Bulb sessions, saved
+  and judged good by the user. Debug was OFF, so there is no LOG.
 
 ## 6. Safety lessons
 

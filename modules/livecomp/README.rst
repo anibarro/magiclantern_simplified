@@ -24,8 +24,8 @@ Standalone module
 
 Standard ML RAW, FPS, display and key callbacks are used; no other module or
 modified core is required. Full-res mode temporarily hooks four fingerprinted
-EOS M 2.0.2 sensor-configuration functions while it runs, and Canon's
-AbortEDmac for a diagnostic trace only (see FULLRES.md).
+EOS M 2.0.2 sensor-configuration functions while it runs, and with Debug ON
+Canon's AbortEDmac for a diagnostic trace (see FULLRES.md).
 Camera-specific assumptions are selected at runtime after a model/firmware
 check. No platform headers or camera-specific compiler flags are used.
 See DEVELOPMENT.md for conventions, validation and AI-generation disclosure.
@@ -46,7 +46,7 @@ and with Save unprocessed) and single-frame bulbs; composite dark frame
 (LCM61, 6 s); the LCM62/63 start-up delay against the recurring partial
 frame (confirmed). LCM64: ARM merge (1.5 s per frame), preview copy by EDMAC.
 LCM65/66: ARM Live Bulb add (2.0 s). LCM67/68: DNG 1.9 s, MLV 0.9 s.
-LCM72: hardware merge, 0.5-1.5 s (camera lab only so far). Host tests cover the register rewriting, a
+LCM72: hardware merge, sessions with 0.5 s frames. Host tests cover the register rewriting, a
 simulated session (incl. dark frames, the late timer latch, a simulated
 Canon abort), the merge/sum/subtract kernels, the column correction, the
 DNG and MLV writers, the key gating and the ARM structure layouts.

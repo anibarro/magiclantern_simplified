@@ -18,7 +18,7 @@ struct lc_frlv_options {
     unsigned fps_index;    /* lc_frr_timing entry = sub-exposure length */
     unsigned limit;        /* frames to merge before stopping; 0 = no limit */
     unsigned preview_only; /* 1: one frame shown on the LCD until SET, nothing saved */
-    unsigned debug;        /* 1: LOG/CSV next to the DNG; 0: no log files at all */
+    unsigned debug;        /* 1: LOG/CSV next to the DNG; 0: none, and no diagnostic code runs */
     unsigned mode;         /* LC_MODE_COMPOSITE or LC_MODE_BULB */
     unsigned dark_frame;   /* 1: dark frames at the end (lens covered): Bulb N, Composite 1 */
     unsigned save_orig;    /* 1: also save LVBR/LVCR (unprocessed) and LVDK/LVCK (dark) */

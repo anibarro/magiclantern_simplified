@@ -118,7 +118,7 @@ int main(void) {
         assert((lc_frr_timing[i].timer_a+1)%1388==0 && lc_frr_timing[i].timer_a<=0xFFFF);
         lc_frr_configure(&c,i);assert(c.blanking==10);          /* 100% exposure, no gap */
     }
-    assert(LC_FRR_TESTED<=LC_FRR_FPS_CHOICES && LC_FRR_FPS_DEFAULT<LC_FRR_TESTED);
+    assert(LC_FRR_SHORT<=LC_FRR_FPS_DEFAULT && LC_FRR_FPS_DEFAULT<LC_FRR_FPS_CHOICES);
     assert(lc_frr_timing_of(99)==&lc_frr_timing[LC_FRR_FPS_DEFAULT] && lc_frr_timing[0].timer_a==0x56B);   /* k=1 */
     /* Reference EOS M CROP_Full_Res constants (crop_rec 5f0cda8), 3 fps. */
     c.timer_a=0x56B;c.timer_b=0x1E03;c.blanking=lc_frr_blanking(0x1E03,100);

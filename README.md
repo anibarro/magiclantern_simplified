@@ -48,7 +48,7 @@ It does not need any other module or a modified Magic Lantern core.
 | Moving lights | Leave trails | Leave trails |
 | The rest of the scene | Stays at the exposure of one frame, however long you run | Keeps getting brighter, like one long bulb exposure |
 | Typical use | Light painting, car light trails, star trails over a fixed foreground, fireworks | A long exposure you want to watch and stop at the right moment: dark landscapes, night scenes, very dim interiors |
-| Shutter per frame | 2 s to 60 s | 3 s to 60 s |
+| Shutter per frame | 0.5 s to 60 s | 0.5 s to 60 s |
 | File name | `DCIM/LIVE/LVFRnnnn.DNG` | `DCIM/LIVE/LVBLnnnn.DNG` |
 
 Rule of thumb: if the scene around your lights is lit (a room, a city
@@ -96,10 +96,17 @@ each frame** is set in the module's menu, not on the camera.
 | --- | --- |
 | **Live Composite / Live Bulb** | ON arms the module. Nothing starts until you close the menu and press SET. |
 | **Mode** | Live Composite (default) or Live Bulb. |
-| **Shutter** | The exposure of each frame: 2, 2.5, 3, 4, 5, 6, 8, 10, 13, 15, 20, 25, 30, 40, 50 or 60 s (default 2.5 s). Frames follow each other with no gap. The right side shows the camera's ISO and aperture. Live Bulb needs 2.5 s or longer. 2 to 5 s and 10 s have been tested on the camera; the menu marks the others as not yet tested. |
+| **Shutter** | The exposure of each frame: 0.5, 0.8, 1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10, 13, 15, 20, 25, 30, 40, 50 or 60 s (default 2.5 s). Frames follow each other with no gap. The right side shows the camera's ISO and aperture. Below 2 s (2.5 s in Live Bulb) *Hardware merge* must be ON. 0.5, 2 to 6, 10, 15 and 50 s have been used on the camera. |
+| **Base frame first** | Live Composite only. ON: the first SET takes the base picture and shows "BASE READY"; the second SET starts the composite. |
 | **Preview only** | ON: SET takes one test frame with the current settings and shows it, with the percentage of clipped highlights. Nothing is saved. Use it to get the exposure right, then turn it OFF. |
 | **Frame limit** | No limit (default), 30, 60, 120 or 240 frames. The session stops and saves by itself after that many frames. In Live Bulb the right side shows the total exposure, e.g. "= 1m15s bulb". |
-| **Debug** | OFF (default): only the DNG is saved. ON: a log file and a CSV file are saved next to each DNG. Turn it on only when you want to report a problem. |
+| **Dark frame** | ON: after the last frame, cover the lens when asked; dark frames are subtracted (long exposure noise reduction). |
+| **Save unprocessed** | ON: also save the picture without in-camera noise reduction, and the dark frames. |
+| **File format** | DNG (default), DNG + MLV, or MLV (one frame, for MLV App or mlv_dump). |
+| **Hardware merge** | ON (default): the camera's image processor adds each frame in about 0.12 s. OFF: the slower CPU does it, and shutters below 2 s (2.5 s in Live Bulb) are raised to that. |
+| **Stop on low battery** | ON (default): stop and save at the last battery level. OFF: keep going, for external power. |
+| **Show battery / temperature / time / frames** | What the screen shows while a session runs. |
+| **Debug** | OFF (default): only the picture is saved. ON: a log file and a CSV file are saved next to each DNG. Turn it on only when you want to report a problem. |
 | **Status** | Shows Off / Armed / Starting / Running / Reboot, setup reminders, and the result of the last session. |
 
 ## Taking a picture
@@ -111,11 +118,11 @@ each frame** is set in the module's menu, not on the camera.
    ISO or aperture on the camera, or the shutter in the menu, and repeat
    until it looks right. Then set *Preview only* back to OFF.
 2. **Start.** Close the menu and press and release **SET**. The screen
-   switches to the full-sensor view (about 1 s) and shows "First frame in
-   about n s". The first frame takes one full shutter time.
+   switches to the full-sensor view and shows "Tactical delay... first frame
+   in n s" (about 5 s plus one shutter time).
 3. **Watch it build up.** After every frame the screen shows the whole
-   picture so far, with a line such as `COMPOSITE 12  SET=stop` or, in Live
-   Bulb, `BULB 12  36s  SET=stop` (frames and total exposure so far).
+   picture so far, with a line such as `COMPOSITE 12. Press SET to stop` or, in Live
+   Bulb, `BULB 12  36s. Press SET to stop` (frames and total exposure so far).
    While a session runs only SET does anything; the other buttons are
    ignored on purpose.
 4. **Stop.** Press **SET** when the picture looks right (or let the frame
@@ -144,7 +151,7 @@ exposure, shadow noise grows with the total time; ISO 100 helps.
 ## Your pictures
 
 - Files are saved in `DCIM/LIVE/` on the card: `LVFRnnnn.DNG` (Live
-  Composite) and `LVBLnnnn.DNG` (Live Bulb). The folder is created
+  Composite) and `LVBLnnnn.DNG` (Live Bulb), or `.MLV` with that file format. The folder is created
   automatically.
 - The camera's own playback does not show this folder; copy the files to a
   computer.
@@ -167,8 +174,10 @@ to write the card ("Battery low: saved n frames").
 | Auto ISO! (in the Shutter line) | Set a fixed ISO on the camera. |
 | A refusal when you press SET (wrong mode, Auto ISO, FPS override on, another RAW tool active) | Nothing was changed. Fix the setting and press SET again. |
 | Merge too slow / Too slow for n s frames | The camera could not keep up with the chosen shutter. What was taken so far is saved. Choose a longer shutter. |
-| Bulb saved: n frames; use longer frames | Live Bulb stopped early because the shutter was too short. Use 3 s or longer. |
-| Saved; stopped early, see LOG | Something interrupted the session; the picture so far was saved. Turn Debug ON and repeat if it happens again. |
+| Bulb saved: n frames; use longer frames | Live Bulb stopped early because the shutter was too short. Use a longer one. |
+| No hardware merge: shutter 2 s | The start-up check of the image processor failed, so the CPU merges with a longer shutter. The picture is fine. |
+| ... hardware merge failed | It failed during a session with short frames; what was taken so far is saved. Try again, or use 2.5 s or longer. |
+| Saved; stopped early | Something interrupted the session; the picture so far was saved. Turn Debug ON and repeat if it happens again. |
 | Status says **Reboot** / "DMA uncertain: reboot camera" | Switch the camera off and on before the next session. This is a safety stop; nothing is damaged. |
 
 If the camera ever stops responding, take the battery out and put it back.
@@ -177,13 +186,15 @@ To report a problem, turn **Debug** ON, repeat the session, and include the
 
 ## Good to know
 
-- Shutters shorter than 2 s (2.5 s in Live Bulb) are not possible: adding
-  each full-resolution frame takes the camera's processor about 1.5 s
-  (Live Bulb about 2.0 s).
+- Frames follow each other without a gap at every shutter, so moving lights
+  leave trails without cuts.
+- Dark frames are subtracted by the CPU: with many short Live Bulb frames
+  that takes longer than the exposure itself (about 3 s per dark frame at
+  0.5 s).
 - The camera needs about 4 s more before the first frame ("Tactical
   delay..."): it lets the camera get a frame it always cuts short out of the
   way, so no frame of your picture is lost.
 - The DNG contains the full sensor area, with the usable image area marked
   for your raw editor.
 - More detail on the module, its design and its test history is in
-  `modules/livecomp/` (INSTALL.txt, HOW-IT-WORKS.md, FULLRES.md).
+  `modules/livecomp/` (INSTALL.txt, HOW-IT-WORKS.md, HARDWARE-MERGE.md, FULLRES.md).

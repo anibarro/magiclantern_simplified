@@ -67,16 +67,20 @@ extern uint32_t raw_write_chan;
 /* Own RAW slurp (same steps as the core's edmac_raw_slurp) so the EDMAC
  * complete/abort/pop callbacks can be timestamped: partial frames (LCM15/17/18)
  * need to show whether the transfer completed early or was aborted. */
+/* Menu "Debug" of this session. 0: nothing below that only feeds the LOG and
+ * CSV runs (v1.0): no trace hook, counters, statistics, key or frame records. */
+static unsigned diag;
 static volatile unsigned cb_kind,cb_us,cb_ptr,arm_us;
 static void FAST slurp_cb(void *ctx)
 {
+    if (!diag) return;
     unsigned kind=(unsigned)ctx;
     if (!cb_kind) { cb_us=(unsigned)get_us_clock();cb_ptr=edmac_get_pointer(raw_write_chan); }
     cb_kind|=kind;
 }
 static void frlv_slurp(void *dst,int pitch,int height)
 {
-    cb_kind=0;cb_us=0;cb_ptr=0;arm_us=(unsigned)get_us_clock();
+    if (diag) { cb_kind=0;cb_us=0;cb_ptr=0;arm_us=(unsigned)get_us_clock(); }
     RegisterEDmacCompleteCBR(raw_write_chan,slurp_cb,(void *)1);
     RegisterEDmacAbortCBR(raw_write_chan,slurp_cb,(void *)2);
     RegisterEDmacPopCBR(raw_write_chan,slurp_cb,(void *)4);
@@ -124,7 +128,8 @@ enum { FE_ROM=1,FE_STATE=2,FE_MEMORY=4,FE_HOOK=8,FE_ZOOM=16,FE_REGS=32,FE_STALL=
        FE_RAWUSER=8192 };
 
 static struct lc_frr_config cfg;
-static struct lc_frr_stats stats;
+static struct lc_frr_stats stats;           /* Debug: what the hooks saw and changed */
+#define HOOK_STATS (diag ? &stats:NULL)
 static volatile unsigned active;           /* overrides may apply */
 static volatile unsigned observing;        /* vsync bookkeeping */
 static volatile unsigned vsyncs,last_vsync_ms,max_gap_ms;
@@ -158,14 +163,14 @@ static void FAST cmos_hook(uint32_t *regs,uint32_t *stack,uint32_t pc)
 {
     (void)stack;(void)pc;
     if (!active || !zoom5()) return;
-    if (lc_frr_cmos((const uint16_t *)regs[0],cmos_copy,COUNT(cmos_copy),&stats))
+    if (lc_frr_cmos((const uint16_t *)regs[0],cmos_copy,COUNT(cmos_copy),HOOK_STATS))
         regs[0]=(uint32_t)cmos_copy;
 }
 static void FAST adtg_hook(uint32_t *regs,uint32_t *stack,uint32_t pc)
 {
     (void)stack;(void)pc;
     if (!active || !zoom5()) return;
-    if (lc_frr_adtg(regs[0],(const uint32_t *)regs[1],adtg_copy,COUNT(adtg_copy),&cfg,&stats))
+    if (lc_frr_adtg(regs[0],(const uint32_t *)regs[1],adtg_copy,COUNT(adtg_copy),&cfg,HOOK_STATS))
         regs[1]=(uint32_t)adtg_copy;
 }
 #ifdef LC_HWX
@@ -177,13 +182,13 @@ static void FAST adtg_hook(uint32_t *regs,uint32_t *stack,uint32_t pc)
 static void FAST engio_hook(uint32_t *regs,uint32_t *stack,uint32_t pc)
 {
     (void)stack;(void)pc;
-    if (active && zoom5()) lc_frr_engio((uint32_t *)regs[0],4096,&cfg,&stats);
+    if (active && zoom5()) lc_frr_engio((uint32_t *)regs[0],4096,&cfg,HOOK_STATS);
     hwi_put_list((const uint32_t *)regs[0]);
 }
 static void FAST drv_hook(uint32_t *regs,uint32_t *stack,uint32_t pc)
 {
     (void)stack;(void)pc;
-    if (active && zoom5() && lc_frr_drv(regs[0],&regs[1],&cfg)) stats.drv_changes++;
+    if (active && zoom5() && lc_frr_drv(regs[0],&regs[1],&cfg) && diag) stats.drv_changes++;
     hwi_put(regs[0],regs[1]);
 }
 
@@ -193,7 +198,7 @@ void livecomp_frlv_vsync(void)
 {
     if (!observing) return;
     unsigned now=get_ms_clock();
-    if (vsyncs && now-last_vsync_ms>max_gap_ms) max_gap_ms=now-last_vsync_ms;
+    if (diag && vsyncs && now-last_vsync_ms>max_gap_ms) max_gap_ms=now-last_vsync_ms;
     last_vsync_ms=now;last_vsync_us=(unsigned)get_us_clock();vsync_us[vsyncs%FRLV_VSYNC_RING]=last_vsync_us;vsyncs++;
     if (pending_timers && active && zoom5()) {
         cfg.timer_a=pend_a;cfg.timer_b=pend_b;pending_timers=0;timers_switched_vsync=vsyncs;
@@ -201,9 +206,9 @@ void livecomp_frlv_vsync(void)
     if (active && zoom5()) {
         /* If Canon restored its timer B outside engio_write, reapply ours the
          * same way the core's FPS override does on this camera. Logged. */
-        uint32_t b=shamem_read(0xC0F06014)&0xFFFF;timer_seen_b=b;
+        uint32_t b=shamem_read(0xC0F06014)&0xFFFF;
+        if (diag) { timer_seen_b=b;timer_fixes+=b!=cfg.timer_b; }
         if (b!=cfg.timer_b) {
-            timer_fixes++;
             EngDrvOutLV(0xC0F06008,cfg.timer_a+(cfg.timer_a<<16));
             EngDrvOutLV(0xC0F06014,cfg.timer_b);
             EngDrvOutLV(0xC0F06000,1);
@@ -213,13 +218,15 @@ void livecomp_frlv_vsync(void)
         /* The slurp armed at the previous vsync covered one whole frame. */
         done_state=edmac_get_state(raw_write_chan);
         done_pointer=edmac_get_pointer(raw_write_chan);
-        done_cb_kind=cb_kind;done_cb_after=cb_kind ? cb_us-arm_us:0;done_cb_ptr=cb_ptr;done_arm_after_vsync=arm_vsync_delay;
-        done_engio=stats.engio_calls;done_adtg=stats.adtg_calls;
+        if (diag) {
+            done_cb_kind=cb_kind;done_cb_after=cb_kind ? cb_us-arm_us:0;done_cb_ptr=cb_ptr;done_arm_after_vsync=arm_vsync_delay;
+            done_engio=stats.engio_calls;done_adtg=stats.adtg_calls;
+        }
         done_ms=now;done_vsync=vsyncs;in_flight=0;frames_done++;
     }
 }
 
-/* LCM62: AbortEDmac calls on our RAW channel (LOG): vsyncs since x5, caller
+/* LCM62, Debug: AbortEDmac calls on our RAW channel (LOG): vsyncs since x5, caller
  * (LR), ms, our own abort, slurp in flight. */
 #define FRLV_ABORTS 8u
 static struct { uint32_t vd,lr,ms;uint8_t own,flight; } abort_log[FRLV_ABORTS];
@@ -234,13 +241,13 @@ static void FAST abort_hook(uint32_t *regs,uint32_t *stack,uint32_t pc)
         abort_log[i].own=(uint8_t)own_abort;abort_log[i].flight=(uint8_t)in_flight;
     }
 }
-/* Keys seen while a session runs (diagnostics, LOG): ms, code, phase, result. */
+/* Debug: keys seen while a session runs (LOG): ms, code, phase, result. */
 #define FRLV_KEYS 64u
 static struct { uint32_t ms;uint16_t code;uint8_t phase,result; } key_log[FRLV_KEYS];
 static volatile unsigned key_n;
 void livecomp_frlv_key_log(unsigned code,unsigned phase,unsigned result)
 {
-    if (!observing) return;
+    if (!diag || !observing) return;
     unsigned i=key_n++;
     if (i<FRLV_KEYS) { key_log[i].ms=get_ms_clock();key_log[i].code=(uint16_t)code;key_log[i].phase=(uint8_t)phase;key_log[i].result=(uint8_t)result; }
 }
@@ -323,7 +330,7 @@ static int write_text(FILE *f,const char *text,int n)
 /* Rewritten at each stage so an interrupted run still leaves evidence. */
 static void write_log(const struct frlv_result *r,const char *status)
 {
-    if (ml_shutdown_requested || !r->log[0]) return;
+    if (!diag || ml_shutdown_requested || !r->log[0]) return;
     FILE *f=FIO_CreateFile(r->log);
     if (!f) return;
     static char t[2048];int ok=1;
@@ -453,19 +460,23 @@ static unsigned ob_mean(const struct frlv_result *r,const uint8_t *buf)
     for (unsigned y=40;y+40<r->height;y+=8) for (unsigned x=16;x<64;x+=3) { sum+=sample(buf,r->pitch,x,y);n++; }
     return n ? (unsigned)((sum+n/2)/n):0;
 }
+/* Optical black estimate of a frame: columns 16..63, every 8th row. */
+static void black_level(struct frlv_result *r,const uint8_t *buf)
+{
+    uint64_t sum=0;unsigned n=0;
+    for (unsigned y=40;y+40<r->height;y+=8) for (unsigned x=16;x<64;x+=3) { sum+=sample(buf,r->pitch,x,y);n++; }
+    if (n) r->black=(unsigned)(sum/n);
+}
+/* Debug (LOG): noise of the optical black, and bands that show where the
+ * black border ends without assuming the DNG crop. */
 static void statistics(struct frlv_result *r,const uint8_t *buf)
 {
-    /* Optical black estimate: columns 16..63, every 8th row. Bands describe
-     * where the black border ends without assuming the DNG crop. */
-    uint64_t sum=0,sq=0;unsigned n=0;
-    for (unsigned y=40;y+40<r->height;y+=8) for (unsigned x=16;x<64;x+=3) {
-        unsigned v=sample(buf,r->pitch,x,y);sum+=v;sq+=(uint64_t)v*v;n++;
-    }
+    uint64_t sq=0;unsigned n=0;
+    for (unsigned y=40;y+40<r->height;y+=8) for (unsigned x=16;x<64;x+=3) { const unsigned v=sample(buf,r->pitch,x,y);sq+=(uint64_t)v*v;n++; }
     if (n) {
-        r->black=(unsigned)(sum/n);
-        uint64_t var=sq/n-(uint64_t)r->black*r->black;
-        unsigned s=0;while ((uint64_t)(s+1)*(s+1)<=var*100) s++;
-        r->ob_stdev_x10=s;
+        const uint64_t mean=sq/n,black=(uint64_t)r->black*r->black,var=mean>black ? mean-black:0;
+        unsigned d=0;while ((uint64_t)(d+1)*(d+1)<=var*100) d++;
+        r->ob_stdev_x10=d;
     }
     for (unsigned b=0;b<12;b++) {
         uint64_t a=0;unsigned c=0;
@@ -654,7 +665,7 @@ static unsigned window_lost(void)
 static void arm_from_task(void)
 {
     EngDrvOut(FRLV_RAW_TYPE_REG,FRLV_RAW_TYPE);
-    arm_vsync_delay=(unsigned)get_us_clock()-last_vsync_us;
+    if (diag) arm_vsync_delay=(unsigned)get_us_clock()-last_vsync_us;
     frlv_slurp((void *)physical(capture_target),capture_pitch,capture_height);
     in_flight=1;
 }
@@ -663,7 +674,7 @@ static void arm_from_task(void)
  * Continuous full-res composite (Task: Full-res composite).
  * ------------------------------------------------------------------- */
 struct frlv_frame { unsigned seq,done_ms,merge_us,changed_pct,offset_after,state,arm_after_vsync_us,cb_kind,cb_after_arm_us,cb_offset,engio_delta,adtg_delta,lost_bands; };
-static struct frlv_frame cont_frames[FRLV_CSV_MAX],cont_overflow;  /* overflow: frames past the CSV table */
+static struct frlv_frame cont_frames[FRLV_CSV_MAX];   /* Debug (CSV) */
 static uint16_t *preview_yuv;              /* cached 720x480 UYVY render */
 static unsigned preview_w,preview_h,preview_pitch,preview_part;
 
@@ -759,7 +770,7 @@ static unsigned hw_merge(unsigned op,uint8_t *acc,const uint8_t *cap,const struc
     if (rc) { lchw.on=0;lchw.error=rc; }
     else {
         lchw.jobs++;lchw.max_us=MAX(lchw.max_us,*us);
-        lchw.end_us=MAX(lchw.end_us,(unsigned)get_us_clock()-last_vsync_us);
+        if (diag) lchw.end_us=MAX(lchw.end_us,(unsigned)get_us_clock()-last_vsync_us);
     }
     return rc;
 }
@@ -805,7 +816,7 @@ static void preview_setup(void)
 }
 static void write_csv(const struct frlv_result *r)
 {
-    if (ml_shutdown_requested || !r->log[0]) return;
+    if (!diag || ml_shutdown_requested || !r->log[0]) return;
     char path[FIO_MAX_PATH_LENGTH];strcpy(path,r->log);memcpy(path+strlen(path)-3,"CSV",3);
     FILE *f=FIO_CreateFile(path);
     if (!f) return;
@@ -1155,7 +1166,7 @@ static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
     arm_from_task();
     if (!holding) info_t0=get_ms_clock();          /* running time from the first frame */
     r->first_arm_after_vsync_ms=((unsigned)get_us_clock()-last_vsync_us)/1000u;
-    if (period_ms>=2000u) write_log(r,"capturing");   /* card access could delay a short frame; after arming: not on the critical path */
+    if (diag && period_ms>=2000u) write_log(r,"capturing");   /* card access could delay a short frame; after arming: not on the critical path */
     {
         static char t[48];
         snprintf(t,sizeof(t),"%s in %d.%d s",preview_only ? "Preview: first frame":holding ? "Base frame":
@@ -1199,7 +1210,7 @@ static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
         if (r->mode_lost) break;
         if (frames_done==seen) {
             if (!in_flight) break;                       /* clean stop: nothing armed */
-            r->error|=FE_STALL;*msg="LV frame missing; see LOG";break;
+            r->error|=FE_STALL;*msg="LV frame missing";break;
         }
         /* LCM26: a frame that arrived while we were still busy is skipped
          * (a gap of one sub-exposure), not fatal. The capture buffer holds
@@ -1211,7 +1222,9 @@ static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
         }
         seen=frames_done;
         unsigned state=done_state,pointer=done_pointer,done=done_ms;
-        unsigned d_kind=done_cb_kind,d_after=done_cb_after,d_ptr=done_cb_ptr,d_arm=done_arm_after_vsync,d_engio=done_engio,d_adtg=done_adtg;
+        /* Debug: before the next capture is armed and overwrites them */
+        unsigned d_kind=0,d_after=0,d_ptr=0,d_arm=0,d_engio=0,d_adtg=0;
+        if (diag) { d_kind=done_cb_kind;d_after=done_cb_after;d_ptr=done_cb_ptr;d_arm=done_arm_after_vsync;d_engio=done_engio;d_adtg=done_adtg; }
         preview_show();                                  /* hide Canon's new frame */
         if (state) {
             /* Still active one frame later: stop it; uncertain only if it
@@ -1267,11 +1280,13 @@ static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
         /* No extra frame after the last one the limit allows. */
         /* LCM69: not after the base frame (base_wait arms after SET). */
         if (cont_arm && !in_flight && r->merged+1<r->limit && !holding) arm_from_task();
-        struct frlv_frame *c=r->merged<FRLV_CSV_MAX ? &cont_frames[r->merged]:&cont_overflow;
-        memset(c,0,sizeof(*c));                         /* static: reused across sessions */
-        c->seq=seen;c->done_ms=done;c->state=pointer==end ? 0:pointer-physical(cap)+1;
-        c->arm_after_vsync_us=d_arm;c->cb_kind=d_kind;c->cb_after_arm_us=d_after;c->cb_offset=d_ptr ? d_ptr-physical(cap):0;
-        c->engio_delta=d_engio-last_engio;c->adtg_delta=d_adtg-last_adtg;last_engio=d_engio;last_adtg=d_adtg;
+        struct frlv_frame *c=diag && r->merged<FRLV_CSV_MAX ? &cont_frames[r->merged]:NULL;     /* Debug: this frame's CSV line */
+        if (c) {
+            memset(c,0,sizeof(*c));                     /* static: reused across sessions */
+            c->seq=seen;c->done_ms=done;c->state=pointer==end ? 0:pointer-physical(cap)+1;
+            c->arm_after_vsync_us=d_arm;c->cb_kind=d_kind;c->cb_after_arm_us=d_after;c->cb_offset=d_ptr ? d_ptr-physical(cap):0;
+            c->engio_delta=d_engio-last_engio;c->adtg_delta=d_adtg-last_adtg;last_engio=d_engio;last_adtg=d_adtg;
+        }
         if (pointer!=end) {
             /* Partial frame: the rows that arrived are real exposure, the rest
              * is the previous (already merged) frame. Merge it and log it. */
@@ -1290,8 +1305,8 @@ static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
         }
         sync_caches();
         const uint8_t *src=(const uint8_t *)physical(cap);
-        unsigned s0=(unsigned)get_us_clock(),changed=0;
-        if (!r->merged) { statistics(r,src);s0=(unsigned)get_us_clock(); }
+        unsigned s0=(unsigned)get_us_clock(),changed=0,lost_bands=0;
+        if (!r->merged) { black_level(r,src);if (diag) statistics(r,src);s0=(unsigned)get_us_clock(); }
         /* Live Bulb adds only the 2-block pairs this readout delivered: in a
          * partial frame the remaining rows still hold the previous frame,
          * which is harmless for a maximum but would be counted twice in a
@@ -1309,7 +1324,7 @@ static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
             /* If the next readout has already written into this band, the
              * rest of this frame is gone: stop here, keep the session going. */
             unsigned off=in_flight ? edmac_get_pointer(raw_write_chan)-physical(cap):0;
-            if (off && off<=r->bytes && off>b0*28) { c->lost_bands=FRLV_BANDS-b;r->late_frames++;break; }
+            if (off && off<=r->bytes && off>b0*28) { lost_bands=FRLV_BANDS-b;r->late_frames++;break; }
             if (!r->merged) memcpy(acc+b0*28,src+b0*28,(b1-b0)*28);
             else if (is_bulb(r)) {
                 const unsigned e=MIN(b1,valid);
@@ -1325,14 +1340,17 @@ static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
          * 26 of 30 frames lost the bottom quarter, which then had ~4 frames
          * of exposure instead of 30). Stop after the frame already armed,
          * which is complete, and say the frames are too short. */
-        if (is_bulb(r) && c->lost_bands && cont_arm) { cont_arm=0;r->too_slow=1; }
-        c->changed_pct=r->merged ? (unsigned)((uint64_t)changed*100/pairs):100;
+        if (is_bulb(r) && lost_bands && cont_arm) { cont_arm=0;r->too_slow=1; }
         if (is_bulb(r)) r->acc_black=ob_mean(r,acc);   /* ~7k samples: cheap */
-        c->merge_us=hw ? hw_us:(unsigned)get_us_clock()-s0;
-        r->merge_max_us=MAX(r->merge_max_us,c->merge_us);r->merge_sum_ms+=c->merge_us/1000;
+        const unsigned merge_us=hw ? hw_us:(unsigned)get_us_clock()-s0;
         /* Did the next frame's readout start writing while we were reading? */
         unsigned off=in_flight ? edmac_get_pointer(raw_write_chan)-physical(cap):0;
-        c->offset_after=off;
+        r->merge_max_us=MAX(r->merge_max_us,merge_us);   /* also the time estimate of the dark frames */
+        if (c) {
+            r->merge_sum_ms+=merge_us/1000;
+            c->merge_us=merge_us;c->offset_after=off;c->lost_bands=lost_bands;
+            c->changed_pct=r->merged ? (unsigned)((uint64_t)changed*100/pairs):100;
+        }
         r->merged++;
         if (r->resume_start && !r->resume_ms) r->resume_ms=done-r->resume_start;   /* SET to the first composite frame */
         if (off && off<=r->bytes) r->overrun_offset=MAX(r->overrun_offset,off);
@@ -1394,7 +1412,7 @@ static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
             *msg=line;
             show_text(line);
         }
-        if (r->merged%10==1 && period_ms>=2000u) write_log(r,"composing");
+        if (diag && r->merged%10==1 && period_ms>=2000u) write_log(r,"composing");
     }
     cont_arm=0;
     if (r->dark_want && r->merged && !r->error && !r->mode_lost && !r->battery_stop && !*dma_uncertain &&
@@ -1445,7 +1463,7 @@ unsigned livecomp_frlv_run(struct card_info *card,const struct lc_frlv_options *
      * the first session's DNG. */
     static volatile unsigned busy;
     if (busy) { *status="Session already running";return 0; }
-    busy=1;
+    busy=1;diag=o->debug!=0;
     memset(&r,0,sizeof(r));memset(&stats,0,sizeof(stats));
     lc_frr_configure(&cfg,o->fps_index);
     /* Enter at 3 fps; the chosen shutter is switched in at a vsync once the
@@ -1503,7 +1521,7 @@ unsigned livecomp_frlv_run(struct card_info *card,const struct lc_frlv_options *
         r.error|=FE_STATE;msg="Turn ML FPS override OFF";goto out;
     }
     r.rom_engdrvout=MEM(FRLV_ENGDRVOUT);
-    for (unsigned i=0;i<6;i++) r.pdm[i]=MEM(FRLV_PATHDRIVE+4*i);
+    if (diag) for (unsigned i=0;i<6;i++) r.pdm[i]=MEM(FRLV_PATHDRIVE+4*i);
     if (MEM(FRLV_CMOS_WRITE)!=FRLV_CMOS_INSTR || MEM(FRLV_ADTG_WRITE)!=FRLV_ADTG_INSTR ||
         MEM(FRLV_ENGIO_WRITE)!=FRLV_ENGIO_INSTR ||
         pdm_zoom()!=1) {
@@ -1525,7 +1543,7 @@ unsigned livecomp_frlv_run(struct card_info *card,const struct lc_frlv_options *
     acc=(uint8_t *)physical((void *)FRLV_ALIGN((uintptr_t)alloc[1]));
     unsigned capacity=FRLV_ALLOCATION-3*FRLV_GUARD;
     memset(cap-FRLV_GUARD,0x5a,FRLV_GUARD);
-    r.stage=2;write_log(&r,"allocated");
+    r.stage=2;if (diag) write_log(&r,"allocated");
 
     /* 3: hooks (inert until active && x5). */
     powersave_prohibit();power=1;
@@ -1544,13 +1562,13 @@ unsigned livecomp_frlv_run(struct card_info *card,const struct lc_frlv_options *
         !patch_hook_function(FRLV_ENGDRVOUT,r.rom_engdrvout,drv_hook,"livecomp: full-res preview"))
         hooked[3]=1;
     abort_n=0;own_abort=0;vd_zoom=0;
-    r.rom_abort=MEM(FRLV_ABORT_FN);
-    if ((r.rom_abort&0xFFFF0000u)==0xE92D0000u &&
+    if (diag) r.rom_abort=MEM(FRLV_ABORT_FN);       /* Debug only: trace, the session does not need it */
+    if (diag && (r.rom_abort&0xFFFF0000u)==0xE92D0000u &&
         !patch_hook_function(FRLV_ABORT_FN,r.rom_abort,abort_hook,"livecomp: abort trace"))
         hooked[4]=r.abort_hooked=1;
     r.hooks=3+hooked[3]+hooked[4];r.stage=3;
     vsyncs=0;max_gap_ms=0;key_n=0;observing=1;active=1;
-    write_log(&r,"hooked; entering x5");
+    if (diag) write_log(&r,"hooked; entering x5");
 
     /* 4: x5 zoom makes Canon rewrite the sensor configuration via the hooks. */
     /* x5 at 3 fps (~1 s incl. the short transitional frame), then the
@@ -1570,14 +1588,16 @@ unsigned livecomp_frlv_run(struct card_info *card,const struct lc_frlv_options *
     if (r.error) { msg="x5 zoom did not engage";goto restore; }
     if (!wait_vsyncs(2,3*LC_FRR_ENTRY_MS+4000,cancel)) { r.error|=*cancel ? FE_CANCEL:FE_STALL;msg="No LV frames after switch";goto restore; }
     r.top_left=shamem_read(0xC0F06800);r.bottom_right=shamem_read(0xC0F06804);
-    r.reg_6008=shamem_read(0xC0F06008);r.reg_6010=shamem_read(0xC0F06010);
-    r.reg_6014=shamem_read(0xC0F06014);r.reg_38024=shamem_read(0xC0F38024);
+    if (diag) {
+        r.reg_6008=shamem_read(0xC0F06008);r.reg_6010=shamem_read(0xC0F06010);
+        r.reg_6014=shamem_read(0xC0F06014);r.reg_38024=shamem_read(0xC0F38024);
+    }
     r.stage=4;
     if (r.bottom_right!=((cfg.raw_v<<16)|cfg.raw_h)) { r.error|=FE_REGS;msg="Sensor window not applied";goto restore; }
     lc_frr_geometry(r.top_left,r.bottom_right,&r.width,&r.height);
     r.pitch=r.width*14/8;r.bytes=r.pitch*r.height;
     if (r.width<4000 || r.width>5280 || r.width%4 || r.height<3000 || r.height>3528 || r.bytes>capacity) {
-        r.error|=FE_SIZE;msg="Unexpected geometry; see LOG";goto restore;
+        r.error|=FE_SIZE;msg="Unexpected geometry";goto restore;
     }
     memset(cap+r.bytes,0x5a,FRLV_GUARD);
     capture_pitch=r.pitch;capture_height=r.height;capture_target=cap;
@@ -1674,7 +1694,7 @@ restore:
         }
         r.end_wait_ms=get_ms_clock()-w0;
     }
-    {
+    if (diag) {
         unsigned c=vsyncs;r.vsync_count=MIN(c,FRLV_VSYNC_RING);
         r.vsync_first=c>FRLV_VSYNC_RING ? c%FRLV_VSYNC_RING:0;
         for (unsigned k=0;k<FRLV_VSYNC_RING;k++) r.vsync_us[k]=vsync_us[k];
@@ -1830,7 +1850,7 @@ out:
         msg=pv;
     }
     else if (!r.error) msg=r.saved ? (is_bulb(&r) ? "Live Bulb saved":"Full-res composite saved"):"Full-res: no frame saved";
-    else if (r.saved) msg="Saved; stopped early, see LOG";
+    else if (r.saved) msg=diag ? "Saved; stopped early, see LOG":"Saved; stopped early";
     if (r.saved && !r.error && !r.unsafe) {
         static char done[96];
         const unsigned s=total_exposure_ms(&r)/1000u;
@@ -1855,8 +1875,9 @@ out:
     else if (o->hw_lab && card) hwl_failed(card,o->hw_lab,msg);
 #endif
     *status=msg;
-    if (r.log[0]) write_log(&r,msg);
-    if (r.log[0] && !r.preview_only) write_csv(&r);
+    if (diag) write_log(&r,msg);
+    if (diag && !r.preview_only) write_csv(&r);
+    diag=0;
     busy=0;
     return r.unsafe;
 }

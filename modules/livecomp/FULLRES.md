@@ -1483,4 +1483,20 @@ LCX18 camera: the image pipeline merges whole frames in 0.12 s while Live View d
 frames, 100 in a row (HARDWARE-MERGE.md 5i, 5j). LCM72 uses it in Live Composite and Live Bulb, adds
 0.5, 0.8, 1 and 1.5 s shutters and the menu option "Hardware merge" (default ON; OFF = CPU). The
 shutter setting has a new config key, so it starts at 2.5 s again. With shutters below 2 s the LOG
-is written only at the end, because card access could delay a frame. No camera result yet.
+is written only at the end, because card access could delay a frame.
+
+Camera (2026-12-31, Debug OFF, no LOG): the user reports that it works great. On the card: three Live
+Composite DNGs with 0.5 s frames, two Live Bulb DNGs (30 s and 5 s in total), two of the composites
+as MLV too.
+
+## LCM73: v1.0
+
+The first production release: LCM72 without diagnostics when Debug is OFF. `diag` (= Debug) now
+gates everything that only feeds the LOG and CSV: the AbortEDmac trace hook, the hooks' counters
+(`st` is NULL), the RAW callback time stamps, key and frame records, register copies, vsync history
+copy and the image statistics (the optical-black mean is still measured: the DNG and the sum need
+it). The messages mention the LOG only when there is one, and the menu no longer marks shutters as
+untested (INSTALL.txt lists the ones that have run). Nothing else in the session changed.
+
+`test_livecomp_hwmerge.py` runs every case with Debug ON and OFF: same picture bit for bit, and with
+Debug OFF no LOG, no CSV and four hooks instead of five.

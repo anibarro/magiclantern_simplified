@@ -91,21 +91,27 @@ int main(void)
         {"stops during 2.5 s: CPU goes on",5,LC_MODE_BULB,2,4,8,2500,0,4,0,"Bulb saved: 8 frames, 20 s"},
     };
     volatile unsigned cancel=0;const char *status="";
-    for (unsigned k=0;k<sizeof(w)/sizeof(*w);k++) {
-        struct lc_frlv_options o={w[k].fps,w[k].limit,0,1,w[k].mode,0,0,LC_FORMAT_DNG,0,LC_INFO_FRAMES,1,1};
-        reset();memset(hreg,0,sizeof(hreg));memset(hc,0,sizeof(hc));nbig=0;hw_mode=w[k].hw;fail_at=w[k].fail;hw_jobs=held=spoiled=late_us=late_job=0;light=0;hw_done_at=0;closed_at=0;
+    /* Every case with Debug ON and OFF: the same picture and message, and with
+     * OFF no file but the picture and no trace hook. */
+    for (unsigned k=0;k<sizeof(w)/sizeof(*w);k++) for (unsigned dbg=2;dbg-->0;) {
+        static uint64_t sum_on;static char status_on[128];
+        struct lc_frlv_options o={w[k].fps,w[k].limit,0,dbg,w[k].mode,0,0,LC_FORMAT_DNG,0,LC_INFO_FRAMES,1,1};
+        reset();memset(hreg,0,sizeof(hreg));memset(hc,0,sizeof(hc));nbig=0;last_log[0]=0;hw_mode=w[k].hw;fail_at=w[k].fail;hw_jobs=held=spoiled=late_us=late_job=0;light=0;hw_done_at=0;closed_at=0;
         const unsigned bytes=9240u*3506u;dng_size_ok=2048+bytes;
         const unsigned u=livecomp_frlv_run(&card,&o,&cancel,&status);
-        const char *q=strstr(last_log,"HW_merge_want_on_jobs");unsigned v[9]={0};
-        assert(q && sscanf(strchr(q,':')+1," %u,%u,%u,%u,%u,%x,%u,%u,%u",v,v+1,v+2,v+3,v+4,v+5,v+6,v+7,v+8)==9);
+        const char *q=NULL;if (dbg) { q=strstr(last_log,"HW_merge_want_on_jobs");unsigned v[9]={0};
+        assert(q && sscanf(strchr(q,':')+1," %u,%u,%u,%u,%u,%x,%u,%u,%u",v,v+1,v+2,v+3,v+4,v+5,v+6,v+7,v+8)==9); }
         /* the trail in the saved picture */
         const uint8_t *acc=(uint8_t *)(((uintptr_t)big[1]+63u)&~(uintptr_t)63);unsigned lit=0,first=~0u,last=0;
         for (unsigned i=0;i<=light;i++) if (pix(acc,8*(20+10*(i%60)+4),1006+16*(i/60))>8000) { lit++;first=MIN(first,i);last=i; }
 
         const unsigned scene=pix(acc,3000,2000),n=w[k].mode==LC_MODE_BULB ? lit:1u;
         printf("%s: %s | %u jobs, %u spoiled, arm to readout at least %u ms, trail %u of %u, scene %u, period %u\n",w[k].name,status,hw_jobs,spoiled,late_us/1000,lit,last-first+1,scene,sim_seen_period);
-        if (getenv("SHOW")) { puts(q);puts(strstr(last_log,"Black_OB")); }
-        assert(!u && zoom==1 && allocs==frees && unpatched==5 && !locked && !held && !route());
+        uint64_t sum=0;for (unsigned i=0;i<bytes/8;i++) sum=sum*31u+((const uint64_t *)(const void *)acc)[i];
+        if (dbg) { sum_on=sum;snprintf(status_on,sizeof(status_on),"%s",status);assert(log_files); }
+        else assert(!log_files && !csv_written && !last_log[0] && sum==sum_on && (strstr(status_on,"; DNG") ? !strncmp(status,status_on,strlen(status)):!strcmp(status,status_on)));
+        if (dbg && getenv("SHOW")) { puts(q);puts(strstr(last_log,"Black_OB")); }
+        assert(!u && zoom==1 && allocs==frees && unpatched==(dbg ? 5:4) && !locked && !held && !route());
         assert(strstr(status,w[k].status) && hw_jobs==w[k].jobs && !spoiled && sim_seen_period==w[k].ms*1000u);
         assert(lit==last-first+1 && (scene>2048+100*n-10 && scene<2048+100*n+10));
         if (w[k].limit==40) assert(lit==40 && !strstr(status,"late"));
