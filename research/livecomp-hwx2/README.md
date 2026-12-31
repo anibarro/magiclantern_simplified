@@ -1,8 +1,8 @@
-# Hardware-merge lab (LCX8 to LCX11)
+# Hardware-merge lab (LCX8 to LCX12)
 
 Test builds for the EOS M 2.0.2. LCX8 (labs A, B) has run on the camera: results in
 `tests/livecomp/LCX8-camera`, LCX9 (lab C) in `LCX9-camera`. LCX10 (lab D)
-in `LCX10-camera`. **LCX11 (lab E, at the end) has not.**
+in `LCX10-camera`, LCX11 in `LCX11-camera`. **LCX12 (lab F, at the end) has not.**
 Background: `modules/livecomp/HARDWARE-MERGE.md` (section 5d summarises this).
 
 ## What the old engine job really is
@@ -112,9 +112,16 @@ still runs at the end, and the reason if the lab could not start.
 
 ## Lab E (LCX11)
 
-The menu now runs lab E only (HARDWARE-MERGE.md 5g), about 2 minutes. Everything
+Ran as HARDWARE-MERGE.md 5g (code: commit 1882a49). Everything
 is in `DCIM/LIVE/LVHWLAB5.LOG`. One line per candidate:
 `name (was value): jobs, ok, first ok us, held us, frame ms then next ms`, with
 `OPEN` = the route worked while held, `DEAD` = no vsyncs afterwards (then the
 next line shows which write revived them). The name is written to the card
 before the candidate is tried, so after a freeze the last name is the culprit.
+
+## Lab F (LCX12)
+
+The menu now runs lab F only (HARDWARE-MERGE.md 5h), about 2 minutes, log
+`DCIM/LIVE/LVHWLAB6.LOG`. Candidate lines are as in lab E. `[7xxx: ok bytes]` =
+that word at 0 let something out; `us:bytes` = output at that hold time, `!` =
+correct output.

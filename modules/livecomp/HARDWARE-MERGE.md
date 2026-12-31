@@ -402,7 +402,7 @@ Camera result (2026-12-31, `tests/livecomp/LCX10-camera`):
   starved during Canon's own calls, so the exact moment is not resolved).
 - Live View did not recover by itself; its picture stayed corrupted.
 
-## 5g. LCX11: hold the timing during the exposure (test build, no camera result yet)
+## 5g. LCX11: hold the timing during the exposure (camera result: held, route closed)
 
 If the timing can be stopped for ~120 ms in the idle part of an exposure and
 then go on, the merge fits inside it and the exposure only gets longer: no gap.
@@ -413,6 +413,26 @@ frame got. If the vsyncs stop it tries six ways to start them again. Candidates
 that open the route and survive are used for a whole frame, with a normal
 capture before and after as a check. At the end Live View is restarted through
 Canon's pause and resume if it does not run. Log `LVHWLAB5.LOG`.
+
+Result (`tests/livecomp/LCX11-camera`): `0xC0F07000=0` for 23 ms made that frame
+23 ms longer and Live View went on, but the route stayed closed. Only clearing
+**bit 0 of 0xC0F01000** opened it (9 of 9 jobs exact), and that ended the vsyncs
+for good, also after the bit was set again. Every other word and bit did nothing.
+
+## 5h. LCX12: the timing block (test build, no camera result yet)
+
+Assumption to test: bit 0 of 0xC0F01000 clocks the timing block (0xC0F06000 to
+0xC0F07FFF), which loses its words without the clock. Lab F tries three ways:
+
+1. Held by 7000=0, each non-zero word of the block at 0 for one job.
+2. Held at -1000 to +1500 us around the vsync (steps of 25 us) and 60 times
+   inside the readout, in case the gate follows the level of a sync pulse.
+3. Clock bit off, job, bit on, then every word of the block written again from
+   the shadow, without (replay 1) or with (replay 2) the enables off first.
+
+What opens the route and lets Live View go on is used for a whole frame with a
+capture before and after. At the end Live View is restarted by the replay, then
+pause/resume, then Canon's info screen, each logged. Log `LVHWLAB6.LOG`.
 
 ## 6. Safety lessons
 
