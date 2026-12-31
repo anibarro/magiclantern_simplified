@@ -20,9 +20,10 @@
 #define LC_FRR_RAW_V 0xDB2u
 #define LC_FRR_TIMER_A 0x56Bu
 #define LC_FRR_CLOCK 32000000u
-#define LC_FRR_FPS_CHOICES 16u
-#define LC_FRR_FPS_DEFAULT 1u        /* 2.5 s */
-#define LC_FRR_TESTED 5u             /* 2, 2.5, 3, 4, 5 s ran on the camera (10 s: LCM50) */
+#define LC_FRR_FPS_CHOICES 20u
+#define LC_FRR_SHORT 4u              /* the first ones need the hardware merge (LCM72) */
+#define LC_FRR_FPS_DEFAULT 5u        /* 2.5 s */
+#define LC_FRR_TESTED 9u             /* 2, 2.5, 3, 4, 5 s ran on the camera (10 s: LCM50) */
 /* Shutter (= frame period) choices, in menu order; register values = timer-1.
  * period = (A+1)(B+1) / 32 MHz, every row exposed for the whole period (no
  * gap between frames). B is 16 bits, so long periods stretch timer A in
@@ -33,8 +34,9 @@
  *    LCM51 (C merge up to 1.9 s + 0.11 s memcpy preview copy left the GUI
  *    no time) and is back in LCM64: ARM merge 1.46-1.52 s, preview copy by
  *    EDMAC ~6 ms (LCB3 camera session: 14 frames, none missed, SET OK).
- * Shorter shutters (Olympus allows 1/2 s) cannot be merged without gaps on
- * the CPU and are not offered. 2-5 s are camera-tested (LCM16-LCM64,
+ * Below 2 s (LCM72) only with the hardware merge (hw-merge.h, 0.12 s): the
+ * merge ends ~170 ms after the vsync, the readout takes the last ~185 ms, so
+ * 1/2 s leaves ~140 ms to spare. 2-5 s are camera-tested (LCM16-LCM64,
  * k = 1 and 3); 6-60 s use the same scheme with k up to 22 (readout up to
  * ~3.3 s) and still need a camera check. */
 /* Entry timing: the session enters x5 at the reference 3 fps (crop_rec
@@ -45,6 +47,10 @@
 #define LC_FRR_ENTRY_MS 333u
 struct lc_frr_timing { uint32_t timer_a,timer_b,period_ms; };
 static const struct lc_frr_timing lc_frr_timing[LC_FRR_FPS_CHOICES]={
+    {1387u,11526u,500u},        /* 0.5 s, k=1 (LCM72) */
+    {1387u,18443u,800u},
+    {1387u,23053u,1000u},
+    {1387u,34581u,1500u},
     {1387u,46108u,2000u},       /* 2 s,  k=1 (LCM64; LCB3 camera session) */
     {1387u,57635u,2500u},       /* 2.5 s, k=1, default (LCM25-41) */
     {4163u,23053u,3000u},       /* 3 s,  k=3 */

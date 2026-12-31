@@ -719,8 +719,7 @@ static void hwe_frame(const char *what,const struct frlv_result *r,uint8_t *cap)
  *  4. If none works: reset, settings, and Canon's restart written exactly as
  *     recorded, with the two tables of read channel 9 and the one of 8 (plan B;
  *     LCX17 with only the last table: 3.8 MB of the frame instead of 8 KB).
- *  5. What works: 4 checked cycles, 100 consecutive frames, and then
- *     fullres-lv.c goes on with a real composite at 1 s with this merge. */
+ *  5. What works: 4 checked cycles, then 100 consecutive frames. */
 #define HWJ_STOP 0x80000000u         /* as "mask": Canon's stop list instead of a clock reset */
 static const uint32_t hwj_stop[][2]={
     {0x37450,0x80000000u},{0x8D68,0x80000000u},{0x8D5C,0},{0x8130,0x80000000u},{0x37A60,0x80000000u},{0x37B7C,0x80000000u},

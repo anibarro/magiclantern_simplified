@@ -192,6 +192,10 @@ The frame is merged in 8 bands with a 10 ms sleep between bands, so the
 camera's GUI task (SET, display) keeps running. The first frame is copied.
 One frame overlaps the next exposure.
 
+**Hardware merge (LCM72, default).** The merge above is the fallback. Normally the image
+pipeline merges the whole frame in ~0.12 s, before the next capture is armed (`hw-merge.h`,
+HARDWARE-MERGE.md 5j), for shutters from 0.5 s.
+
 Canon's hardware max engine (~0.12 s per frame) cannot be used while the
 sensor runs; see HARDWARE-MERGE.md.
 
@@ -413,7 +417,7 @@ failure is declared only after 3 s without it.
 
 ## 10. Limits
 
-- Shortest shutter 2 s (Live Bulb 2.5 s). This is set by the CPU merge
+- Shortest shutter 0.5 s with the hardware merge (LCM72), without it 2 s (Live Bulb 2.5 s). The latter is set by the CPU merge
   (1.5 s, Bulb 2.0 s) plus
   the preview, the ~150 ms readout and the time the GUI task needs.
   Olympus goes down to 1/2 s. A further idea (merge chasing the readout)

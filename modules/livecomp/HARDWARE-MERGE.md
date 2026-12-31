@@ -1,10 +1,13 @@
-# Hardware merge on the EOS M: what was tried and why it does not work
+# Hardware merge on the EOS M: what was tried, and what works
+
+**Since LCM72 the product merges in hardware (`hw-merge.h`), 0.12 s per frame
+with Live View running: see section 5j.** Sections 1 to 5i are the history;
+their conclusions about Canon's own maximum engine still hold.
 
 This document records the investigation into using Canon's own image
 "maximum" engine to merge full-sensor frames instead of the CPU. It covers
 module builds LCM9-LCM40 (October 2026) and the experimental builds LCX1 to
-LCX7. The product does **not** use the engine; it merges on the CPU (see
-HOW-IT-WORKS.md). The engine is fast and exact, but on this camera it cannot
+LCX7, and the DARK route that works (5d onwards). Canon's maximum engine is fast and exact, but on this camera it cannot
 run at full speed while the sensor is producing frames, and (LCX5-LCX7) it
 loses its accumulator input while a factory capture is in progress.
 
@@ -445,14 +448,31 @@ Details per run: `tests/livecomp/LCX13-camera` to `LCX17-camera`.
   armed once per frame only.
 - LCX17: the route is closed by the zeros in `0xC0F37000` and `0xC0F37008`, by nothing else.
   Writing them inside a normal frame and restoring 0 leaves that frame intact.
-- LCX18 (lab L, no camera result yet) searches the values of these two registers that open the
-  route, uses them in a normal frame (plan A), else restarts exactly as Canon does with all
-  tables (plan B), then merges 100 frames in a row. If that works, the same run records a real
-  composite of 40 frames of 1 s with the hardware merge (`hwm_frame` in `fullres-lv.c`,
-  `LC_HWX` builds only). The merge sits in the idle part of the frame, before the next capture
-  is armed, so no exposure is interrupted or skipped.
+- LCX18: 0xFFFF in the first and 0x7FFFFFFF in the second open the route in a normal frame. 100
+  frames merged in a row, every capture complete.
 - `edmac_memcpy` uses write channel 0x13 too and is locked for the preview during a composite:
   the merge releases that lock for the job.
+
+## 5j. LCM72: the product
+
+Per frame, in the task, 40 ms after the vsync and before the next capture is armed:
+
+1. `0xC0F37000=0xFFFF`, `0xC0F37008=0x7FFFFFFF` (route open).
+2. UNPACK24 (accumulator) and DSUNPACK (new frame) -> DARK -> PACK16 -> accumulator, ~120 ms.
+   DARK mode 0x31014 = max(a,b); 0x01014 with S = -black = a+b-black, limited to 16383.
+3. Both registers 0 (route closed), then arm the capture. The readout begins 185 ms before the
+   next vsync, so a 0.5 s frame leaves about 150 ms to spare. The exposure is never touched.
+
+- The first frame is copied the same way (maximum of the frame with itself).
+- One warm-up frame of each session checks the copy and that the next capture is complete. If not,
+  the CPU merges and a shutter below 2 s (Bulb 2.5 s) is raised. If a job fails during a session:
+  with a short shutter it stops and saves, otherwise the CPU goes on.
+- If the task comes too late for the idle part, it waits for the next frame and counts a missed
+  one (`missed` in the LOG, `late` in the message): that is a cut of one frame.
+- Live Bulb: the sum may exceed the white level (15000) up to 16383, so noise cannot pull clipped
+  pixels below white. Dark frames are still subtracted by the CPU (~2 s each).
+- LOG line `HW_merge_want_on_jobs_max_us_end_after_vsync_us_error_lost_slowed_unsafe`.
+- Simulation: `build_tools/test_livecomp_hwmerge.py`. No camera result yet.
 
 ## 6. Safety lessons
 

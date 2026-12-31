@@ -1476,3 +1476,11 @@ power, with the risk that nothing is saved if the camera switches off
 first (menu warning). LOG: `Low_battery_stop`. Host simulator: the same
 battery drop with the option OFF runs to the frame limit (8 frames,
 battery_stop 0).
+
+## LCM72: hardware merge, shutters from 0.5 s
+
+LCX18 camera: the image pipeline merges whole frames in 0.12 s while Live View delivers complete
+frames, 100 in a row (HARDWARE-MERGE.md 5i, 5j). LCM72 uses it in Live Composite and Live Bulb, adds
+0.5, 0.8, 1 and 1.5 s shutters and the menu option "Hardware merge" (default ON; OFF = CPU). The
+shutter setting has a new config key, so it starts at 2.5 s again. With shutters below 2 s the LOG
+is written only at the end, because card access could delay a frame. No camera result yet.

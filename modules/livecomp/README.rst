@@ -7,9 +7,9 @@ Olympus-style Live Composite and Live Bulb: continuous light painting, or a bulb
 :License: GPL
 :Summary: Full-sensor live composite / live bulb with DNG for EOS M 2.0.2
 
-Full-sensor (5208x3478) composite, 2-60 s shutter (Live Bulb: 3 s and
-up), RAW DNG. Live Composite: brightest pixel wins (LVFRnnnn.DNG). Live Bulb:
-frames add up like one bulb exposure (LVBLnnnn.DNG), column stripes removed.
+Full-sensor (5208x3478) composite, 0.5-60 s shutter (hardware merge OFF:
+from 2 s), RAW DNG. Live Composite: brightest pixel wins (LVFRnnnn). Live
+Bulb: frames add up like one bulb exposure (LVBLnnnn), no column stripes.
 Movie M, fixed ISO/WB, x1 view, FPS override OFF. ISO and aperture on the
 camera, the shutter in this menu. Preview only ON: one frame, nothing saved.
 SET starts, SET stops and saves in DCIM/LIVE (LOG/CSV only with Debug ON).
@@ -45,9 +45,8 @@ white balance and DNG. Live Bulb: 2.5, 3, 4, 6, 15 and 50 s frames (LCM55-LCM66,
 and with Save unprocessed) and single-frame bulbs; composite dark frame
 (LCM61, 6 s); the LCM62/63 start-up delay against the recurring partial
 frame (confirmed). LCM64: ARM merge (1.5 s per frame), preview copy by EDMAC.
-LCM65/66: ARM Live Bulb add (2.0 s per frame), 2.5 s Live Bulb.
-LCM67/68 (v0.4): DNG save 1.9 s (was 2.3 s), MLV output (0.9 s), DNG and MLV
-pixels identical. Host tests cover the register rewriting, a
+LCM65/66: ARM Live Bulb add (2.0 s). LCM67/68: DNG 1.9 s, MLV 0.9 s.
+LCM72: hardware merge, 0.5-1.5 s (camera lab only so far). Host tests cover the register rewriting, a
 simulated session (incl. dark frames, the late timer latch, a simulated
 Canon abort), the merge/sum/subtract kernels, the column correction, the
 DNG and MLV writers, the key gating and the ARM structure layouts.
@@ -57,6 +56,6 @@ Documentation
 
 - INSTALL.txt: installation and use.
 - HOW-IT-WORKS.md: the implementation.
-- HARDWARE-MERGE.md: why Canon's image engine is not used.
+- HARDWARE-MERGE.md: how the image pipeline merges frames, and what did not work.
 - FULLRES.md: the chronological development log with camera results.
 - DEVELOPMENT.md: conventions, build, checks, provenance.

@@ -46,8 +46,8 @@ static CONFIG_INT("livecomp.enabled",enabled,0);
 /* Mode: LC_MODE_COMPOSITE (0, maximum) or LC_MODE_BULB (1, sum). */
 static CONFIG_INT("livecomp.mode",live_mode,LC_MODE_COMPOSITE);
 /* Shutter: index into lc_frr_timing (fullres-regs.h). */
-/* New key in LCM51 (2 s removed from the table: old indices are invalid). */
-static CONFIG_INT("livecomp.shutter",shutter,LC_FRR_FPS_DEFAULT);
+/* New key in LCM72 (0.5 to 1.5 s added: old indices are invalid). */
+static CONFIG_INT("livecomp.shutter2",shutter,LC_FRR_FPS_DEFAULT);
 static CONFIG_INT("livecomp.frames",frame_limit,0);
 /* Preview only: one frame with the current settings on the LCD, not saved. */
 static CONFIG_INT("livecomp.preview",preview_only,0);
@@ -67,6 +67,8 @@ static CONFIG_INT("livecomp.show.battery",show_battery,1);
 static CONFIG_INT("livecomp.show.temp",show_temp,1);
 static CONFIG_INT("livecomp.show.time",show_time,1);
 static CONFIG_INT("livecomp.show.frames",show_frames,1);
+/* Hardware merge (LCM72): the image pipeline merges, ~0.12 s per frame. */
+static CONFIG_INT("livecomp.hw",hw_merge,1);
 /* Stop on low battery (LCM71): stop and save at the last (red) level. */
 static CONFIG_INT("livecomp.battery.stop",battery_stop,1);
 
@@ -138,7 +140,7 @@ static void run(void *unused)
     struct lc_frlv_options o={(unsigned)shutter,limit,(unsigned)preview_only,(unsigned)debug,
         bulb() ? LC_MODE_BULB:LC_MODE_COMPOSITE,(unsigned)dark_frame,(unsigned)save_orig,(unsigned)file_format,
         (unsigned)base_first,(show_battery ? LC_INFO_BATTERY:0u)|(show_temp ? LC_INFO_TEMP:0u)|
-        (show_time ? LC_INFO_TIME:0u)|(show_frames ? LC_INFO_FRAMES:0u),(unsigned)battery_stop
+        (show_time ? LC_INFO_TIME:0u)|(show_frames ? LC_INFO_FRAMES:0u),(unsigned)battery_stop,(unsigned)hw_merge
 #ifdef LC_HWX
         ,hw_lab ? 12u:0u   /* labs 1 to 11 (LCX8 to LCX17) are answered */
 #endif
@@ -188,18 +190,17 @@ static MENU_UPDATE_FUNC(update_shutter)
     MENU_SET_HELP("%s",bulb() ? "Length of each frame, no gaps. Bulb total = frames x shutter.":
         "Length of each frame, no gaps. The LCD shows the composite after every frame.");
     if (!iso) MENU_SET_WARNING(MENU_WARN_ADVICE,"Auto ISO: set a fixed ISO on the camera (Movie M).");
-    /* LCM55 camera: adding a frame took ~2.3 s with the C kernel, too slow
-     * for 2.5 s. LCM65/66 camera: the ARM kernel takes 2.00-2.04 s, 2.5 s
-     * runs without lost bands; 2 s stays too short. */
-    else if (bulb() && lc_frr_timing[shutter>=0 && shutter<(int)LC_FRR_FPS_CHOICES ? shutter:(int)LC_FRR_FPS_DEFAULT].period_ms<2500u)
-        MENU_SET_WARNING(MENU_WARN_ADVICE,"Live Bulb needs 2.5 s or longer: adding a frame takes ~2 s.");
+    /* Without the hardware merge: LCM65/66 camera, adding a frame takes
+     * 2.00-2.04 s, the maximum ~1.5 s. */
+    else if (!hw_merge && lc_frr_timing[shutter>=0 && shutter<(int)LC_FRR_FPS_CHOICES ? shutter:(int)LC_FRR_FPS_DEFAULT].period_ms<(bulb() ? 2500u:2000u))
+        MENU_SET_WARNING(MENU_WARN_ADVICE,"Hardware merge is OFF: %s s is used.",bulb() ? "2.5":"2");
     else if (shutter>=(int)LC_FRR_TESTED && lc_frr_timing[shutter].period_ms!=10000u) MENU_SET_WARNING(MENU_WARN_ADVICE,"This shutter is not yet tested on the camera.");
 }
 static MENU_UPDATE_FUNC(update_mode)
 {
     MENU_SET_HELP("%s",bulb() ? "Live Bulb: frames add up like one long bulb exposure, built up on the LCD.":
         "Live Composite: only brighter light is added (trails); the scene keeps one frame's exposure.");
-    if (bulb()) MENU_SET_WARNING(MENU_WARN_ADVICE,"Expose for the total time (frames x shutter). Shutter 2.5 s or longer.");
+    if (bulb()) MENU_SET_WARNING(MENU_WARN_ADVICE,"Expose for the total time (frames x shutter).");
 }
 static MENU_UPDATE_FUNC(update_frames)
 {
@@ -265,7 +266,7 @@ static struct menu_entry lv_children[]={
      .help="Live Composite: brightest pixels. Live Bulb: frames add up (one long exposure).",
      .help2="Both show the result on the LCD after every frame and save a RAW DNG."},
     {.name="Shutter",.priv=&shutter,.max=LC_FRR_FPS_CHOICES-1,.update=update_shutter,
-     .choices=CHOICES("2 s","2.5 s","3 s","4 s","5 s","6 s","8 s","10 s","13 s","15 s",
+     .choices=CHOICES("0.5 s","0.8 s","1 s","1.5 s","2 s","2.5 s","3 s","4 s","5 s","6 s","8 s","10 s","13 s","15 s",
                       "20 s","25 s","30 s","40 s","50 s","60 s"),
      .help2="ISO and aperture: set them on the camera (Movie M); they stay fixed."},
     {.name="Base frame first",.priv=&base_first,.max=1,.update=update_base,
@@ -288,6 +289,9 @@ static struct menu_entry lv_children[]={
      .choices=CHOICES("DNG","DNG + MLV","MLV"),
      .help="DNG opens anywhere. MLV: no byte swap, written straight from memory.",
      .help2="LVBR/LVDK extra files stay DNG. Debug ON: save times on the message and LOG."},
+    {.name="Hardware merge",.priv=&hw_merge,.max=1,
+     .help="ON: the image processor merges each frame (0.12 s). Needed below 2 s.",
+     .help2="OFF: the CPU merges (~1.5-2 s): shutter 2 s or longer, Bulb 2.5 s."},
     {.name="Stop on low battery",.priv=&battery_stop,.max=1,.update=update_battery_stop,
      .help="ON: at the last (red) battery level, stop and save while there is power.",
      .help2="OFF: keep going until SET or the frame limit (use with external power)."},
@@ -347,4 +351,5 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(show_time)
     MODULE_CONFIG(show_frames)
     MODULE_CONFIG(battery_stop)
+    MODULE_CONFIG(hw_merge)
 MODULE_CONFIGS_END()

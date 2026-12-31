@@ -26,6 +26,7 @@ struct lc_frlv_options {
     unsigned base_first;   /* 1: Live Composite takes the base frame, then waits for SET (LCM69) */
     unsigned info;         /* LC_INFO_* bits shown under the session line */
     unsigned battery_guard;/* 1: stop and save at the last (red) battery level (LCM71) */
+    unsigned hw_merge;     /* 1: merge in the image pipeline if it works (LCM72); shutters below 2 s need it */
 #ifdef LC_HWX
     unsigned hw_lab;       /* research build: 1 = lab A, 2 = lab B (research/livecomp-hwx2) */
 #endif

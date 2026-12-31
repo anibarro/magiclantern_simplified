@@ -151,6 +151,9 @@ static unsigned zoom5(void) { return lv && pdm_zoom()==5; }
 static unsigned physical(const void *p)
 { return (unsigned)p&~livecomp_camera.cache_alias_mask; }
 
+#include "hw-res.h"
+#include "hw-merge.h"                       /* LCM72: whole-frame merge by the image pipeline */
+
 static void FAST cmos_hook(uint32_t *regs,uint32_t *stack,uint32_t pc)
 {
     (void)stack;(void)pc;
@@ -273,6 +276,7 @@ struct frlv_result {
     unsigned bulb_partials;               /* Live Bulb: partial frames not added (LCM56) */
     /* LCM69: base frame first (wait for SET at 3 fps) and the on-screen info */
     unsigned base_first,info,base_wait_ms,resume_start,resume_ms;
+    unsigned hw_want,hw_lost,hw_slowed;   /* LCM72: menu; failed during the session; shutter raised without it */
     unsigned battery_guard;               /* LCM71: menu "Stop on low battery" */
     char dng[FIO_MAX_PATH_LENGTH],log[FIO_MAX_PATH_LENGTH],mlv[FIO_MAX_PATH_LENGTH];
 };
@@ -397,6 +401,9 @@ static void write_log(const struct frlv_result *r,const char *status)
     ok&=write_text(f,t,n);
     n=snprintf(t,sizeof(t),"Base_first_wait_ms_resume_ms_info: %d,%d,%d,%x\nLow_battery_stop: %d\n",
         r->base_first,r->base_wait_ms,r->resume_ms,r->info,r->battery_guard);
+    ok&=write_text(f,t,n);
+    n=snprintf(t,sizeof(t),"HW_merge_want_on_jobs_max_us_end_after_vsync_us_error_lost_slowed_unsafe: %d,%d,%d,%d,%d,%x,%d,%d,%d\n",
+        r->hw_want,lchw.on,lchw.jobs,lchw.max_us,lchw.end_us,lchw.error,r->hw_lost,r->hw_slowed,lchw.unsafe);
     ok&=write_text(f,t,n);
     n=snprintf(t,sizeof(t),"Warmup_vds_slurps_done_ms_aborts: %d,%d,%d,%d,%d\n",FRLV_WARMUP_VDS,r->warmup_slurps,r->warmup_done,r->warmup_ms,r->warmup_aborts);
     ok&=write_text(f,t,n);
@@ -737,6 +744,25 @@ static void preview_show(void)
         memcpy(dst,preview_yuv,preview_pitch*preview_h);
     }
 }
+/* Below this frame length the CPU cannot merge without gaps. */
+static unsigned cpu_min_ms(unsigned bulb) { return bulb ? 2500u:2000u; }
+/* The preview holds edmac_memcpy's channel for the whole session. */
+static unsigned hw_merge(unsigned op,uint8_t *acc,const uint8_t *cap,const struct frlv_result *r,unsigned *got,unsigned *us)
+{
+#ifdef __ARM__
+    if (preview_dma_on) edmac_memcpy_res_unlock();
+#endif
+    const unsigned rc=lchw_job(op,acc,cap,r->height,r->black ? r->black:2048,got,us);
+#ifdef __ARM__
+    if (preview_dma_on) edmac_memcpy_res_lock();
+#endif
+    if (rc) { lchw.on=0;lchw.error=rc; }
+    else {
+        lchw.jobs++;lchw.max_us=MAX(lchw.max_us,*us);
+        lchw.end_us=MAX(lchw.end_us,(unsigned)get_us_clock()-last_vsync_us);
+    }
+    return rc;
+}
 /* Composite merge (LCM64): the hand-written ARM select-max with LDM loads
  * on the camera (raw14-max-asm.h; 1.46-1.52 s per frame vs 1.54-1.78 s for
  * the C kernel, LCB3), same result; it does not count changed pairs, so
@@ -966,7 +992,14 @@ static void dark_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,const v
     }
     const unsigned covered=get_ms_clock(),readout_ms=150u*((cfg.timer_a+1u)/1388u)+300u;
     r->dark_state=DK_FAILED;
-    snprintf(line,sizeof(line),"Dark: keep the lens covered (%dm%02ds)",(N+1)*period_ms/60000u,(N+1)*period_ms/1000u%60u);show_text(line);
+    /* Arm the next dark frame before adding this one only if the add ends
+     * before the next readout starts writing (else every other frame). */
+    /* Subtracted by the CPU also after hardware merges (it keeps clipped
+     * pixels clipped): ~2 s, whatever merge_max_us says. */
+    const unsigned merge_ms=(lchw.jobs ? MAX(r->merge_max_us/1000u,2100u):r->merge_max_us/1000u)+300u;
+    const unsigned overlap=merge_ms+readout_ms+300u<period_ms;
+    const unsigned step_ms=overlap ? period_ms:(merge_ms/period_ms+2u)*period_ms;
+    snprintf(line,sizeof(line),"Dark: keep the lens covered (%dm%02ds)",(N+1)*step_ms/60000u,(N+1)*step_ms/1000u%60u);show_text(line);
     for (;;) {                                       /* the frame boundary to start at */
         v=vsyncs;
         while (vsyncs==v && get_ms_clock()-covered<2*period_ms+3000u) {
@@ -977,10 +1010,6 @@ static void dark_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,const v
         preview_show();
         if (last_vsync_ms-covered>=readout_ms) break;
     }
-    /* Arm the next dark frame before adding this one only if the add ends
-     * before the next readout starts writing (else every other frame). */
-    const unsigned merge_ms=r->merge_max_us/1000u+300u;
-    const unsigned overlap=merge_ms+readout_ms+300u<period_ms;
     const unsigned kind_first=r->dark_sep ? 0u:2u,kind_next=r->dark_sep ? 1u:2u;
     const unsigned black=r->black ? r->black:2048;
     unsigned stop=0,last_switch=0;
@@ -992,7 +1021,7 @@ static void dark_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,const v
         while (frames_done==seen && in_flight && get_ms_clock()-a0<period_ms+3000u) {
             if (vsyncs!=v) { v=vsyncs;preview_show(); }
             if (*cancel!=c0 && !stop) stop=1;
-            const unsigned left=(N-r->dark_frames)*period_ms/1000u-MIN((get_ms_clock()-a0)/1000u,period_ms/1000u);
+            const unsigned left=(N-r->dark_frames)*step_ms/1000u-MIN((get_ms_clock()-a0)/1000u,step_ms/1000u);
             if (left!=shown) {
                 shown=left;
                 snprintf(line,sizeof(line),stop ? "DARK %d/%d  last one  (lens covered)":"DARK %d/%d  %ds  SET=stop",r->dark_frames+1,N,left);
@@ -1088,10 +1117,6 @@ static unsigned base_wait(struct frlv_result *r,const volatile unsigned *cancel,
     r->resume_start=s0;info_t0=s0;*msg="Composite: first frame...";
     return 1;
 }
-#ifdef LC_HWX
-static unsigned hwm_ready(const struct frlv_result *r,unsigned period_ms);
-static unsigned hwm_frame(const struct frlv_result *r,uint8_t *acc,const uint8_t *cap);
-#endif
 static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
     const volatile unsigned *cancel,const char **msg,unsigned *dma_uncertain,unsigned period_ms,
     unsigned preview_only)
@@ -1130,7 +1155,7 @@ static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
     arm_from_task();
     if (!holding) info_t0=get_ms_clock();          /* running time from the first frame */
     r->first_arm_after_vsync_ms=((unsigned)get_us_clock()-last_vsync_us)/1000u;
-    write_log(r,"capturing");                    /* after arming: not on the critical path */
+    if (period_ms>=2000u) write_log(r,"capturing");   /* card access could delay a short frame; after arming: not on the critical path */
     {
         static char t[48];
         snprintf(t,sizeof(t),"%s in %d.%d s",preview_only ? "Preview: first frame":holding ? "Base frame":
@@ -1215,13 +1240,30 @@ static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
          * never inside the vsync (>= 40 ms after it). preview_show took
          * ~110 ms with memcpy; with the EDMAC copy (LCM64) it is ~6 ms. */
         while (((unsigned)get_us_clock()-last_vsync_us)/1000u<40u) msleep(1);
-#ifdef LC_HWX
-        /* Research build: merged by the image pipeline, now, before the next
-         * capture is armed; it must end well before the readout begins. */
-        const unsigned hw=r->merged && pointer==end && hwm_ready(r,period_ms) && !hwm_frame(r,acc,cap);
-#else
-        const unsigned hw=0;
-#endif
+        /* Hardware merge (LCM72): now, in the idle part of the new frame and
+         * before its capture is armed, so the exposure is never touched. The
+         * first frame is copied the same way. */
+        unsigned hw=0,hw_pairs=0,hw_us=0;
+        if (lchw.on && (pointer==end || !is_bulb(r))) {
+            /* Too late for this frame: the next one (counted as missed). */
+            const unsigned busy_ms=LCHW_JOB_MS+LCHW_READOUT_MS*((cfg.timer_a+1u)/1388u);
+            while (!in_flight && ((unsigned)get_us_clock()-last_vsync_us)/1000u+busy_ms>=period_ms &&
+                   zoom5() && !ml_shutdown_requested && cont_arm) {
+                const unsigned v=vsyncs,t=get_ms_clock();
+                if (++r->missed>2+r->merged/4) { cont_arm=0;r->too_slow=1;break; }
+                while (vsyncs==v && get_ms_clock()-t<period_ms+1000u) msleep(2);
+                msleep(40);
+            }
+            if (!in_flight) {
+                unsigned hw_got;
+                hw=!hw_merge(!r->merged ? LCHW_COPY:is_bulb(r) ? LCHW_SUM:LCHW_MAX,acc,cap,r,&hw_got,&hw_us);
+                if (!hw && r->merged && is_bulb(r)) hw_pairs=hw_got/28u;     /* rows already added */
+                if (lchw.unsafe) { cont_arm=0;*dma_uncertain=1;r->error|=FE_DMA;*msg="Merge DMA did not stop";break; }
+            }
+            /* The CPU finishes this frame. With a short shutter it cannot go
+             * on without gaps: stop and save. */
+            if (!hw && period_ms<cpu_min_ms(is_bulb(r))) { cont_arm=0;r->hw_lost=1; }
+        }
         /* No extra frame after the last one the limit allows. */
         /* LCM69: not after the base frame (base_wait arms after SET). */
         if (cont_arm && !in_flight && r->merged+1<r->limit && !holding) arm_from_task();
@@ -1262,6 +1304,8 @@ static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
          * whole 2-block pairs (28 bytes, 16 pixels) for the select kernel. */
         for (unsigned b=0;b<FRLV_BANDS && !hw;b++) {
             unsigned b0=pairs*b/FRLV_BANDS,b1=pairs*(b+1)/FRLV_BANDS;
+            if (b1<=hw_pairs) continue;
+            b0=MAX(b0,hw_pairs);
             /* If the next readout has already written into this band, the
              * rest of this frame is gone: stop here, keep the session going. */
             unsigned off=in_flight ? edmac_get_pointer(raw_write_chan)-physical(cap):0;
@@ -1284,7 +1328,7 @@ static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
         if (is_bulb(r) && c->lost_bands && cont_arm) { cont_arm=0;r->too_slow=1; }
         c->changed_pct=r->merged ? (unsigned)((uint64_t)changed*100/pairs):100;
         if (is_bulb(r)) r->acc_black=ob_mean(r,acc);   /* ~7k samples: cheap */
-        c->merge_us=(unsigned)get_us_clock()-s0;
+        c->merge_us=hw ? hw_us:(unsigned)get_us_clock()-s0;
         r->merge_max_us=MAX(r->merge_max_us,c->merge_us);r->merge_sum_ms+=c->merge_us/1000;
         /* Did the next frame's readout start writing while we were reading? */
         unsigned off=in_flight ? edmac_get_pointer(raw_write_chan)-physical(cap):0;
@@ -1311,7 +1355,10 @@ static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
              * screen per frame, cycling; the copy that hides Canon's frame at
              * the next vsync puts it on screen (LCM26: 17/18 skipped). */
             if (elapsed+strip_est+FRLV_MARGIN_MS<=period_ms) {
+                const unsigned p0=(unsigned)get_us_clock();
                 preview_render(r,acc,preview_part,FRLV_PREVIEW_PARTS);
+                /* A first measurement: the whole may fit after all (0.5 s). */
+                if (!r->preview_us) r->preview_us=((unsigned)get_us_clock()-p0)*FRLV_PREVIEW_PARTS;
                 preview_part=(preview_part+1)%FRLV_PREVIEW_PARTS;r->preview_strips++;
                 sync_caches();
             } else r->preview_skipped++;
@@ -1331,7 +1378,8 @@ static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
             continue;
         }
         if (!cont_arm) {
-            if (r->too_slow) snprintf(line,sizeof(line),"Too slow for %d s frames: stopping",r->period_ms/1000u);
+            if (r->hw_lost) snprintf(line,sizeof(line),"Hardware merge failed: stopping");
+            else if (r->too_slow) snprintf(line,sizeof(line),"Too slow for %d.%d s frames: stopping",r->period_ms/1000u,r->period_ms%1000u/100u);
             else snprintf(line,sizeof(line),"Stopping: %d frames + last",r->merged);
             *msg=line;
             show_text(line);
@@ -1341,15 +1389,12 @@ static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
                 if (s>=60) snprintf(line,sizeof(line),"BULB %d  %dm%02ds. Press SET to stop",r->merged,s/60,s%60);
                 else snprintf(line,sizeof(line),"BULB %d  %ds. Press SET to stop",r->merged,s);
             }
-#ifdef LC_HWX
-            else if (r->limit==40u && r->period_ms==1000u) snprintf(line,sizeof(line),"MOVE A LIGHT NOW: %d of 40",r->merged);
-#endif
             else if (r->info&LC_INFO_FRAMES) snprintf(line,sizeof(line),"COMPOSITE %d. Press SET to stop",r->merged);
             else snprintf(line,sizeof(line),"COMPOSITE. Press SET to stop");
             *msg=line;
             show_text(line);
         }
-        if (r->merged%10==1) write_log(r,"composing");
+        if (r->merged%10==1 && period_ms>=2000u) write_log(r,"composing");
     }
     cont_arm=0;
     if (r->dark_want && r->merged && !r->error && !r->mode_lost && !r->battery_stop && !*dma_uncertain &&
@@ -1367,38 +1412,6 @@ static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
 /* Let an armed slurp complete (or stop it). Nonzero: DMA ownership uncertain. */
 #ifdef LC_HWX                       /* research build only: research/livecomp-hwx2 */
 #include "hwx-lab.h"
-/* The hardware merge in a real composite (lab L). */
-static unsigned hwm_done,hwm_failed,hwm_max_us,hwm_end_us;
-/* Only in the idle part of the frame: 200 ms for the job, k x 185 readout. */
-static unsigned hwm_ready(const struct frlv_result *r,unsigned period_ms)
-{
-    const unsigned since=((unsigned)get_us_clock()-last_vsync_us)/1000u,k=(cfg.timer_a+1u)/1388u;
-    return hwm.ready && !hwl.unsafe && r->mode==LC_MODE_COMPOSITE && !in_flight && since+200u+185u*k<period_ms;
-}
-/* 0 = merged. A failed job left some maxima in acc: the CPU may repeat it. */
-static unsigned hwm_frame(const struct frlv_result *r,uint8_t *acc,const uint8_t *cap)
-{
-    unsigned us=0;
-#ifdef __ARM__
-    if (preview_dma_on) edmac_memcpy_res_unlock();       /* it owns write channel 0x13 */
-#endif
-    const unsigned rc=hwm_merge(acc,cap,r->height,&us);
-#ifdef __ARM__
-    if (preview_dma_on) edmac_memcpy_res_lock();
-#endif
-    if (rc) hwm_failed++;else { hwm_done++;hwm_max_us=MAX(hwm_max_us,us);hwm_end_us=MAX(hwm_end_us,(unsigned)get_us_clock()-last_vsync_us); }
-    return rc;
-}
-static void hwm_report(const struct frlv_result *r,const char *msg)
-{
-    uint32_t lock;
-    if (!hwl.unsafe && !hwl_lock(&lock)) {               /* the units as Canon left them */
-        for (unsigned i=0;i<G_N;i++) EngDrvOut(hwl_reg[i],hwl_saved[i]);
-        if (hwx_release(lock)) hwl.unsafe=1;
-    }
-    hwl_log("\nReal composite, %d ms frames: %d merged, %d by the hardware (%d failed), missed %d, late %d, partial %d, longest job %d us, ready %d us after the vsync, error %x, %s\n%s\n",
-        r->period_ms,r->merged,hwm_done,hwm_failed,r->missed,r->late_frames,r->partials,hwm_max_us,hwm_end_us,r->error,msg ? msg:"-",r->dng);
-}
 #endif
 static unsigned finish_dma(struct frlv_result *r,unsigned period_ms)
 {
@@ -1451,6 +1464,7 @@ unsigned livecomp_frlv_run(struct card_info *card,const struct lc_frlv_options *
     r.format=o->format<=LC_FORMAT_MLV ? o->format:LC_FORMAT_DNG;
     r.base_first=o->base_first && r.mode==LC_MODE_COMPOSITE && !o->preview_only;   /* LCM69 */
     r.info=o->info;r.battery_guard=o->battery_guard;
+    r.hw_want=o->hw_merge && !o->preview_only;memset(&lchw,0,sizeof(lchw));
     r.wb_mode=lens_info.wb_mode;r.kelvin=lens_info.kelvin;
     lc_wb_neutral_for(lens_info.wb_mode,lens_info.kelvin,lens_info.WBGain_R,lens_info.WBGain_G,lens_info.WBGain_B,r.neutral);
     void *alloc[2]={0};uint8_t *cap=NULL,*acc=NULL;
@@ -1575,7 +1589,7 @@ unsigned livecomp_frlv_run(struct card_info *card,const struct lc_frlv_options *
      * Not for Preview: its single frame ends before the aborted one. */
     if (!o->preview_only) {
         const unsigned w0=get_ms_clock(),limit=FRLV_WARMUP_VDS*LC_FRR_ENTRY_MS+3000u;
-        unsigned v=vsyncs,shown=~0u;
+        unsigned v=vsyncs,shown=~0u,probe_frames=0;
         static char tl[48];
         while (vsyncs-vd_zoom<FRLV_WARMUP_VDS && get_ms_clock()-w0<limit) {
             if (*cancel || ml_shutdown_requested || !zoom5() || window_lost()) break;
@@ -1585,7 +1599,13 @@ unsigned livecomp_frlv_run(struct card_info *card,const struct lc_frlv_options *
             if (left!=shown) { shown=left;snprintf(tl,sizeof(tl),"Tactical delay... first frame in %d s",left);show_text(tl); }
             if (vsyncs!=v) {
                 v=vsyncs;
-                if (!in_flight) { msleep(40);arm_from_task();r.warmup_slurps++; }
+                /* LCM72: one warm-up frame checks the hardware merge; the
+                 * next capture must still be complete. */
+                if (!in_flight && r.hw_want && v-vd_zoom==FRLV_WARMUP_VDS-2u && frames_done && !lchw.saved) {
+                    if (lchw_begin(r.pitch)) lchw_probe(acc,cap,r.height);
+                    probe_frames=frames_done;
+                }
+                else if (!in_flight) { msleep(40);arm_from_task();r.warmup_slurps++; }
             }
             msleep(5);
         }
@@ -1594,19 +1614,27 @@ unsigned livecomp_frlv_run(struct card_info *card,const struct lc_frlv_options *
             while (vsyncs==v1 && get_ms_clock()-w0<limit+1000u) msleep(5);
         }
         if (in_flight && !raw_dma_abort()) { dma_uncertain=1;r.error|=FE_DMA;msg="RAW DMA did not stop";goto restore; }
+        if (lchw.unsafe) { dma_uncertain=1;r.error|=FE_DMA;msg="Merge DMA did not stop";goto restore; }
+        if (lchw.on && (frames_done==probe_frames || done_state || done_pointer!=(unsigned)physical(cap)+r.bytes)) {
+            lchw.on=0;lchw.error=LCHW_E_CAPTURE;
+        }
         r.warmup_done=frames_done;r.warmup_ms=get_ms_clock()-w0;r.warmup_aborts=abort_n;
     }
 #ifdef LC_HWX
     if (o->hw_lab) {                     /* still 3 fps, sensor running, cap holds a frame */
         if (r.warmup_done && zoom5() && !window_lost()) dma_uncertain=hwl_phase(card,o->hw_lab,0,&r,cap,acc);
         else r.error|=FE_ZOOM;
-        lab_phase0=!r.error;msg="HW lab";
-        if (r.error || dma_uncertain || !hwm.ready || ml_shutdown_requested || !zoom5()) goto restore;
-        /* The merge works: a real composite with it, 40 frames of 1 s. */
-        r.target_a=target_a=1387u;r.target_b=target_b=23052u;r.period_ms=period_ms=1000u;r.limit=40u;
-        hwm_done=hwm_failed=hwm_max_us=hwm_end_us=0;
+        lab_phase0=!r.error;msg="HW lab";goto restore;
     }
 #endif
+    /* Without the hardware merge: the shortest shutter the CPU can follow. */
+    if (!o->preview_only && !lchw.on && period_ms<cpu_min_ms(is_bulb(&r))) {
+        unsigned i=0;
+        while (i+1<LC_FRR_FPS_CHOICES && lc_frr_timing[i].period_ms<cpu_min_ms(is_bulb(&r))) i++;
+        r.target_a=target_a=lc_frr_timing[i].timer_a;r.target_b=target_b=lc_frr_timing[i].timer_b;
+        r.period_ms=period_ms=lc_frr_timing[i].period_ms;r.hw_slowed=1;
+        show_text(is_bulb(&r) ? "No hardware merge: shutter 2.5 s":"No hardware merge: shutter 2 s");msleep(1500);
+    }
     /* Switch to the chosen shutter at the next vsync. */
     {
         unsigned w0=get_ms_clock();
@@ -1619,9 +1647,6 @@ unsigned livecomp_frlv_run(struct card_info *card,const struct lc_frlv_options *
     /* 6: compose until SET, the frame limit or an error. */
     msg="Running";*status=msg;
     continuous_capture(&r,cap,acc,cancel,&msg,&dma_uncertain,period_ms,o->preview_only);
-#ifdef LC_HWX
-    if (o->hw_lab) { hwm_report(&r,msg);hwl_flush(card);if (hwl.unsafe) dma_uncertain=1; }
-#endif
     if (r.merged && !(r.error&~FE_CANCEL)) r.stage=6;
     *status=msg;
 
@@ -1657,6 +1682,8 @@ restore:
     active=0;
     msg=r.error ? msg:is_bulb(&r) ? "Live Bulb: restoring":"Full-res composite: restoring";*status=msg;
     if (finish_dma(&r,period_ms)) dma_uncertain=1;
+    lchw_end();
+    if (lchw.unsafe) dma_uncertain=1;
     /* LCM60: Canon's drawing back only once at x1. Before, it came back
      * while still in x5 and Canon could draw its zoom/focus box for the
      * (up to one long frame) it took to leave x5. */
@@ -1807,7 +1834,9 @@ out:
     if (r.saved && !r.error && !r.unsafe) {
         static char done[96];
         const unsigned s=total_exposure_ms(&r)/1000u;
-        if (r.too_slow) snprintf(done,sizeof(done),"Bulb saved: %d frames; use longer frames",r.merged);
+        if (r.hw_lost) snprintf(done,sizeof(done),"%s saved: %d frames; hardware merge failed",mode_word(&r),r.merged);
+        else if (r.hw_slowed) snprintf(done,sizeof(done),"%s saved: %d frames of %d.%d s (no hardware merge)",mode_word(&r),r.merged,r.period_ms/1000u,r.period_ms%1000u/100u);
+        else if (r.too_slow) snprintf(done,sizeof(done),"%s saved: %d frames; use longer frames",mode_word(&r),r.merged);
         else if (r.late_frames || r.missed) snprintf(done,sizeof(done),"%s saved: %d (%d late)",mode_word(&r),r.merged,r.late_frames+r.missed);
         else if (r.battery_stop) snprintf(done,sizeof(done),"Battery low: saved %d frames",r.merged);
         else if (is_bulb(&r)) snprintf(done,sizeof(done),"Bulb saved: %d frames, %d s%s",r.merged,s,
