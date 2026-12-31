@@ -188,7 +188,6 @@ extern uint32_t raw_write_chan;
 typedef void (*patch_hook_function_cbr)(uint32_t *regs,uint32_t *stack,uint32_t pc);
 uint32_t sim_mem(uint32_t a);
 int is_movie_mode(void); unsigned get_ms_clock(void); unsigned get_us_clock(void);
-static unsigned lens_covered;   /* the dark frames have begun */
 void msleep(int ms); void sync_caches(void); void *fio_malloc(size_t n); void fio_free(void *p);
 int patch_hook_function(uintptr_t addr,uint32_t orig,patch_hook_function_cbr cb,const char *d);
 int unpatch_memory(uintptr_t addr); void set_lv_zoom(int z);
@@ -272,6 +271,7 @@ uint32_t camera_model_id=0x80000331;
 void LoadCalendarFromRTC(struct tm *tm){ memset(tm,0,sizeof(*tm));tm->tm_year=126;tm->tm_mon=9;tm->tm_mday=28; }
 int is_movie_mode(void){return 1;} unsigned get_ms_clock(void){return now_us/1000;} unsigned get_us_clock(void){return now_us;}
 void sync_caches(void){}
+static unsigned lens_covered;   /* the dark frames have begun */
 void *fio_malloc(size_t n){ if (n>1000000 && single_alloc && allocs>=1) return NULL; allocs++; return calloc(1,n); }
 void fio_free(void *p){ frees++; free(p); }
 int patch_hook_function(uintptr_t addr,uint32_t orig,patch_hook_function_cbr cb,const char *d)
@@ -546,7 +546,7 @@ int main(void)
     printf("bulb + dark + unprocessed: %s (DNGs %u)\n",status,dng_files);
     assert(!unsafe && strstr(status,"Bulb saved: 6 frames, 15 s, dark subtracted") && zoom==1 && allocs==frees);
     assert(dng_files==3 && lvbr_files==1 && lvdk_files==1 && lvbr_reads==1 && lvbr_n==2048+bytes);
-    assert(strstr(last_log,"_end_wait_ms: 1,1,3,6,0,0,") && strstr(last_log,",1,1,1,1,"));   /* sep, saved, saved, read */
+    assert(strstr(last_log,"_end_wait_ms_hw_tmp: 1,1,3,6,0,0,") && strstr(last_log,",1,1,1,1,"));   /* sep, saved, saved, read */
     /* Save unprocessed without dark frames: LVBR + LVBL. */
     reset();o.dark_frame=0;dng_size_ok=2048+bytes;
     unsafe=livecomp_frlv_run(&card,&o,&cancel,&status);
@@ -558,7 +558,7 @@ int main(void)
     unsafe=livecomp_frlv_run(&card,&o,&cancel,&status);
     printf("bulb + dark skipped: %s\n",status);
     assert(!unsafe && strstr(status,"Bulb saved: 6 frames, 15 s") && !strstr(status,"dark") && zoom==1 && allocs==frees);
-    assert(dng_files==1 && exit_timer_b==0x1E03 && strstr(last_log,"_end_wait_ms: 1,0,1,0,"));
+    assert(dng_files==1 && exit_timer_b==0x1E03 && strstr(last_log,"_end_wait_ms_hw_tmp: 1,0,1,0,"));
     cancel=0;press_ptr=0;o.dark_frame=0;
     /* LVBL0014: SET before the first full 60 s frame (the camera latches
      * timers one frame late: the first frame is short and skipped). LCM59:
@@ -579,7 +579,7 @@ int main(void)
     unsafe=livecomp_frlv_run(&card,&o,&cancel,&status);
     printf("composite + dark: %s (DNGs %u)\n",status,dng_files);
     assert(!unsafe && strstr(status,"Composite saved: 6 frames, dark subtracted") && zoom==1 && allocs==frees && unpatched==5);
-    assert(cover_seen>=9 && dng_files==1 && exit_timer_b==0x1E03 && strstr(last_log,"_end_wait_ms: 1,0,3,1,0,0,"));
+    assert(cover_seen>=9 && dng_files==1 && exit_timer_b==0x1E03 && strstr(last_log,"_end_wait_ms_hw_tmp: 1,0,3,1,0,0,"));
     reset();o.save_orig=1;dng_size_ok=2048+bytes;
     unsafe=livecomp_frlv_run(&card,&o,&cancel,&status);
     printf("composite + dark + unprocessed: %s (DNGs %u)\n",status,dng_files);
