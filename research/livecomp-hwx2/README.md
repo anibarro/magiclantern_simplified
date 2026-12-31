@@ -1,0 +1,82 @@
+# Hardware-merge lab (LCX8)
+
+Test build for the EOS M 2.0.2. **Nothing here has run on a camera yet.**
+Background: `modules/livecomp/HARDWARE-MERGE.md` (section 5d summarises this).
+
+## What the old engine job really is
+
+ML's QEMU sources (`contrib/qemu/eos/engine.c`, `prepro_reg_name`) name most
+registers of the 43-entry job list LCM30 logged:
+
+| Registers in the job | Name | Role |
+| --- | --- | --- |
+| C0F08070/74/78 (+260) | UNPACK24 | image a from memory (read connection 0) |
+| C0F08060/64 (+274) | DSUNPACK | image b from memory (read connection 1) |
+| C0F08000/14/18 (+2A0/2A4) | DARK | combines a and b (dark-frame stage) |
+| C0F08104, 0810C, 08394 | DS_SEL, PROC24_ISEL, PROC24_ISEL2 | input selectors |
+| C0F0D000-0D0AC | PROC24 and its own packer (0D034/0D038) - our reading | processes the result, output on write connection 1 |
+
+In Live View both inputs are consumed (34 ms instead of 57 ms per band) and
+nothing comes out: the input half runs, the output half drops the data. So
+the route to change is the *output* half, not Live View's state.
+
+## Route A: DARK -> PACK16 -> write connection 16
+
+There is a second output half. ML's `raw_twk.c` uses it (DSUNPACK -> DEF ->
+PACK16 -> connection 16), and a DIGIC 4 dark-frame routine on the ML forum
+(topic behind message 130421) uses UNPACK24 + DSUNPACK -> DARK -> PACK16 ->
+connection 16: out = a - b + offset. The LCM39 registry shows that Live View
+locks none of these parts on the EOS M (0x5001d, 0x5001f, 0x20010).
+
+If DARK gives `clip(a - b + S, 0, L)`, a maximum needs two passes and no
+third buffer (K = 16383):
+
+    P   = clip(acc - frame + K, 0, K)   written over the frame
+    acc = clip(acc - P + K, 0, K)       = max(acc, frame), exact for all 14-bit values
+
+Live Bulb needs one pass with an inverted accumulator N = K - acc:
+`N = N - frame + black`. Dark-frame subtraction is one pass as it is.
+
+Expected time (an estimate from the max job's 57 ms per half frame):
+~115 ms per pass, ~230 ms per composite frame, against 1.5 s on the CPU.
+With the ~150 ms readout that would allow shutters down to about 0.5 s.
+
+## Route B: the max job on other output channels
+
+LCM9-LCX7 tried output channels 0, 3, 4, 5 and 6. ML's own memcpy channel
+0x13 was rejected in LCM13 for a locking reason and never run, although it is
+known to work at full speed in Live View (edmac_memcpy, lossless RAW video).
+Lab B tries 0x13, 0x14, 0x15, 0x16 and 0x10.
+
+## Running it
+
+1. Copy the lab's `livecomp.mo` over the one in `ML/modules` (keep the old one).
+2. Movie mode, fixed ISO, x1, ML FPS override off, Global Draw as you like.
+   Point the camera at anything lit; a full battery.
+3. Live Composite menu: enable, "HW merge lab" = A. Close the menu, SET.
+   It enters x5, waits ~4 s, runs the tests with Live View on, leaves x5,
+   repeats them with Live View paused and shows one line with the verdict.
+4. The same with "HW merge lab" = B, after A has finished.
+5. Copy `DCIM/LIVE/LVHWLAB1.*` and `LVHWLAB2.*` from the card.
+
+If the screen says "reboot", or it hangs for more than 2 minutes, take the
+battery out; the LOG up to that point is on the card. Lab B is the riskier
+one: in LCM28 a stuck channel with Live View paused needed a reboot.
+
+## Files on the card
+
+- `LVHWLAB1.LOG`: per configuration the registers, result, time, bytes, the
+  output where a = b (the offset really applied) and how many of the 21,120
+  checked samples equal a-b+S, b-a+S, max, min, a, b, zero, a+b-S (permille;
+  1000 = every one). Then the two-pass maximum on whole 32 MB frames.
+- `LVHWLAB1.BNL` (Live View on), `.BNP` (paused): output rows 0, 8, 16 and 24
+  of every configuration in order, 4 x 9240 bytes each, packed RAW14. The
+  inputs are `hwl_value()` in hwx-lab.h.
+
+## Build
+
+    make -C modules/livecomp LC_HWX=1 build/module_complete
+    python3 build_tools/test_livecomp_hwlab.py     # simulated pipeline
+
+Clean `modules/livecomp/build` when switching between this and the product.
+`native-max.c` is the copy from `../livecomp-hwx` with the extra channels.

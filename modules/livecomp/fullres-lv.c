@@ -1345,6 +1345,9 @@ static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
 }
 
 /* Let an armed slurp complete (or stop it). Nonzero: DMA ownership uncertain. */
+#ifdef LC_HWX                       /* research build only: research/livecomp-hwx2 */
+#include "hwx-lab.h"
+#endif
 static unsigned finish_dma(struct frlv_result *r,unsigned period_ms)
 {
     unsigned w0=get_ms_clock();
@@ -1399,6 +1402,9 @@ unsigned livecomp_frlv_run(struct card_info *card,const struct lc_frlv_options *
     r.wb_mode=lens_info.wb_mode;r.kelvin=lens_info.kelvin;
     lc_wb_neutral_for(lens_info.wb_mode,lens_info.kelvin,lens_info.WBGain_R,lens_info.WBGain_G,lens_info.WBGain_B,r.neutral);
     void *alloc[2]={0};uint8_t *cap=NULL,*acc=NULL;
+#ifdef LC_HWX
+    unsigned lab_phase0=0;
+#endif
     unsigned hooked[5]={0},power=0,locked=0,old_lock=0,zoomed=0,dma_uncertain=0,gui_hidden=0;
     const char *msg="Checking the camera";
     *status=msg;
@@ -1538,6 +1544,13 @@ unsigned livecomp_frlv_run(struct card_info *card,const struct lc_frlv_options *
         if (in_flight && !raw_dma_abort()) { dma_uncertain=1;r.error|=FE_DMA;msg="RAW DMA did not stop";goto restore; }
         r.warmup_done=frames_done;r.warmup_ms=get_ms_clock()-w0;r.warmup_aborts=abort_n;
     }
+#ifdef LC_HWX
+    if (o->hw_lab) {                     /* still 3 fps, sensor running, cap holds a frame */
+        if (r.warmup_done && zoom5() && !window_lost()) dma_uncertain=hwl_phase(card,o->hw_lab,0,&r,cap,acc);
+        else r.error|=FE_ZOOM;
+        lab_phase0=!r.error;msg="HW lab";goto restore;
+    }
+#endif
     /* Switch to the chosen shutter at the next vsync. */
     {
         unsigned w0=get_ms_clock();
@@ -1602,6 +1615,14 @@ unhook:
         if (unpatch_memory(sites[i])) r.unsafe=1;
     }
     observing=0;
+#ifdef LC_HWX
+    /* Reference: the same jobs with Live View paused, back at x1. */
+    if (lab_phase0 && !dma_uncertain && !r.unsafe && !(r.error&FE_RESTORE) && lv && !ml_shutdown_requested) {
+        PauseLiveView();msleep(200);
+        if (LV_PAUSED) dma_uncertain=hwl_phase(card,o->hw_lab,1,&r,cap,acc);
+        if (!dma_uncertain) ResumeLiveView();            /* stuck DMA: leave Live View off, reboot */
+    }
+#endif
 out:
     r.timer_fixes=timer_fixes;r.timer_seen_b=timer_seen_b;r.battery_end=battery_level_bars;
     if (dma_uncertain) r.unsafe=1;
@@ -1738,6 +1759,9 @@ out:
         if (r.format && k<sizeof(done)) snprintf(done+k,sizeof(done)-k,"; MLV %d.%d s",r.mlv_ms/1000u,r.mlv_ms/100u%10u);
         msg=done;
     }
+#ifdef LC_HWX
+    if (lab_phase0) msg=r.unsafe ? "HW lab: DMA stuck, reboot (LOG saved)":hwl_summary();
+#endif
     *status=msg;
     if (r.log[0]) write_log(&r,msg);
     if (r.log[0] && !r.preview_only) write_csv(&r);

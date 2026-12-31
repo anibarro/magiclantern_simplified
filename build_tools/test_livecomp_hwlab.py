@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Hardware-merge lab (research/livecomp-hwx2/hwx-lab.h) on a simulated image
+pipeline: UNPACK24/DSUNPACK -> DARK -> PACK16 between three EDMAC channels.
+Proves the lab's own logic, NOT that the camera's hardware behaves this way."""
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+
+ROOT=Path(__file__).resolve().parents[1]
+CODE=r'''
+#define _GNU_SOURCE
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#define MIN(a,b) ((a)<(b)?(a):(b))
+#define MAX(a,b) ((a)>(b)?(a):(b))
+#define COUNT(a) (sizeof(a)/sizeof((a)[0]))
+#define LIVECOMP_BUILD_ID "SIM"
+#include "raw14-max.h"
+#define LOW 0x10000000u
+#define ALIAS 0x40000000u
+#define SPAN 0x06000000u
+struct edmac_info { unsigned off1a,off1b,off2a,off2b,off3,xa,xb,ya,yb,xn,yn; };
+struct card_info { const char *drive_letter; };
+struct frlv_result { unsigned pitch,height,bytes; };
+static struct { uint32_t cache_alias_mask; } livecomp_camera={ALIAS};
+static unsigned physical(const void *p) { return (unsigned)(uintptr_t)p&~ALIAS; }
+static int ml_shutdown_requested;
+static uint32_t heap=LOW+0x5000000u;
+static void *fio_malloc(unsigned n) { uint32_t p=heap;heap+=(n+127)&~63u;assert(heap<LOW+SPAN);return (void *)(uintptr_t)(p|ALIAS); }
+static void fio_free(void *p) { (void)p; }
+static void sync_caches(void) {}
+static unsigned clk;static unsigned get_us_clock(void) { return clk+=7; }
+static void msleep(unsigned ms) { clk+=ms*1000u; }
+static void show_text(const char *s) { (void)s; }
+#define FILE_ int
+#define FILE void
+static unsigned written,files;
+static void *FIO_CreateFile(const char *n) { (void)n;files++;return &files; }
+static int FIO_WriteFile(void *f,const void *p,unsigned n) { (void)f;(void)p;written+=n;return (int)n; }
+static void FIO_CloseFile(void *f) { (void)f; }
+/* registers */
+static uint32_t reg[0x4000];
+static uint32_t shamem_read(uint32_t a) { return reg[(a&0xFFFF)/4]; }
+/* simulated behaviour */
+enum { OK,NO_OUTPUT,STUCK,BUSY_LOCK,SWAPPED,WRONG_ORDER2,NARROW };
+static int behave;static unsigned locks;
+#define LIVECOMP_HWX_RES_H
+static unsigned hwx_hold(const uint32_t *ids,unsigned n,uint32_t *h)
+{ assert(n<=16);for (unsigned i=0;i<n;i++) assert(ids[i]!=0x50005 && ids[i]!=5);if (behave==BUSY_LOCK) return 4;assert(!locks);locks=1;*h=1;return 0; }
+static unsigned hwx_release(uint32_t h) { assert(h==1 && locks);locks=0;return 0; }
+static unsigned hwx_resource_list(uint32_t *a,uint32_t *b,unsigned n) { (void)n;a[0]=5;b[0]=1;return 1; }
+static uint32_t edmac_channel_to_index(uint32_t c) { return c==0x13 ? 10:c-28; }
+static struct { uint32_t addr,ptr,flags,state,bytes,conn;void (*cbr)(void *);void *ctx; } ch[64];
+static void EngDrvOut(uint32_t a,uint32_t v) { assert(locks);reg[(a&0xFFFF)/4]=v; }
+static void RegisterEDmacCompleteCBR(int c,void (*f)(void *),void *x) { ch[c].cbr=f;ch[c].ctx=x; }
+static void UnregisterEDmacCompleteCBR(int c) { ch[c].cbr=0; }
+static void ConnectWriteEDmac(unsigned c,unsigned w) { assert(c==0x13);ch[c].conn=w; }
+static void ConnectReadEDmac(unsigned c,unsigned w) { assert(c==40||c==41);ch[c].conn=w; }
+static void SetEDmac(unsigned c,void *a,struct edmac_info *i,int f)
+{ assert(locks && !ch[c].state);ch[c].addr=ch[c].ptr=(uint32_t)(uintptr_t)a;ch[c].bytes=i->xb*(i->yb+1);ch[c].flags=(uint32_t)f;assert(ch[c].addr>=LOW && ch[c].addr+ch[c].bytes<=LOW+SPAN); }
+static uint32_t edmac_get_state(uint32_t c) { assert(locks);return ch[c].state; }
+static uint32_t edmac_get_address(uint32_t c) { return ch[c].addr; }
+static uint32_t edmac_get_pointer(uint32_t c) { return ch[c].ptr; }
+static void AbortEDmac(unsigned c) { if (behave!=STUCK) ch[c].state=0; }
+static void finish(unsigned c) { ch[c].state=0;ch[c].ptr=ch[c].addr+ch[c].bytes;if (ch[c].cbr) ch[c].cbr(ch[c].ctx); }
+static void StartEDmac(unsigned c,int m)
+{
+    (void)m;ch[c].state=1;
+    if (!(ch[40].state && ch[41].state && ch[0x13].state)) return;
+    #define R(a) reg[((a)&0xFFFF)/4]
+    assert(R(0xC0F08000)==1 && R(0xC0F08060)==1 && R(0xC0F08070)==1 && R(0xC0F08120)==1);
+    finish(40);finish(41);
+    if (behave==NO_OUTPUT || behave==STUCK || R(0xC0F082D0)!=0) return;
+    assert(ch[0x13].conn==16 && ch[40].conn==0 && ch[41].conn==1);
+    const uint16_t *a=(void *)(uintptr_t)ch[40].addr,*b=(void *)(uintptr_t)ch[41].addr;uint16_t *o=(void *)(uintptr_t)ch[0x13].addr;
+    const int s=(int)(R(0xC0F08010)&(behave==NARROW ? 0x1FFFu:0x3FFFu)),l=(int)R(0xC0F08014);
+    for (unsigned k=0;k<ch[0x13].bytes/14;k++,a+=7,b+=7,o+=7) {
+        uint16_t x[8],y[8],z[8];lc_raw14_unpack(a,x);lc_raw14_unpack(b,y);
+        for (unsigned i=0;i<8;i++) { int v=(behave==SWAPPED ? y[i]-x[i]:x[i]-y[i])+s;z[i]=(uint16_t)(v<0 ? 0:v>l ? l:v); }
+        lc_raw14_pack(o,z);
+        if (behave==WRONG_ORDER2 && ch[40].flags==0x20000000u) { uint16_t t=o[0];o[0]=o[1];o[1]=t; }
+    }
+    finish(0x13);
+}
+#include "hwx-lab.h"
+static void reset(int b)
+{
+    memset(ch,0,sizeof(ch));memset(reg,0,sizeof(reg));locks=0;behave=b;heap=LOW+0x5000000u;hwl.alloc=0;hwl_n=0;
+    for (unsigned i=0;i<G_N;i++) reg[(hwl_reg[i]&0xFFFF)/4]=0x100+i;
+}
+int main(void)
+{
+    const int fd=memfd_create("ram",0);assert(fd>=0 && !ftruncate(fd,SPAN));
+    assert(mmap((void *)(uintptr_t)LOW,SPAN,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,fd,0)==(void *)(uintptr_t)LOW);
+    assert(mmap((void *)(uintptr_t)(LOW|ALIAS),SPAN,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,fd,0)!=MAP_FAILED);
+    struct card_info card={"B"};
+    struct frlv_result r={9240,400,9240*400};                  /* short "full frame": same code */
+    uint8_t *cap=(uint8_t *)(uintptr_t)(LOW|ALIAS),*acc=(uint8_t *)(uintptr_t)(LOW+0x2000000u);
+    static const int cases[]={OK,SWAPPED,WRONG_ORDER2,NARROW,NO_OUTPUT,STUCK,BUSY_LOCK};
+    for (unsigned k=0;k<COUNT(cases);k++) {
+        reset(cases[k]);
+        uint32_t s=1;for (unsigned i=0;i<r.bytes/2;i++) { s=s*1103515245u+12345u;((uint16_t *)(void *)cap)[i]=(uint16_t)(s>>13); }
+        const unsigned u=hwl_phase(&card,1,0,&r,cap,acc);
+        const int merges=cases[k]==OK || cases[k]==SWAPPED || cases[k]==WRONG_ORDER2;
+        assert(u==(cases[k]==STUCK));
+        assert(hwl.full_ran[0]==(unsigned)merges);
+        if (merges) { assert(!hwl.full_bad[0] && hwl.best>=0 && hwl.swap==(cases[k]==SWAPPED)); }
+        if (cases[k]==WRONG_ORDER2) assert(hwl.rf==F4);
+        if (cases[k]==NARROW) assert(hwl.best<0 && hwl.exact>0);
+        if (cases[k]!=STUCK) {
+            assert(!locks);
+            for (unsigned i=0;i<G_N;i++) assert(reg[(hwl_reg[i]&0xFFFF)/4]==0x100+i);     /* put back */
+            assert(!hwl_phase(&card,1,1,&r,cap,acc) && hwl.full_ran[1]==(unsigned)merges);
+        } else assert(locks && hwl_phase(&card,1,1,&r,cap,acc));                      /* nothing more runs */
+        assert(hwl_n<sizeof(hwl_text)-1024);                /* log not truncated */
+        printf("case %d: %s\n",cases[k],hwl_summary());
+    }
+    /* A unit Canon has running is never touched. */
+    reset(OK);reg[0x8120/4]=1;assert(!hwl_phase(&card,1,0,&r,cap,acc) && !hwl.ndone && reg[0x8120/4]==1);
+    puts("PASS: hardware-merge lab logic (two-pass maximum exact, failures contained)");
+    return 0;
+}
+'''
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        p=Path(tmp);(p/'t.c').write_text(CODE)
+        subprocess.run([os.environ.get('CC','cc'),'-std=gnu99','-O2','-Wall','-Wextra','-Wno-unused-function','-Wno-format',
+            '-I'+str(ROOT/'modules/livecomp'),'-I'+str(ROOT/'research/livecomp-hwx2'),str(p/'t.c'),'-o',str(p/'t')],check=True)
+        subprocess.run([str(p/'t')],check=True)
+if __name__=='__main__': main()

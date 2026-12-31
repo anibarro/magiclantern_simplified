@@ -70,6 +70,11 @@ static CONFIG_INT("livecomp.show.frames",show_frames,1);
 /* Stop on low battery (LCM71): stop and save at the last (red) level. */
 static CONFIG_INT("livecomp.battery.stop",battery_stop,1);
 
+#ifdef LC_HWX
+/* Research build: hardware-merge lab instead of a session. Not saved. */
+static int hw_lab;
+#endif
+
 static const unsigned frame_limits[]={0,30,60,120,240};   /* 0 = no limit */
 static unsigned trigger_ms;
 static const char *status;   /* last result; NULL = show the setup hint */
@@ -133,7 +138,14 @@ static void run(void *unused)
     struct lc_frlv_options o={(unsigned)shutter,limit,(unsigned)preview_only,(unsigned)debug,
         bulb() ? LC_MODE_BULB:LC_MODE_COMPOSITE,(unsigned)dark_frame,(unsigned)save_orig,(unsigned)file_format,
         (unsigned)base_first,(show_battery ? LC_INFO_BATTERY:0u)|(show_temp ? LC_INFO_TEMP:0u)|
-        (show_time ? LC_INFO_TIME:0u)|(show_frames ? LC_INFO_FRAMES:0u),(unsigned)battery_stop};
+        (show_time ? LC_INFO_TIME:0u)|(show_frames ? LC_INFO_FRAMES:0u),(unsigned)battery_stop
+#ifdef LC_HWX
+        ,(unsigned)hw_lab
+#endif
+        };
+#ifdef LC_HWX
+    if (hw_lab) o.preview_only=o.dark_frame=o.save_orig=o.base_first=0;
+#endif
     /* Global Draw would draw over the LCD composite: off for the session,
      * then back to the user's setting. */
     /* A message still on screen would call redraw() when it expires and
@@ -287,6 +299,12 @@ static struct menu_entry lv_children[]={
      .help="While running: time since the composite or bulb started (hh:mm:ss)."},
     {.name="Show frames",.priv=&show_frames,.max=1,.update=update_show_frames,
      .help="While running: Live Composite frame count on the status line."},
+#ifdef LC_HWX
+    {.name="HW merge lab",.priv=&hw_lab,.max=2,
+     .choices=CHOICES("OFF","A: subtract unit","B: max engine"),
+     .help="Research: SET runs the hardware-merge tests instead of a session (~1 min).",
+     .help2="Logs: DCIM/LIVE/LVHWLAB1/2. If it says reboot: take the battery out."},
+#endif
     {.name="Debug",.priv=&debug,.max=1,
      .help="ON: write diagnostic LOG/CSV files next to the DNG (DCIM/LIVE).",
      .help2="OFF: no log files; only the composite DNG is saved."},

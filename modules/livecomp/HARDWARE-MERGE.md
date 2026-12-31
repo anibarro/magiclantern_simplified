@@ -315,6 +315,23 @@ Conclusion for the FA path:
 - so the engine only helps frames shorter than ~2.5 s, where a 0.56 s gap
   is 20-40% of the time and shows as dashed trails.
 
+## 5d. LCX8: two routes not tried before (test build, no camera result yet)
+
+`research/livecomp-hwx2/` (README there). With the register names from ML's
+QEMU sources the job of section 2 reads: UNPACK24 and DSUNPACK (inputs) ->
+DARK -> PROC24 (0xC0F0D000) and its packer -> write connection 1. In Live
+View the inputs run and the output half drops the data.
+
+- **A: another output half.** DARK -> PACK16 -> write connection 16, which
+  Live View does not lock. DARK should subtract (a - b + offset, clipped);
+  two subtractions give an exact maximum in the two existing buffers, one
+  gives the Live Bulb sum on an inverted accumulator.
+- **B: another output channel.** Section 3 only covers channels 0 and 3-6
+  ("reaches only channel 5" means: of those). ML's memcpy channel 0x13, known
+  to work in Live View, and 0x10, 0x14-0x16 were never run.
+
+Built with `make LC_HWX=1`; the product build does not contain it.
+
 ## 6. Safety lessons
 
 - Never reprogram a DMA channel that Live View owns (channel 5): the damage
