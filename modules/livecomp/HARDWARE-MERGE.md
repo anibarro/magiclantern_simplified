@@ -377,7 +377,7 @@ Camera result (2026-12-31, `tests/livecomp/LCX9-camera`):
 - The 3 fps x5 frame reads out at its END, roughly 185 ms after the vsync until
   the next one (also LCX2). The idle window is the part before that.
 
-## 5f. LCX10: what opens the route? (test build, no camera result yet)
+## 5f. LCX10: what opens the route?
 
 LCM30-40 applied Live View's registers and locks while paused and nothing broke.
 Lab D looks at the transition itself: a 0.3 ms job (8 rows) runs over and over
@@ -387,6 +387,32 @@ locks and the vsync count. Then the reverse of LCM34-38, never done one by one:
 each of the 189 registers, then the groups and the two timing enables, at its
 paused value for about 2 ms in the idle part of an x5 frame. If one opens the
 route, a whole frame is merged with it. Log `LVHWLAB4.LOG`.
+
+Camera result (2026-12-31, `tests/livecomp/LCX10-camera`):
+
+- In Live View none of the 177 routing words and flags opens the route alone.
+- Writing the paused value 0x8400 to the clock word **0xC0F01000** for ~1.5 ms
+  ended the vsyncs. From then on **the route was open in Live View**: every
+  later job was exact (9 more words, then 5317 jobs in 16 s) although 0xC0F01000
+  and everything else was back at its Live View value and Live View held its
+  locks. So the running frame timing closes the route, not a setting. This
+  agrees with 3.4 (settings applied while paused never broke it).
+- Resume: the route stays open after the timing enables, clock words and
+  sensor locks are set, and closes when the vsyncs begin (the watch was
+  starved during Canon's own calls, so the exact moment is not resolved).
+- Live View did not recover by itself; its picture stayed corrupted.
+
+## 5g. LCX11: hold the timing during the exposure (test build, no camera result yet)
+
+If the timing can be stopped for ~120 ms in the idle part of an exposure and
+then go on, the merge fits inside it and the exposure only gets longer: no gap.
+Lab E holds one candidate at a time for 20 ms from 5 ms after a vsync (timing
+words, clock words, then single bits of 0xC0F01004 and 0xC0F01000) and logs
+whether the route opened, whether the vsyncs go on, and how much longer the
+frame got. If the vsyncs stop it tries six ways to start them again. Candidates
+that open the route and survive are used for a whole frame, with a normal
+capture before and after as a check. At the end Live View is restarted through
+Canon's pause and resume if it does not run. Log `LVHWLAB5.LOG`.
 
 ## 6. Safety lessons
 

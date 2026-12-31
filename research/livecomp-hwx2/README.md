@@ -1,8 +1,8 @@
-# Hardware-merge lab (LCX8 to LCX10)
+# Hardware-merge lab (LCX8 to LCX11)
 
 Test builds for the EOS M 2.0.2. LCX8 (labs A, B) has run on the camera: results in
-`tests/livecomp/LCX8-camera`, LCX9 (lab C) in `LCX9-camera`. **LCX10 (lab D, at
-the end) has not.**
+`tests/livecomp/LCX8-camera`, LCX9 (lab C) in `LCX9-camera`. LCX10 (lab D)
+in `LCX10-camera`. **LCX11 (lab E, at the end) has not.**
 Background: `modules/livecomp/HARDWARE-MERGE.md` (section 5d summarises this).
 
 ## What the old engine job really is
@@ -99,7 +99,7 @@ start that works. BNL/BNP: for every test that wrote something, 8 bytes
 
 ## Lab D (LCX10)
 
-The menu now runs lab D only (HARDWARE-MERGE.md 5f), under a minute. Everything
+HARDWARE-MERGE.md 5f. Its code is in git commit 493bc22, removed since. Everything
 is in `DCIM/LIVE/LVHWLAB4.LOG`, including the last screen line, whether Live View
 still runs at the end, and the reason if the lab could not start.
 
@@ -109,3 +109,12 @@ still runs at the end, and the reason if the lab could not start.
   `us id=value`, id `f.....` = register 0xC0F....., smaller = resource lock.
 - `Reg` / `Group` lines: registers at their paused value during one job. Single
   registers are listed only if something was written; `WORKS` = correct output.
+
+## Lab E (LCX11)
+
+The menu now runs lab E only (HARDWARE-MERGE.md 5g), about 2 minutes. Everything
+is in `DCIM/LIVE/LVHWLAB5.LOG`. One line per candidate:
+`name (was value): jobs, ok, first ok us, held us, frame ms then next ms`, with
+`OPEN` = the route worked while held, `DEAD` = no vsyncs afterwards (then the
+next line shows which write revived them). The name is written to the card
+before the candidate is tried, so after a freeze the last name is the culprit.
