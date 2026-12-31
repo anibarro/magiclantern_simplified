@@ -27,7 +27,7 @@ CODE=r'''
 #define SPAN 0x06000000u
 struct edmac_info { unsigned off1a,off1b,off2a,off2b,off3,xa,xb,ya,yb,xn,yn; };
 struct card_info { const char *drive_letter; };
-struct frlv_result { unsigned pitch,height,bytes; };
+struct frlv_result { unsigned pitch,height,bytes,hooks; };
 static struct { uint32_t cache_alias_mask; } livecomp_camera={ALIAS};
 static unsigned physical(const void *p) { return (unsigned)(uintptr_t)p&~ALIAS; }
 static int ml_shutdown_requested;
@@ -38,24 +38,28 @@ static void sync_caches(void) {}
 static unsigned clk;static unsigned get_us_clock(void) { return clk+=7; }
 static unsigned vsyncs,last_vsync_us;static void EngDrvOut(uint32_t a,uint32_t v);
 #define EngDrvOutLV EngDrvOut
+static unsigned cli(void) { return 0; }
+static void sei(unsigned i) { (void)i; }
+#include "hwx-rec.h"
 #define FRLV_RAW_TYPE_REG 0xC0F37014u
 #define FRLV_RAW_TYPE 0x10u
 static const uint32_t raw_write_chan=0x12;static uint32_t rawtype=0x10;
 #define FRLV_VSYNC_RING 32u
 /* Frame timing: 7000=0 holds it; without bit 0 of 1000 the block forgets its words. */
-static unsigned tg_ok=1,raw_ok=3;    /* raw_ok: the unit behind the clock has its two registers */
+static unsigned tg_ok=1,off_t_,raw_ok=3;    /* raw_ok: the unit behind the clock has its two registers */
 static uint8_t *scene;static uint32_t scene_bytes;
 static unsigned frozen,dead,hold_t,holds,vsync_us[32],in_flight,done_pointer;static uint8_t *capture_target;
 static unsigned frame_interval_ms(unsigned n) { return n<2 ? 0:(vsync_us[(n-1)%32]-vsync_us[(n-2)%32])/1000u; }
 static void vd(void) { if (holds && (frozen || dead)) return;while (clk-last_vsync_us>=333000u) { last_vsync_us+=333000u;vsync_us[vsyncs%32]=last_vsync_us;vsyncs++;
-    if (in_flight && scene && raw_ok==3) { memcpy(capture_target,scene,scene_bytes);done_pointer+=scene_bytes; }
+    if (in_flight && scene && raw_ok>=3) { memcpy(capture_target,scene,scene_bytes);done_pointer+=scene_bytes; }
     in_flight=0; } }
 static volatile unsigned observing;static int lv=1,lv_paused,lv_dispsize=1,pauses,resumes;
 #define LV_PAUSED lv_paused
 static unsigned get_ms_clock(void) { return clk/1000u; }
 static int gui_calls;static void SetGUIRequestMode(int m) { (void)m;gui_calls++; }
 static void PauseLiveView(void) { lv_paused=1;pauses++; }
-static void ResumeLiveView(void) { lv_paused=0;resumes++;dead=0;last_vsync_us=clk; }
+static void resume_writes(void);
+static void ResumeLiveView(void) { lv_paused=0;resumes++;dead=0;last_vsync_us=clk;resume_writes(); }
 static void msleep(unsigned ms) {  clk+=ms*1000u;vd(); }
 static void show_text(const char *s) { (void)s; }
 #define FILE_ int
@@ -68,7 +72,7 @@ static void FIO_CloseFile(void *f) { (void)f; }
 static uint32_t reg[0x10000];
 static uint32_t shamem_read(uint32_t a) { return reg[(a&0x3FFFF)/4]; }
 /* simulated behaviour */
-enum { OK,NO_OUTPUT,STUCK,BUSY_LOCK,SWAPPED,WRONG_ORDER2,NARROW,LATCH,TAP3,KEY,KEYHOLD,KEYALL,NOBACK,NOHOLD };
+enum { OK,NO_OUTPUT,STUCK,BUSY_LOCK,SWAPPED,WRONG_ORDER2,NARROW,LATCH,TAP3,KEY,KEYSHORT,NOBACK,NOHOLD };
 static int behave;static unsigned locks,armed_vs,sim_phase;
 #define LIVECOMP_HWX_RES_H
 static unsigned hwx_hold(const uint32_t *ids,unsigned n,uint32_t *h)
@@ -84,16 +88,29 @@ static void EngDrvOut(uint32_t a,uint32_t v) {
         if (v && frozen) { frozen=0;last_vsync_us+=clk-hold_t; }
     }
     if (holds && a==0xC0F01000u && !(v&1u) && !dead) { dead=1;tg_ok=0;frozen=0; }
-    if (holds && a==0xC0F01000u && !(v&(behave==KEYALL ? 1u<<5:2u))) raw_ok=0;
-    if (holds && behave!=NOBACK && (reg[0x1000/4]&2u) && (reg[0x1000/4]&(1u<<5))) {
-        if (a==0xC0F08038u && v==0x800u) raw_ok|=1;
-        if (a==0xC0F37020u && v==0x77u) raw_ok|=2;
+    hwi_put(a,v);
+    /* The unit behind clock bit 1 needs: reset, a value written only for a moment, start. */
+    if (holds && a==0xC0F01000u && !(v&2u)) { raw_ok=0;off_t_=clk; }
+    if (holds && a==0xC0F01000u && (v&2u) && !raw_ok && behave==KEYSHORT && clk-off_t_<30u) raw_ok=4;     /* open, data kept */
+    if (holds && behave!=NOBACK && (reg[0x1000/4]&2u) && raw_ok<3) {
+        if (a==0xC0F08090u && v==0x80000000u) raw_ok=1;
+        if (a==0xC0F37020u && v==5u && raw_ok==1) raw_ok=2;
+        if (a==0xC0F08090u && v==1u && raw_ok==2) raw_ok=3;
     }
     if (holds && a==0xC0F06014u && (reg[0x1000/4]&1u)) tg_ok=1;
     if (holds && a==0xC0F07000u && v && dead && tg_ok) { dead=0;last_vsync_us=clk; }
     if (a==FRLV_RAW_TYPE_REG) { rawtype=v;return; }
     if (a==0xC0F08000u && v==1) armed_vs=vsyncs;
     reg[(a&0x3FFFF)/4]=v;
+}
+static void resume_writes(void)
+{
+    if (!holds) return;
+    for (unsigned i=0;i<700;i++) EngDrvOut(0xC0F03800u+4*(i%200),i+5);
+    EngDrvOut(0xC0F04a08u,3);EngDrvOut(0xC0F08090u,0x80000000u);EngDrvOut(0xC0F11000u,9);EngDrvOut(0xC0F37020u,5);
+    EngDrvOut(0xC0F37020u,0);EngDrvOut(0xC0F06010u,7);EngDrvOut(0xC0F08090u,1);
+    for (unsigned i=0;i<300;i++) EngDrvOut(0xC0F09000u+4*i,i);
+    if (behave==NOBACK) raw_ok=3;
 }
 static void RegisterEDmacCompleteCBR(int c,void (*f)(void *),void *x) { ch[c].cbr=f;ch[c].ctx=x; }
 static void UnregisterEDmacCompleteCBR(int c) { ch[c].cbr=0; }
@@ -117,7 +134,6 @@ static void StartEDmac(unsigned c,int m)
     if (behave==NO_OUTPUT || behave==STUCK || R(0xC0F082D0)!=0) return;
     /* Open only while the RAW unit has no settings. */
     if (behave>=KEY && raw_ok==3) return;
-    if (behave==KEYHOLD && !frozen) return;
     if (behave==NOHOLD) return;
     if (behave==LATCH && !sim_phase && vsyncs==armed_vs) return;      /* settings taken over at the vsync only */
     if (w==0x12 && (behave!=TAP3 || rawtype!=3)) return;
@@ -152,7 +168,7 @@ int main(void)
     assert(mmap((void *)(uintptr_t)LOW,SPAN,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,fd,0)==(void *)(uintptr_t)LOW);
     assert(mmap((void *)(uintptr_t)(LOW|ALIAS),SPAN,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,fd,0)!=MAP_FAILED);
     struct card_info card={"B"};
-    struct frlv_result r={9240,400,9240*400};                  /* short "full frame": same code */
+    struct frlv_result r={9240,400,9240*400,5};                  /* short "full frame": same code */
     uint8_t *cap=(uint8_t *)(uintptr_t)(LOW|ALIAS),*acc=(uint8_t *)(uintptr_t)(LOW+0x2000000u);
     static const int cases[]={OK,SWAPPED,WRONG_ORDER2,NARROW,NO_OUTPUT,STUCK,BUSY_LOCK};
     for (unsigned k=0;k<COUNT(cases);k++) {
@@ -196,29 +212,30 @@ int main(void)
         }
         printf("lab C case %d: %s (%d s)\n",cc[k],hwl_summary(),clk/1000000u);
     }
-    /* Lab H: reset, merge, registers back, capture in one frame; the two
-     * registers that matter are found; everything ends as it began. */
-    static const int ec[]={KEY,KEYHOLD,KEYALL,NOBACK,NOHOLD};
+    /* Lab I: reset, merge, the recorded writes, capture in one frame; the
+     * three writes that matter are found. */
+    static const int ec[]={KEY,KEYSHORT,NOBACK,NOHOLD};
     simbytes=r.bytes;scene_bytes=r.bytes;scene=malloc(r.bytes);
     { uint32_t s=1;for (unsigned i=0;i<r.bytes/2;i++) { s=s*1103515245u+12345u;((uint16_t *)(void *)scene)[i]=(uint16_t)(s>>13); } }
     for (unsigned k=0;k<COUNT(ec);k++) {
         reset(ec[k]);holds=1;clk=0;last_vsync_us=0;vsyncs=0;frozen=dead=0;tg_ok=1;raw_ok=3;memset(&hwl,0,sizeof(hwl));
         reg[0x7000/4]=1;reg[0x6004/4]=1;reg[0x6014/4]=0x7813;reg[0x7138/4]=0xc;reg[0x1000/4]=0x2405b6e7;reg[0x1004/4]=0x240536e7;
-        reg[0x8038/4]=0x800;reg[0x8020/4]=1;reg[0x37020/4]=0x77;reg[0x37000/4]=1;for (unsigned i=0;i<40;i++) reg[0x3800/4+i]=i+5;
-        static uint32_t before[0x10000];memcpy(before,reg,sizeof(reg));
-        assert(!hwl_phase(&card,8,0,&r,cap,acc));
-        for (unsigned i=0;i<0x10000;i++) if (reg[i]!=before[i] && i!=0x6000/4 && i*4u>=0x1000 && (i*4u<0x8000 || i*4u>=0x9000)) { printf("%x\n",i*4u);assert(0); }
+        reg[0x8090/4]=1;reg[0x8020/4]=1;
+        assert(!hwl_phase(&card,9,0,&r,cap,acc));
         if (getenv("SHOW")) { puts(strstr(hwl_text,"Reference"));fflush(stdout); }
-        if (ec[k]<NOBACK) assert(hwl.full_ran[0] && !hwl.full_bad[0] && hwl.lv_ok==30 && raw_ok==3 && strstr(hwl_text,"2 registers: 8038=800 37020=77\n"));
-        else assert(!hwl.full_ran[0]);
+        assert(reg[0x7000/4]==1 && reg[0x1000/4]==0x2405b6e7 && raw_ok>=3 && reg[0x8090/4]==1 && !hwi_lost && !hwi_on);
+        if (ec[k]==KEY) assert(hwl.full_ran[0] && !hwl.full_bad[0] && hwl.lv_ok==30 && strstr(hwl_text,"3 writes: 8090=80000000 37020=5 8090=1\n"));
+        else if (ec[k]==KEYSHORT) assert(hwl.full_ran[0] && !hwl.full_bad[0] && hwl.lv_ok==20);
+        else if (ec[k]==NOBACK) assert(!hwl.full_ran[0]);
+        else assert(hwl.full_bad[0] && !hwl.lv_ok);
         dead=1;tg_ok=0;hwl_finish(&card);assert(!dead && !locks);
         assert(hwl_n<sizeof(hwl_text)-1024);
-        printf("lab H case %d: %s, log %d bytes (%d s)\n",ec[k],hwl_summary(),hwl_n,clk/1000000u);
+        printf("lab I case %d: %s, log %d bytes (%d s)\n",ec[k],hwl_summary(),hwl_n,clk/1000000u);
         puts(strstr(hwl_text,"Reference"));
         holds=0;
     }
     free(scene);scene=NULL;
-    hwl_failed(&card,8,"test");assert(strstr(hwl_text,"Screen: test"));
+    hwl_failed(&card,9,"test");assert(strstr(hwl_text,"Screen: test"));
     puts("PASS: hardware-merge lab logic (two-pass maximum exact, failures contained)");
     return 0;
 }

@@ -165,17 +165,23 @@ static void FAST adtg_hook(uint32_t *regs,uint32_t *stack,uint32_t pc)
     if (lc_frr_adtg(regs[0],(const uint32_t *)regs[1],adtg_copy,COUNT(adtg_copy),&cfg,&stats))
         regs[1]=(uint32_t)adtg_copy;
 }
+#ifdef LC_HWX
+#include "hwx-rec.h"
+#else
+#define hwi_put(r,v) ((void)0)
+#define hwi_put_list(l) ((void)0)
+#endif
 static void FAST engio_hook(uint32_t *regs,uint32_t *stack,uint32_t pc)
 {
     (void)stack;(void)pc;
-    if (!active || !zoom5()) return;
-    lc_frr_engio((uint32_t *)regs[0],4096,&cfg,&stats);
+    if (active && zoom5()) lc_frr_engio((uint32_t *)regs[0],4096,&cfg,&stats);
+    hwi_put_list((const uint32_t *)regs[0]);
 }
 static void FAST drv_hook(uint32_t *regs,uint32_t *stack,uint32_t pc)
 {
     (void)stack;(void)pc;
-    if (!active || !zoom5()) return;
-    if (lc_frr_drv(regs[0],&regs[1],&cfg)) stats.drv_changes++;
+    if (active && zoom5() && lc_frr_drv(regs[0],&regs[1],&cfg)) stats.drv_changes++;
+    hwi_put(regs[0],regs[1]);
 }
 
 /* Called from the module CBR_VSYNC (before the core's raw_lv_vsync, which
