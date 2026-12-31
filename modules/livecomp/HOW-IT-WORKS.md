@@ -314,6 +314,18 @@ Only two 32 MB buffers exist (LCM9-13), so:
   result is read back from the card into the capture buffer and the dark sum
   subtracted there.
 
+- Short shutters in Live Bulb (LCM74): the CPU needs ~2 s per dark frame, so
+  below 4 s it had to skip frames (0.5 s: ~3 s per dark frame). With the
+  hardware merge on and 3 frames or more, the second way is used also with
+  Save unprocessed OFF: the light sum goes to a temporary LVTMnnnn.DNG during
+  the countdown, the image pipeline copies and sums the dark frames with the
+  same jobs as the light frames (before the next capture is armed), one shutter
+  per dark frame, and the CPU subtracts the sum once. A direct hardware
+  subtraction exists (HARDWARE-MERGE.md, mode 0x11014) but would pull clipped
+  pixels below white, once per dark frame. LVTM is deleted after the result is
+  saved. No room for it on the card: subtracted in place by the CPU. A failing
+  job: the CPU finishes that frame and goes on.
+
 The column correction (5b) then runs on the result (Live Bulb always; Live
 Composite only after a dark frame), because the switching pattern P need not
 cancel between the light and the dark frames. SET during the dark frames
@@ -427,7 +439,8 @@ failure is declared only after 3 s without it.
   The former by the merge (up to 0.14 s) and the readout (0.185 s), which
   must not overlap, plus time for the task to be scheduled. Olympus goes
   down to 1/2 s too.
-- Dark frames are subtracted by the CPU: about 3 s each with 0.5 s frames.
+- Dark frames take one shutter each, plus ~2 s to save and ~4 s to read back and
+  subtract at short shutters (LCM74).
 - Shutters run on the camera: 0.5, 2, 2.5, 3, 4, 5, 6, 10, 15 and 50 s.
 - Start-up is about 4 s longer than LCM61 (warm-up). It moved Canon's
   recurring abort onto a throwaway frame (camera: abort at VD 7, inside the

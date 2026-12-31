@@ -1500,3 +1500,11 @@ untested (INSTALL.txt lists the ones that have run). Nothing else in the session
 
 `test_livecomp_hwmerge.py` runs every case with Debug ON and OFF: same picture bit for bit, and with
 Debug OFF no LOG, no CSV and four hooks instead of five.
+
+## LCM74: hardware dark frames (Live Bulb)
+
+The dark frames of a Live Bulb are now
+summed by the image pipeline with the jobs already proven on the camera (copy, sum), and the light
+sum waits in a temporary LVTMnnnn.DNG: HOW-IT-WORKS.md 5c. No new pipeline mode. Simulated 0.5 s
+bulb of 20 frames: 11 s of dark frames instead of about a minute. The LOG line `Dark_want...` ends
+with `hw,tmp`: dark frames summed in hardware, LVTM used. No camera result yet.

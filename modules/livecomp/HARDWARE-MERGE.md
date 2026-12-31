@@ -470,7 +470,8 @@ Per frame, in the task, 40 ms after the vsync and before the next capture is arm
 - If the task comes too late for the idle part, it waits for the next frame and counts a missed
   one (`missed` in the LOG, `late` in the message): that is a cut of one frame.
 - Live Bulb: the sum may exceed the white level (15000) up to 16383, so noise cannot pull clipped
-  pixels below white. Dark frames are still subtracted by the CPU (~2 s each).
+  pixels below white. LCM74: dark frames are summed by the same jobs, the CPU subtracts the sum once
+  (HOW-IT-WORKS.md 5c).
 - LOG line `HW_merge_want_on_jobs_max_us_end_after_vsync_us_error_lost_slowed_unsafe`.
 - Simulation: `build_tools/test_livecomp_hwmerge.py`.
 - Camera (LCM72, 2026-12-31): Live Composite sessions with 0.5 s frames and Live Bulb sessions, saved

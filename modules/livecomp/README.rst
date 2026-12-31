@@ -46,7 +46,8 @@ and with Save unprocessed) and single-frame bulbs; composite dark frame
 (LCM61, 6 s); the LCM62/63 start-up delay against the recurring partial
 frame (confirmed). LCM64: ARM merge (1.5 s per frame), preview copy by EDMAC.
 LCM65/66: ARM Live Bulb add (2.0 s). LCM67/68: DNG 1.9 s, MLV 0.9 s.
-LCM72: hardware merge, sessions with 0.5 s frames. Host tests cover the register rewriting, a
+LCM72: hardware merge, sessions with 0.5 s frames. LCM74: hardware dark
+frames (simulator only so far). Host tests cover the register rewriting, a
 simulated session (incl. dark frames, the late timer latch, a simulated
 Canon abort), the merge/sum/subtract kernels, the column correction, the
 DNG and MLV writers, the key gating and the ARM structure layouts.

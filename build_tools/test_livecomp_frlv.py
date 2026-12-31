@@ -188,6 +188,7 @@ extern uint32_t raw_write_chan;
 typedef void (*patch_hook_function_cbr)(uint32_t *regs,uint32_t *stack,uint32_t pc);
 uint32_t sim_mem(uint32_t a);
 int is_movie_mode(void); unsigned get_ms_clock(void); unsigned get_us_clock(void);
+static unsigned lens_covered;   /* the dark frames have begun */
 void msleep(int ms); void sync_caches(void); void *fio_malloc(size_t n); void fio_free(void *p);
 int patch_hook_function(uintptr_t addr,uint32_t orig,patch_hook_function_cbr cb,const char *d);
 int unpatch_memory(uintptr_t addr); void set_lv_zoom(int z);
@@ -226,7 +227,7 @@ FILE *FIO_CreateFile(const char *p); int FIO_WriteFile(FILE *f,const void *b,int
 #define O_RDONLY 0
 FILE *FIO_OpenFile(const char *p,unsigned mode); int FIO_ReadFile(FILE *f,void *b,int n);
 void FIO_CloseFile(FILE *f); int FIO_GetFileSize(const char *p,uint32_t *s);
-int FIO_CreateDirectory(const char *p); int is_dir(const char *p);
+int FIO_CreateDirectory(const char *p); int is_dir(const char *p); int FIO_RemoveFile(const char *p);
 '''
 
 # Resource locks and EDMAC calls of the hardware merge (hw-merge.h).
@@ -316,6 +317,7 @@ static unsigned wake_at_us,woken,redrawn_after_wake,first_frame_draws,blank_line
 void bmp_printf(uint32_t font,int x,int y,const char *fmt,...){ (void)font;(void)x;
   { static char t[128];va_list ap;va_start(ap,fmt);vsnprintf(t,sizeof(t),fmt,ap);va_end(ap);   /* session line (y=20) */
     if (strstr(t,"COVER THE LENS")) { cover_seen++; if (skip_dark_press && press_ptr && cover_seen==3) (*press_ptr)++; }
+    if (strstr(t,"keep the lens covered")) lens_covered=1;
     if (strstr(t,"Ending the current frame")) ending_seen++;
     if (strstr(t,"Tactical delay... first frame in")) tactical_seen++;
     if (strstr(t,"BASE READY. Press SET to start")) { if (!base_seen++) base_ready_us=now_us; }
@@ -340,9 +342,11 @@ static int dng_created,cur_dng,cur_log;static char last_log[8192],last_log_path[
 static int dirs_created,dir_fail,dng_in_live,log_in_live;static char last_dir[64];
 static uint8_t *lvbr_data;static unsigned lvbr_n,lvbr_pos,lvbr_files,lvdk_files;static int cur_lvbr,lvbr_reads;
 #define LVBR_MAX 40000000u
-FILE *FIO_OpenFile(const char *p,unsigned mode){ (void)mode; if (!(strstr(p,"LVBR") || strstr(p,"LVCR")) || !lvbr_n) return 0; lvbr_pos=0;lvbr_reads++; return (FILE *)&file_token; }
+static unsigned tmp_files,tmp_removed,tmp_fail;   /* LCM74: LVTM, the light sum during hardware dark frames */
+int FIO_RemoveFile(const char *p){ if (!strstr(p,"/LVTM")) abort(); tmp_removed++;return 0; }
+FILE *FIO_OpenFile(const char *p,unsigned mode){ (void)mode; if (!(strstr(p,"LVBR") || strstr(p,"LVCR") || strstr(p,"LVTM")) || !lvbr_n) return 0; lvbr_pos=0;lvbr_reads++; return (FILE *)&file_token; }
 int FIO_ReadFile(FILE *f,void *b,int n){ (void)f; unsigned k=lvbr_n-lvbr_pos<(unsigned)n ? lvbr_n-lvbr_pos:(unsigned)n; memcpy(b,lvbr_data+lvbr_pos,k);lvbr_pos+=k;return (int)k; }
-FILE *FIO_CreateFile(const char *p){ cur_lvbr=strstr(p,"LVBR") || strstr(p,"LVCR"); if (cur_lvbr) { lvbr_n=0;lvbr_files++; if (!lvbr_data) lvbr_data=malloc(LVBR_MAX); } if (strstr(p,"LVDK") || strstr(p,"LVCK")) lvdk_files++; if (strstr(p,".DNG") && !strncmp(p,"B:/DCIM/LIVE/LVFR",17)) dng_in_live=1; if (strstr(p,".LOG") && !strncmp(p,"B:/DCIM/LIVE/",13)) log_in_live=1; if (strstr(p,".CSV")) csv_written=1; cur_log=!!strstr(p,".LOG"); if (cur_log) { log_files++;last_log_n=0;last_log[0]=0;snprintf(last_log_path,sizeof(last_log_path),"%s",p); } cur_dng=!!strstr(p,".DNG"); if (cur_dng) { dng_created=1;dng_files++;dng_pos=0;dng_sum=0; } cur_mlv=!!strstr(p,".MLV"); if (cur_mlv) { mlv_files++;mlv_bytes=0;mlv_writes=0;mlv_sum=0; } return (FILE *)&file_token; }
+FILE *FIO_CreateFile(const char *p){ cur_lvbr=strstr(p,"LVBR") || strstr(p,"LVCR") || strstr(p,"LVTM"); if (strstr(p,"LVTM")) tmp_files++; if (cur_lvbr) { lvbr_n=0;lvbr_files++; if (!lvbr_data) lvbr_data=malloc(LVBR_MAX); } if (strstr(p,"LVDK") || strstr(p,"LVCK")) lvdk_files++; if (strstr(p,".DNG") && !strncmp(p,"B:/DCIM/LIVE/LVFR",17)) dng_in_live=1; if (strstr(p,".LOG") && !strncmp(p,"B:/DCIM/LIVE/",13)) log_in_live=1; if (strstr(p,".CSV")) csv_written=1; cur_log=!!strstr(p,".LOG"); if (cur_log) { log_files++;last_log_n=0;last_log[0]=0;snprintf(last_log_path,sizeof(last_log_path),"%s",p); } cur_dng=!!strstr(p,".DNG"); if (cur_dng) { dng_created=1;dng_files++;dng_pos=0;dng_sum=0; } cur_mlv=!!strstr(p,".MLV"); if (cur_mlv) { mlv_files++;mlv_bytes=0;mlv_writes=0;mlv_sum=0; } return (FILE *)&file_token; }
 int FIO_WriteFile(FILE *f,const void *b,int n){ (void)f; if (cur_dng) { for (int i=0;i<n;i++,dng_pos++) if (dng_pos>=2048) dng_sum+=((const uint8_t *)b)[i]*(uint64_t)(((dng_pos-2048)^1)+1); dng_bytes+=n;dng_writes++; }
   if (cur_mlv) { if (mlv_bytes+n<=sizeof(mlv_head)) memcpy(mlv_head+mlv_bytes,b,n); for (int i=0;i<n;i++) if (mlv_bytes+i>=4096) mlv_sum+=((const uint8_t *)b)[i]*(uint64_t)(mlv_bytes+i-4096+1); mlv_bytes+=n;mlv_writes++; } if (cur_lvbr && lvbr_n+n<=LVBR_MAX) { memcpy(lvbr_data+lvbr_n,b,n);lvbr_n+=n; }
   if (cur_log && last_log_n+n<sizeof(last_log)) { memcpy(last_log+last_log_n,b,n);last_log_n+=n;last_log[last_log_n]=0; } return n; }
@@ -350,7 +354,7 @@ void FIO_CloseFile(FILE *f){ (void)f; }
 static unsigned dng_size_ok;
 int FIO_CreateDirectory(const char *p){ dirs_created++;snprintf(last_dir,sizeof(last_dir),"%s",p);return dir_fail ? -1:0; }
 int is_dir(const char *p){ return !dir_fail && !strcmp(p,"B:/DCIM/LIVE"); }
-int FIO_GetFileSize(const char *p,uint32_t *s){ if (strstr(p,".DNG") && dng_created) { *s=dng_size_ok; return 0; }
+int FIO_GetFileSize(const char *p,uint32_t *s){ if (tmp_fail && strstr(p,"LVTM")) return 1; if (strstr(p,".DNG") && dng_created) { *s=dng_size_ok; return 0; }
   if (strstr(p,".MLV") && mlv_files) { *s=mlv_bytes; return 0; } return 1; }
 /* Canon-like reconfiguration through the installed hooks. */
 static void canon_reconfigure(unsigned z)
@@ -435,7 +439,7 @@ static void reset(void)
     dng_bytes=0;dng_size_ok=0;locked=0;dng_created=0;mlv_files=mlv_bytes=mlv_writes=dng_writes=0;cur_mlv=0;
     dirs_created=dir_fail=dng_in_live=log_in_live=0;log_files=0;
     cover_seen=ending_seen=skip_dark_press=tactical_seen=0;exit_timer_b=0;cancel_at_us=0;dng_files=0;
-    lvbr_n=lvbr_files=lvdk_files=0;lvbr_reads=0;canon_abort_vd=0;canon_aborts=0;warm_slurps=0;
+    lens_covered=tmp_files=tmp_removed=tmp_fail=0;lvbr_n=lvbr_files=lvdk_files=0;lvbr_reads=0;canon_abort_vd=0;canon_aborts=0;warm_slurps=0;
     memset(press_us,0,sizeof(press_us));press_n=0;base_seen=info_seen=0;base_ready_us=0;info_text[0]=0;
     wake_at_us=woken=redrawn_after_wake=first_frame_draws=blank_lines=0;gui_offs=0;
 }
