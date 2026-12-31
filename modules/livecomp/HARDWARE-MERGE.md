@@ -352,7 +352,7 @@ Camera result (2026-12-31, `tests/livecomp/LCX8-camera`):
 - The screen was garbled during the run; Canon's own picture always is in this
   mode and the lab draws no preview over it.
 
-## 5e. LCX9: start in step with the vsync (test build, no camera result yet)
+## 5e. LCX9: start in step with the vsync
 
 Every in-Live-View job so far started its reads right after writing the
 registers, and LCX2 saw output only at vsyncs. Hypothesis: with the sensor
@@ -363,6 +363,30 @@ then starts the reads, with variants (enable late, no unit reset, CCDSEL
 slurp, which works in Live View, as the output, with all 64 values of its source
 selector 0xC0F37014, and looks for the sensor's own stream at DARK's output. A
 start that is exact is then used for a whole frame. Log `LVHWLAB3.LOG`.
+
+Camera result (2026-12-31, `tests/livecomp/LCX9-camera`):
+
+- **Live View paused: a whole frame (3506 rows) in one pass of 117.6 ms**, 0
+  wrong of 337,920 checked samples; max, a+b-2048 and a-b+2048 all exact.
+- **Live View running: no start sequence writes anything.** Arming one to three
+  vsyncs ahead changes nothing, so the settings are not merely taken over late.
+  Without inputs, or with one, nothing comes out either: DARK does not see the
+  sensor's stream.
+- The RAW slurp taps deliver only sensor-clocked streams (several show RAW data
+  around black, 0x0E, 0x10, 0x12, 0x1C, 0x23, 0x33), never our images.
+- The 3 fps x5 frame reads out at its END, roughly 185 ms after the vsync until
+  the next one (also LCX2). The idle window is the part before that.
+
+## 5f. LCX10: what opens the route? (test build, no camera result yet)
+
+LCM30-40 applied Live View's registers and locks while paused and nothing broke.
+Lab D looks at the transition itself: a 0.3 ms job (8 rows) runs over and over
+while Canon pauses, resumes and leaves x5, and the LOG shows the moment the
+result flips next to every change of the 204 known registers, the resource
+locks and the vsync count. Then the reverse of LCM34-38, never done one by one:
+each of the 189 registers, then the groups and the two timing enables, at its
+paused value for about 2 ms in the idle part of an x5 frame. If one opens the
+route, a whole frame is merged with it. Log `LVHWLAB4.LOG`.
 
 ## 6. Safety lessons
 

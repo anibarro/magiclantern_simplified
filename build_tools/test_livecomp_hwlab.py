@@ -42,7 +42,15 @@ static unsigned vsyncs,last_vsync_us;static void EngDrvOut(uint32_t a,uint32_t v
 #define FRLV_RAW_TYPE 0x10u
 static const uint32_t raw_write_chan=0x12;static uint32_t rawtype=0x10;
 static void vd(void) { while (clk-last_vsync_us>=333000u) { last_vsync_us+=333000u;vsyncs++; } }
-static void msleep(unsigned ms) { clk+=ms*1000u;vd(); }
+static volatile unsigned observing;static int lv=1,lv_paused,lv_dispsize=1,pauses,resumes;
+#define LV_PAUSED lv_paused
+static unsigned get_ms_clock(void) { return clk/1000u; }
+static void PauseLiveView(void) { lv_paused=1;pauses++; }
+static void ResumeLiveView(void) { lv_paused=0;resumes++; }
+static unsigned in_task;static void task_step(void);
+/* The probe task runs to its end at once; task_step() plays the camera. */
+static void task_create(const char *n,int p,int s,void (*f)(void *),int a) { (void)n;(void)s;(void)a;assert(p>0x1e);in_task=1;f(0);in_task=0; }
+static void msleep(unsigned ms) { if (in_task) task_step(); clk+=ms*1000u;vd(); }
 static void show_text(const char *s) { (void)s; }
 #define FILE_ int
 #define FILE void
@@ -51,10 +59,10 @@ static void *FIO_CreateFile(const char *n) { (void)n;files++;return &files; }
 static int FIO_WriteFile(void *f,const void *p,unsigned n) { (void)f;(void)p;written+=n;return (int)n; }
 static void FIO_CloseFile(void *f) { (void)f; }
 /* registers */
-static uint32_t reg[0x4000];
-static uint32_t shamem_read(uint32_t a) { return reg[(a&0xFFFF)/4]; }
+static uint32_t reg[0x10000];
+static uint32_t shamem_read(uint32_t a) { return reg[(a&0x3FFFF)/4]; }
 /* simulated behaviour */
-enum { OK,NO_OUTPUT,STUCK,BUSY_LOCK,SWAPPED,WRONG_ORDER2,NARROW,LATCH,TAP3 };
+enum { OK,NO_OUTPUT,STUCK,BUSY_LOCK,SWAPPED,WRONG_ORDER2,NARROW,LATCH,TAP3,GATE };
 static int behave;static unsigned locks,armed_vs,sim_phase;
 #define LIVECOMP_HWX_RES_H
 static unsigned hwx_hold(const uint32_t *ids,unsigned n,uint32_t *h)
@@ -67,7 +75,7 @@ static void EngDrvOut(uint32_t a,uint32_t v) {
     assert(locks);
     if (a==FRLV_RAW_TYPE_REG) { rawtype=v;return; }
     if (a==0xC0F08000u && v==1) armed_vs=vsyncs;
-    reg[(a&0xFFFF)/4]=v;
+    reg[(a&0x3FFFF)/4]=v;
 }
 static void RegisterEDmacCompleteCBR(int c,void (*f)(void *),void *x) { ch[c].cbr=f;ch[c].ctx=x; }
 static void UnregisterEDmacCompleteCBR(int c) { ch[c].cbr=0; }
@@ -89,6 +97,7 @@ static void StartEDmac(unsigned c,int m)
     assert(R(0xC0F08000)==1 && R(0xC0F08060)==1 && R(0xC0F08070)==1 && (R(0xC0F08120)==1)==(w==0x13));
     finish(40);finish(41);
     if (behave==NO_OUTPUT || behave==STUCK || R(0xC0F082D0)!=0) return;
+    if (behave==GATE && reg[(0xC0F38310u&0x3FFFF)/4]!=0x80000000u) return;     /* one register keeps it closed */
     if (behave==LATCH && !sim_phase && vsyncs==armed_vs) return;      /* settings taken over at the vsync only */
     if (w==0x12 && (behave!=TAP3 || rawtype!=3)) return;
     if (w==0x13 && behave==TAP3 && !sim_phase) return;
@@ -108,6 +117,11 @@ static void StartEDmac(unsigned c,int m)
     finish(w);
 }
 #include "hwx-lab.h"
+static void task_step(void)
+{
+    if (++in_task==3) { reg[(0xC0F38310u&0x3FFFF)/4]=0x80000000u; }        /* Canon opens the route */
+    if (in_task==6) hwd.stop=1;
+}
 static void reset(int b)
 {
     memset(ch,0,sizeof(ch));memset(reg,0,sizeof(reg));locks=0;behave=b;heap=LOW+0x5000000u;hwl.alloc=0;hwl_n=0;rawtype=0x10;sim_phase=0;
@@ -163,6 +177,27 @@ int main(void)
         }
         printf("lab C case %d: %s (%d s)\n",cc[k],hwl_summary(),clk/1000000u);
     }
+    /* Lab D: finds the register, sees the flip in the timeline. */
+    static const int dc[]={GATE,NO_OUTPUT};
+    for (unsigned k=0;k<COUNT(dc);k++) {
+        reset(dc[k]);clk=0;last_vsync_us=0;vsyncs=0;
+        for (unsigned i=0;i<HWD_REGS;i++) reg[(hwd_reg(i)&0x3FFFF)/4]=i<LC_PAUSE_ABC ? lc_pause_regs[i].paused+5:7;
+        uint32_t s=1;for (unsigned i=0;i<r.bytes/2;i++) { s=s*1103515245u+12345u;((uint16_t *)(void *)cap)[i]=(uint16_t)(s>>13); }
+        const uint32_t closed=reg[(0xC0F38310u&0x3FFFF)/4];
+        assert(hwl_begin(&card,4));
+        hwd_pause_resume(&card);assert(pauses==resumes && pauses==2*(int)(k+1) && !hwl.unsafe && !locks);
+        reg[(0xC0F38310u&0x3FFFF)/4]=closed;
+        assert(!hwl_phase(&card,4,0,&r,cap,acc));
+        for (unsigned i=0;i<HWD_REGS;i++) assert(reg[(hwd_reg(i)&0x3FFFF)/4]==(i<LC_PAUSE_ABC ? lc_pause_regs[i].paused+5:7));  /* all put back */
+        assert(hwl.full_ran[0]==(dc[k]==GATE) && !hwl.full_bad[0] && (hwl.lv_ok>0)==(dc[k]==GATE));
+        assert(hwd_start());hwd_stop(&card,"Leaving x5",0);
+        hwl_finish(&card);
+        if (dc[k]==GATE) assert(strstr(hwl_text," WORKS") && strstr(hwl_text,"f38310=80000000"));
+        assert(hwl_n<sizeof(hwl_text)-1024);
+        printf("lab D case %d: %s, log %d bytes\n",dc[k],hwl_summary(),hwl_n);
+        if (dc[k]==GATE) printf("%s",strstr(hwl_text,"Single registers"));
+    }
+    hwl_failed(&card,4,0,"test");assert(strstr(hwl_text,"Screen: test"));
     puts("PASS: hardware-merge lab logic (two-pass maximum exact, failures contained)");
     return 0;
 }
@@ -171,6 +206,6 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         p=Path(tmp);(p/'t.c').write_text(CODE)
         subprocess.run([os.environ.get('CC','cc'),'-std=gnu99','-O2','-Wall','-Wextra','-Wno-unused-function','-Wno-format',
-            '-I'+str(ROOT/'modules/livecomp'),'-I'+str(ROOT/'research/livecomp-hwx2'),str(p/'t.c'),'-o',str(p/'t')],check=True)
+            '-I'+str(ROOT/'modules/livecomp'),'-I'+str(ROOT/'research/livecomp-hwx2'),'-I'+str(ROOT/'research/livecomp-hwx'),str(p/'t.c'),'-o',str(p/'t')],check=True)
         subprocess.run([str(p/'t')],check=True)
 if __name__=='__main__': main()

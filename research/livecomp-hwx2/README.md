@@ -1,7 +1,8 @@
-# Hardware-merge lab (LCX8, LCX9)
+# Hardware-merge lab (LCX8 to LCX10)
 
 Test builds for the EOS M 2.0.2. LCX8 (labs A, B) has run on the camera: results in
-`tests/livecomp/LCX8-camera`. **LCX9 (lab C, at the end) has not.**
+`tests/livecomp/LCX8-camera`, LCX9 (lab C) in `LCX9-camera`. **LCX10 (lab D, at
+the end) has not.**
 Background: `modules/livecomp/HARDWARE-MERGE.md` (section 5d summarises this).
 
 ## What the old engine job really is
@@ -84,7 +85,7 @@ Clean `modules/livecomp/build` and `modules/build` when switching between this a
 
 ## Lab C (LCX9)
 
-LCX8 answered labs A and B (HARDWARE-MERGE.md 5d); the menu now runs lab C only,
+LCX8 answered labs A and B (HARDWARE-MERGE.md 5d); lab C took
 about one minute with Live View on and a few seconds paused. Files in
 `DCIM/LIVE`: `LVHWLAB3.LOG`, `.BNL` (Live View on), `.BNP` (paused).
 
@@ -95,3 +96,16 @@ after 5 ms / at the end, `done state aborts vsyncs`, then `dirty` (512-byte
 steps that changed, of 578) and `wrong` samples of 21,120. `EXACT` marks a
 start that works. BNL/BNP: for every test that wrote something, 8 bytes
 ("HWBC", test number) and the first two output rows.
+
+## Lab D (LCX10)
+
+The menu now runs lab D only (HARDWARE-MERGE.md 5f), under a minute. Everything
+is in `DCIM/LIVE/LVHWLAB4.LOG`, including the last screen line, whether Live View
+still runs at the end, and the reason if the lab could not start.
+
+- `== Pause 1 ==` etc.: runs of equal results, `from-to jobs rc done ok bytes
+  vsync` (us since the watch began; the action starts at ~100000 for a pause,
+  ~50000 for a resume, at once for leaving x5), then the changes:
+  `us id=value`, id `f.....` = register 0xC0F....., smaller = resource lock.
+- `Reg` / `Group` lines: registers at their paused value during one job. Single
+  registers are listed only if something was written; `WORKS` = correct output.

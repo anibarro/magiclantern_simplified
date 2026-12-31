@@ -1403,7 +1403,7 @@ unsigned livecomp_frlv_run(struct card_info *card,const struct lc_frlv_options *
     lc_wb_neutral_for(lens_info.wb_mode,lens_info.kelvin,lens_info.WBGain_R,lens_info.WBGain_G,lens_info.WBGain_B,r.neutral);
     void *alloc[2]={0};uint8_t *cap=NULL,*acc=NULL;
 #ifdef LC_HWX
-    unsigned lab_phase0=0;
+    unsigned lab_phase0=0,lab_begun=0;
 #endif
     unsigned hooked[5]={0},power=0,locked=0,old_lock=0,zoomed=0,dma_uncertain=0,gui_hidden=0;
     const char *msg="Checking the camera";
@@ -1461,6 +1461,18 @@ unsigned livecomp_frlv_run(struct card_info *card,const struct lc_frlv_options *
     memset(cap-FRLV_GUARD,0x5a,FRLV_GUARD);
     r.stage=2;write_log(&r,"allocated");
 
+#ifdef LC_HWX
+    if (o->hw_lab==4 && (lab_begun=hwl_begin(card,4))) {
+        /* First, at x1 and nothing hooked: watch Canon pause and resume. */
+        show_text("HW lab D: pause and resume");
+        hwd_pause_resume(card);observing=0;
+        if (hwl.unsafe) { dma_uncertain=1;r.error|=FE_DMA;msg="HW lab: DMA stuck, reboot";goto out; }
+        const unsigned w0=get_ms_clock();
+        while (!base_state_ok(cancel,card) && get_ms_clock()-w0<5000) msleep(50);
+        msleep(500);
+        if (!base_state_ok(cancel,card) || lv_dispsize!=1) { r.error|=FE_STATE;msg="Live View did not come back";goto out; }
+    }
+#endif
     /* 3: hooks (inert until active && x5). */
     powersave_prohibit();power=1;
     old_lock=icu_uilock&0xffffu;
@@ -1601,7 +1613,13 @@ restore:
     /* LCM60: Canon's drawing back only once at x1. Before, it came back
      * while still in x5 and Canon could draw its zoom/focus box for the
      * (up to one long frame) it took to leave x5. */
+#ifdef LC_HWX
+    const unsigned watch=o->hw_lab==4 && lab_phase0 && !dma_uncertain && hwd_start();
+#endif
     if (zoomed) leave_x5(&r,cancel);
+#ifdef LC_HWX
+    if (watch) { hwd_stop(card,"Leaving x5",0);dma_uncertain|=hwl.unsafe; }
+#endif
     if (gui_hidden) { canon_gui_enable_front_buffer(0);gui_hidden=0; }
     if (zoomed) { clrscr();redraw(); }
     if (zoomed && !(r.error&FE_RESTORE)) r.stage=MAX(r.stage,7u);
@@ -1618,10 +1636,13 @@ unhook:
 #ifdef LC_HWX
     /* Reference: the same jobs with Live View paused, back at x1. */
     if (lab_phase0 && !dma_uncertain && !r.unsafe && !(r.error&FE_RESTORE) && lv && !ml_shutdown_requested) {
+        if (o->hw_lab!=4) {
         PauseLiveView();msleep(200);
         if (LV_PAUSED) dma_uncertain=hwl_phase(card,o->hw_lab,1,&r,cap,acc);
         if (!dma_uncertain) ResumeLiveView();            /* stuck DMA: leave Live View off, reboot */
+        }
     }
+    if (lab_phase0) hwl_finish(card);
 #endif
 out:
     r.timer_fixes=timer_fixes;r.timer_seen_b=timer_seen_b;r.battery_end=battery_level_bars;
@@ -1761,6 +1782,7 @@ out:
     }
 #ifdef LC_HWX
     if (lab_phase0) msg=r.unsafe ? "HW lab: DMA stuck, reboot (LOG saved)":hwl_summary();
+    else if (o->hw_lab && card) hwl_failed(card,o->hw_lab,lab_begun,msg);
 #endif
     *status=msg;
     if (r.log[0]) write_log(&r,msg);

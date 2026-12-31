@@ -26,6 +26,7 @@
 #ifndef LIVECOMP_HWX_LAB_H
 #define LIVECOMP_HWX_LAB_H
 #include "hwx-res.h"
+#include "lv-pause-regs.h"
 #ifdef LC_HWX_NATIVE
 #include "native-max.h"
 #endif
@@ -128,9 +129,11 @@ static struct {
     unsigned full_us[2][2],full_bad[2],full_ran[2];
     const struct hwl_sync *sync;     /* lab C */
     const struct hwl_cfg *max_cfg;   /* lab C: the one-pass maximum */
+    unsigned gate_a,gate_b;          /* lab D: watch entries set to their paused value during a job */
+    unsigned gate_on;
     unsigned lv_ok,partial;          /* lab C: exact jobs / jobs with any output in Live View */
 } hwl;
-static char hwl_text[40000];static unsigned hwl_n;
+static char hwl_text[64000];static unsigned hwl_n;
 /* The core does not export vsnprintf to modules. */
 #define hwl_log(...) do { if (hwl_n+512<=sizeof(hwl_text)) { \
     const int n_=snprintf(hwl_text+hwl_n,512,__VA_ARGS__);if (n_>0) hwl_n+=MIN(n_,511); } } while (0)
@@ -172,6 +175,27 @@ static void hwl_fill(void)
     }
 }
 static unsigned hwl_clip(int v,unsigned limit) { return v<0 ? 0u:(unsigned)v>limit ? limit:(unsigned)v; }
+
+/* ---- Lab D: everything that is known to change when Live View pauses ----
+ * lv-pause-regs.h (189) plus the timing generator words of LCM38. */
+static const uint32_t hwd_tg[15]={
+    0xC0F06004u,0xC0F07000u,0xC0F06008u,0xC0F0600Cu,0xC0F06010u,0xC0F06014u,0xC0F06804u,0xC0F06824u,
+    0xC0F06828u,0xC0F0682Cu,0xC0F06830u,0xC0F07010u,0xC0F0704Cu,0xC0F07138u,0xC0F0714Cu};
+#define HWD_REGS (LC_PAUSE_ABC+15u)
+static uint32_t hwd_reg(unsigned i) { return i<LC_PAUSE_ABC ? lc_pause_regs[i].reg:hwd_tg[i-LC_PAUSE_ABC]; }
+static uint32_t hwd_was[HWD_REGS];
+/* Entries gate_a..gate_b-1 to the paused value, or back to Live View's. The
+ * two timing enables (0 when paused) are the only timing words ever written. */
+static void hwd_gate(unsigned on)
+{
+    if (on) for (unsigned i=hwl.gate_a;i<hwl.gate_b;i++) {
+        const uint32_t p=i<LC_PAUSE_ABC ? lc_pause_regs[i].paused:0;
+        hwd_was[i]=shamem_read(hwd_reg(i));
+        if (hwd_was[i]!=p) EngDrvOut(hwd_reg(i),p);
+    } else for (unsigned i=hwl.gate_b;i-->hwl.gate_a;) {
+        if (shamem_read(hwd_reg(i))!=hwd_was[i]) EngDrvOut(hwd_reg(i),hwd_was[i]);
+    }
+}
 
 /* ---- one UNPACK24/DSUNPACK -> DARK -> PACK16 job ---- */
 static volatile unsigned hwl_cb;
@@ -272,6 +296,7 @@ static unsigned hwl_job(const struct hwl_cfg *c,const void *a,const void *b,void
         t0=(unsigned)get_us_clock();
     }
     if (y->late) hwl_units(1);
+    if (hwl.gate_on) { hwd_gate(1);t0=(unsigned)get_us_clock(); }
     if (y->mask&1u) StartEDmac(HWL_RA,2);
     if (y->mask&2u) StartEDmac(HWL_RB,2);
     while (!(hwl_cb&1u)) {
@@ -280,6 +305,7 @@ static unsigned hwl_job(const struct hwl_cfg *c,const void *a,const void *b,void
         if (!r->g1 && el>5000u) r->g1=physical((void *)(uintptr_t)edmac_get_pointer(wr))-po;
         if (el>3000u) msleep(1);
     }
+    if (hwl.gate_on) hwd_gate(0);
     r->vds=vsyncs-v0;
     r->us=(unsigned)get_us_clock()-t0;r->done=hwl_cb;
     r->state=edmac_get_state(wr)|edmac_get_state(HWL_RA)<<4|edmac_get_state(HWL_RB)<<8;
@@ -536,6 +562,199 @@ static void hwc_run(struct card_info *card,const struct frlv_result *r,uint8_t *
         hwl.sync=NULL;hwl.max_cfg=NULL;hwl.one=-1;
     }
 }
+/* ---- Lab D (LCX10): what opens and closes the route? ----
+ * Paused the one-pass job works, with Live View on it does not, and applying
+ * Live View's registers or locks while paused does not break it (LCM34-40).
+ * D1: run a very short job over and over while Canon leaves x5, pauses and
+ *     resumes, and log the moment the result flips next to every change of
+ *     the known registers, resource locks and vsyncs.
+ * D2: the reverse of LCM34-38, in the idle part of an x5 frame (from the
+ *     vsync to ~185 ms later; the readout is at the END of the frame): each
+ *     register alone, then the groups, at its paused value for ~2 ms. */
+#define HWD_ROWS 8u
+#define HWD_JOB_US 1500u
+#define HWD_EVENTS 1500u
+#define HWD_RUNS 300u
+struct hwd_event { uint32_t us,id,val; };
+struct hwd_run { uint32_t us,us_end;uint16_t n;uint8_t rc,done,ok,vs;uint16_t got; };
+static struct {
+    struct hwd_event *ev;struct hwd_run *run;uint32_t *last,*lid,*lst;
+    unsigned nev,nrun,lost,t0,jobs;
+    volatile unsigned stop,running;
+} hwd;
+static const struct hwl_sync hwd_sync={.mask=3};
+/* One 8-row maximum. 1 = written completely and correct where checked. */
+static unsigned hwd_probe(struct hwl_run *r)
+{
+    memset(hwl.out,HWL_GUARD,HWD_ROWS*HWL_PITCH);
+    const struct hwl_sync *const keep=hwl.sync;
+    hwl.sync=&hwd_sync;hwl_job(&hwc_cfg[0],hwl.a,hwl.b,hwl.out,HWD_ROWS,HWD_JOB_US,r);hwl.sync=keep;
+    if (r->rc) return 0;
+    uint16_t v[8];unsigned bad=0;
+    lc_raw14_unpack((const uint16_t *)(void *)(hwl.out+(HWD_ROWS-1)*HWL_PITCH),v);
+    for (unsigned i=0;i<8;i++) { unsigned a,b;hwl_value(i,HWD_ROWS-1,&a,&b);bad+=v[i]!=hwc_expect(0,a,b); }
+    return !bad;
+}
+static void hwd_note(uint32_t us,uint32_t id,uint32_t val)
+{
+    if (hwd.nev<HWD_EVENTS) { hwd.ev[hwd.nev].us=us;hwd.ev[hwd.nev].id=id;hwd.ev[hwd.nev++].val=val; } else hwd.lost++;
+}
+static void hwd_scan(unsigned first)
+{
+    const uint32_t us=(unsigned)get_us_clock()-hwd.t0;
+    for (unsigned i=0;i<HWD_REGS;i++) {
+        const uint32_t v=shamem_read(hwd_reg(i));
+        if (!first && v!=hwd.last[i]) hwd_note(us,hwd_reg(i),v);
+        hwd.last[i]=v;
+    }
+    static uint32_t ids[256],st[256];
+    const unsigned n=hwx_resource_list(ids,st,256);
+    for (unsigned i=0;i<n;i++) {
+        if (!first && hwd.lid[i]==ids[i] && (hwd.lst[i]==1)!=(st[i]==1)) hwd_note(us,ids[i],st[i]);
+        hwd.lid[i]=ids[i];hwd.lst[i]=st[i];
+    }
+}
+static void hwd_task(void *unused)
+{
+    (void)unused;
+    while (!hwd.stop && !hwl.unsafe && !ml_shutdown_requested) {
+        struct hwl_run r;
+        const uint32_t us=(unsigned)get_us_clock()-hwd.t0;
+        const unsigned ok=hwd_probe(&r);
+        const uint32_t end=(unsigned)get_us_clock()-hwd.t0;
+        struct hwd_run *q=hwd.nrun ? &hwd.run[hwd.nrun-1]:NULL;
+        if (q && q->rc==r.rc && q->done==r.done && q->ok==ok && q->vs==(uint8_t)vsyncs) { q->n++;q->us_end=end; }
+        else if (hwd.nrun<HWD_RUNS) {
+            q=&hwd.run[hwd.nrun++];q->us=us;q->us_end=end;q->n=1;q->rc=(uint8_t)r.rc;q->done=(uint8_t)r.done;
+            q->ok=(uint8_t)ok;q->vs=(uint8_t)vsyncs;q->got=(uint16_t)MIN(r.got,65535u);
+        } else hwd.lost++;
+        hwd.jobs++;
+        hwd_scan(0);
+        if (hwd.jobs%8==0) msleep(1);            /* let everybody else run */
+    }
+    hwd.running=0;
+}
+/* Follow what the caller does between start and stop. */
+static unsigned hwd_start(void)
+{
+    if (!hwl.alloc || hwl.unsafe || hwd.running) return 0;
+    if (!hwd.ev) {
+        hwd.ev=fio_malloc(HWD_EVENTS*sizeof(*hwd.ev));hwd.run=fio_malloc(HWD_RUNS*sizeof(*hwd.run));
+        hwd.last=fio_malloc((HWD_REGS+512u)*sizeof(uint32_t));
+        if (!hwd.ev || !hwd.run || !hwd.last) return 0;
+        hwd.lid=hwd.last+HWD_REGS;hwd.lst=hwd.lid+256;
+    }
+    hwd.nev=hwd.nrun=hwd.lost=hwd.jobs=0;hwd.stop=0;hwd.running=1;hwd.t0=(unsigned)get_us_clock();
+    observing=1;
+    hwd_scan(1);
+    task_create("hwdprobe",0x1f,0x2000,hwd_task,0);              /* below our own task (0x1e) */
+    return 1;
+}
+static void hwd_stop(struct card_info *card,const char *what,unsigned action_us)
+{
+    if (!hwd.ev) return;
+    hwd.stop=1;
+    for (unsigned i=0;i<200 && hwd.running;i++) msleep(10);
+    if (hwd.running) { hwl.unsafe=1;hwl_log("%s: probe task did not end\n",what);hwl_flush(card);return; }
+    hwl_log("\n== %s: %d jobs, call returned after %d us, lost %d ==\nus-us jobs rc done ok bytes vsync:\n",what,hwd.jobs,action_us,hwd.lost);
+    for (unsigned i=0;i<hwd.nrun;i++) {
+        const struct hwd_run *q=&hwd.run[i];
+        hwl_log("%d-%d %d %x %x %d %d %d\n",q->us,q->us_end,q->n,q->rc,q->done,q->ok,q->got,q->vs);
+    }
+    hwl_log("Changes (us id=value; id below 1000000: resource lock):");
+    for (unsigned i=0;i<hwd.nev;i++) {
+        if (!i || hwd.ev[i].us!=hwd.ev[i-1].us) hwl_log("\n%d",hwd.ev[i].us);
+        hwl_log(" %x=%x",hwd.ev[i].id>=0xC0F00000u ? hwd.ev[i].id&0xFFFFFFu:hwd.ev[i].id,hwd.ev[i].val);
+    }
+    hwl_log("\n");hwl_flush(card);
+}
+/* D2. Entries a..b-1 at their paused values during one job. */
+static unsigned hwd_try(unsigned a,unsigned b,const char *name)
+{
+    struct hwl_run r;unsigned diff=0;
+    for (unsigned i=a;i<b;i++) diff+=shamem_read(hwd_reg(i))!=(i<LC_PAUSE_ABC ? lc_pause_regs[i].paused:0u);
+    if (!diff) return 0;                                 /* already at the paused value */
+    const unsigned since=(unsigned)get_us_clock()-last_vsync_us;
+    if (since<4000u || since>140000u) hwl_wait_vd(1,4);
+    hwl.gate_a=a;hwl.gate_b=b;hwl.gate_on=1;
+    const unsigned ok=hwd_probe(&r);
+    hwl.gate_on=0;
+    if (name || r.got || ok) hwl_log("%s %x..%x (%d differ): rc %x done %x bytes %d%s\n",name ? name:"Reg",hwd_reg(a)&0xFFFFFFu,hwd_reg(b-1)&0xFFFFFFu,
+        diff,r.rc,r.done,r.got,ok ? " WORKS":"");
+    return ok;
+}
+static void hwd_reverse(struct card_info *card,const struct frlv_result *r,uint8_t *cap,uint8_t *acc)
+{
+    unsigned tried=0,hits=0,best=~0u;
+    show_text("HW lab D: registers");
+    for (unsigned i=0;i<LC_PAUSE_ABC && !hwl.unsafe && !ml_shutdown_requested;i++) {
+        if (i==LC_PAUSE_AB) { hwl_log("Flags done, %d hits. Clock words next\n",hits);hwl_flush(card); }
+        tried++;
+        if (hwd_try(i,i+1,NULL)) { hits++;if (best==~0u) best=i; }
+    }
+    hwl_log("Single registers: %d tried, %d work\n",tried,hits);hwl_flush(card);
+    unsigned a=best,b=best+1;
+    static const struct { unsigned a,b;const char *n; } g[]={
+        {0,LC_PAUSE_A,"Group routing"},{LC_PAUSE_A,LC_PAUSE_AB,"Group flags"},{0,LC_PAUSE_AB,"Routing+flags"},
+        {LC_PAUSE_AB,LC_PAUSE_ABC,"Group clocks"},{0,LC_PAUSE_ABC,"All 189"},
+        {LC_PAUSE_ABC,LC_PAUSE_ABC+1,"Timing enable 6004"},{LC_PAUSE_ABC+1,LC_PAUSE_ABC+2,"Timing enable 7000"},
+        {LC_PAUSE_ABC,LC_PAUSE_ABC+2,"Both timing enables"},{0,LC_PAUSE_ABC+2,"All 189 + timing enables"}};
+    for (unsigned i=0;i<COUNT(g) && !hwl.unsafe && !ml_shutdown_requested;i++) {
+        show_text(g[i].n);
+        const unsigned v=vsyncs;
+        if (hwd_try(g[i].a,g[i].b,g[i].n) && best==~0u) { best=i;a=g[i].a;b=g[i].b; }
+        const unsigned t0=get_ms_clock();
+        while (vsyncs-v<2 && get_ms_clock()-t0<1500) msleep(10);
+        hwl_log("  Live View afterwards: %d vsyncs in %d ms\n",vsyncs-v,get_ms_clock()-t0);hwl_flush(card);
+        if (vsyncs==v) { hwl_log("Live View stopped: group tests ended\n");return; }
+    }
+    if (best==~0u || hwl.unsafe) return;
+    /* Something opened the route: a whole frame with it, from the vsync. */
+    static const struct hwl_sync start={.vds=1,.delay_ms=4,.mask=3};
+    hwl.gate_a=a;hwl.gate_b=b;hwl.gate_on=1;hwl.sync=&start;hwl.one=0;hwl.max_cfg=&hwc_cfg[0];
+    hwl_full(r,cap,acc);
+    hwl.gate_on=0;hwl.sync=NULL;hwl.max_cfg=NULL;hwl.one=-1;hwl.lv_ok=hits+1;
+}
+/* Pause and resume twice, watched. Live View runs again at the end. */
+static void hwd_pause_resume(struct card_info *card)
+{
+    for (unsigned k=0;k<2 && !hwl.unsafe && !ml_shutdown_requested;k++) {
+        unsigned t0;
+        if (!hwd_start()) return;
+        msleep(100);t0=(unsigned)get_us_clock();
+        PauseLiveView();
+        t0=(unsigned)get_us_clock()-t0;msleep(150);
+        hwd_stop(card,k ? "Pause 2":"Pause 1",t0);
+        const unsigned paused=LV_PAUSED;
+        if (!paused) hwl_log("Live View did not pause\n");
+        if (hwl.unsafe) return;                          /* stuck DMA: leave it off */
+        const unsigned w=hwd_start();
+        if (w) msleep(50);
+        t0=(unsigned)get_us_clock();
+        ResumeLiveView();
+        t0=(unsigned)get_us_clock()-t0;msleep(800);
+        if (w) hwd_stop(card,k ? "Resume 2":"Resume 1",t0);
+    }
+}
+static const char *hwl_summary(void);
+/* Last lines of the LOG: what the screen says and whether Live View runs. */
+static void hwl_finish(struct card_info *card)
+{
+    observing=1;
+    const unsigned v=vsyncs,t0=get_ms_clock();
+    msleep(1000);
+    hwl_log("\nAt the end: lv %d paused %d zoom %d, %d vsyncs in %d ms, unsafe %d\nScreen: %s\n",lv,LV_PAUSED,lv_dispsize,
+        vsyncs-v,get_ms_clock()-t0,hwl.unsafe,hwl_summary());
+    observing=0;
+    hwl_flush(card);
+}
+/* The session ended before the lab could start: say why in the LOG. */
+static void hwl_failed(struct card_info *card,unsigned lab,unsigned begun,const char *msg)
+{
+    hwl.ready=lab;if (!begun) hwl_n=0;
+    hwl_log(LIVECOMP_BUILD_ID "\nThe lab did not reach x5.\nScreen: %s\n",msg ? msg:"-");
+    hwl_flush(card);
+}
 #ifdef LC_HWX_NATIVE
 /* B: Canon's max job (native-max.c), 64 rows, then a whole frame. */
 static void hwl_native(struct card_info *card,const struct frlv_result *r,uint8_t *cap,uint8_t *acc)
@@ -600,21 +819,25 @@ static void hwl_native(struct card_info *card,const struct frlv_result *r,uint8_
     if (!hwl.unsafe && lc_native_engine_close()) hwl.unsafe=1;
 }
 #endif
-/* lab: 1 = A, 2 = B, 3 = C. phase 0: x5 full-res Live View running at 3 fps;
+/* Buffers, test images and an empty LOG. 0 = no memory. */
+static unsigned hwl_begin(struct card_info *card,unsigned lab)
+{
+    uint8_t *keep=hwl.alloc;                         /* never freed: a stuck DMA may own it */
+    memset(&hwl,0,sizeof(hwl));hwl.alloc=keep;hwl.ready=lab;hwl_n=0;
+    hwl_log(LIVECOMP_BUILD_ID "\nHardware-merge lab %s\n",lab==4 ? "D: what opens the route":lab==3 ? "C: start in step with the vsync":lab==2 ? "B: max job on other channels":"A: DARK subtract route");
+    if (!hwl.alloc) hwl.alloc=fio_malloc(3*(HWL_PLANE+128)+64);
+    if (!hwl.alloc) { hwl_log("No memory\n");hwl_flush(card);return 0; }
+    uint8_t *p=hwl_uncached((void *)(((uintptr_t)hwl.alloc+63)&~(uintptr_t)63));
+    hwl.a=p;hwl.b=p+((HWL_PLANE+127)&~63u);hwl.out=hwl.b+((HWL_PLANE+127)&~63u);
+    hwl_fill();
+    sync_caches();
+    return 1;
+}
+/* lab: 1 = A, 2 = B, 3 = C, 4 = D. phase 0: x5 full-res Live View running at 3 fps;
  * phase 1: Live View paused by the caller. Returns 1 if DMA is uncertain. */
 static unsigned hwl_phase(struct card_info *card,unsigned lab,unsigned phase,const struct frlv_result *r,uint8_t *cap,uint8_t *acc)
 {
-    if (!phase) {
-        uint8_t *keep=hwl.alloc;                         /* never freed: a stuck DMA may own it */
-        memset(&hwl,0,sizeof(hwl));hwl.alloc=keep;hwl.ready=lab;hwl_n=0;
-        hwl_log(LIVECOMP_BUILD_ID "\nHardware-merge lab %s\n",lab==3 ? "C: start in step with the vsync":lab==2 ? "B: max job on other channels":"A: DARK subtract route");
-        if (!hwl.alloc) hwl.alloc=fio_malloc(3*(HWL_PLANE+128)+64);
-        if (!hwl.alloc) { hwl_log("No memory\n");hwl_flush(card);return 0; }
-        uint8_t *p=hwl_uncached((void *)(((uintptr_t)hwl.alloc+63)&~(uintptr_t)63));
-        hwl.a=p;hwl.b=p+((HWL_PLANE+127)&~63u);hwl.out=hwl.b+((HWL_PLANE+127)&~63u);
-        hwl_fill();
-        sync_caches();
-    }
+    if (!phase && lab!=4 && !hwl_begin(card,lab)) return 0;      /* lab D began before x5 */
     if (!hwl.alloc || hwl.unsafe) return hwl.unsafe;
     hwl.phase=phase;
     hwl_log("\n== %s ==\nShadow (nonzero) before:",phase ? "Live View paused":"Live View running, x5 full-res, 3 fps");
@@ -635,7 +858,8 @@ static unsigned hwl_phase(struct card_info *card,unsigned lab,unsigned phase,con
         if (e[0]==1 || e[1]==1 || e[2]==1 || e[3]==1) hwl_log("Refused: units in use %x %x %x %x\n",e[0],e[1],e[2],e[3]);
         else {
             for (unsigned i=0;i<G_N;i++) hwl_saved[i]=shamem_read(hwl_reg[i]);
-            if (lab==3) hwc_run(card,r,cap,acc);
+            if (lab==4) { hwl.rf=hwl.wf=F2;hwd_reverse(card,r,cap,acc); }
+            else if (lab==3) hwc_run(card,r,cap,acc);
             else { hwl_sweep(card);hwl_full(r,cap,acc); }
             uint32_t lock;                               /* units powered while restoring */
             if (!hwl.unsafe && !hwl_lock(&lock)) {
@@ -652,6 +876,11 @@ static const char *hwl_summary(void)
 {
     static char s[96];
     const unsigned t0=(hwl.full_us[0][0]+hwl.full_us[0][1])/1000u,t1=(hwl.full_us[1][0]+hwl.full_us[1][1])/1000u;
+    if (hwl.ready==4) {
+        snprintf(s,sizeof(s),"HW lab D: %s, frame %s %d ms",hwl.unsafe ? "DMA stuck, reboot":hwl.lv_ok ? "ROUTE OPEN in LV":"done, log saved",
+            !hwl.full_ran[0] ? "-":hwl.full_bad[0] ? "WRONG":"OK",t0);
+        return s;
+    }
     if (hwl.ready==3) {
         snprintf(s,sizeof(s),"HW lab C: LV exact %d, partial %d, frame %s %d ms; paused %s %d ms",hwl.lv_ok,hwl.partial-MIN(hwl.lv_ok,hwl.partial),
             !hwl.full_ran[0] ? "-":hwl.full_bad[0] ? "WRONG":"OK",t0,!hwl.full_ran[1] ? "-":hwl.full_bad[1] ? "WRONG":"OK",t1);
