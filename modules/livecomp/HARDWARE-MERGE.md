@@ -434,6 +434,26 @@ What opens the route and lets Live View go on is used for a whole frame with a
 capture before and after. At the end Live View is restarted by the replay, then
 pause/resume, then Canon's info screen, each logged. Log `LVHWLAB6.LOG`.
 
+## 5i. LCX13 to LCX18: merging in Live View, and what closes the route
+
+Details per run: `tests/livecomp/LCX13-camera` to `LCX17-camera`.
+
+- LCX13/14: bit 1 of 0xC0F01000 off for 300 us, then on, opens the route while the frame
+  timing runs on. Whole frames merged exactly in 120 ms. But the RAW path loses its registers.
+- LCX15/16: Canon stops and starts 12 units at every vsync. That does not open the route, and a
+  restart inside a frame stalls after about 8 KB, because tables on read channels 8 and 9 are
+  armed once per frame only.
+- LCX17: the route is closed by the zeros in `0xC0F37000` and `0xC0F37008`, by nothing else.
+  Writing them inside a normal frame and restoring 0 leaves that frame intact.
+- LCX18 (lab L, no camera result yet) searches the values of these two registers that open the
+  route, uses them in a normal frame (plan A), else restarts exactly as Canon does with all
+  tables (plan B), then merges 100 frames in a row. If that works, the same run records a real
+  composite of 40 frames of 1 s with the hardware merge (`hwm_frame` in `fullres-lv.c`,
+  `LC_HWX` builds only). The merge sits in the idle part of the frame, before the next capture
+  is armed, so no exposure is interrupted or skipped.
+- `edmac_memcpy` uses write channel 0x13 too and is locked for the preview during a composite:
+  the merge releases that lock for the job.
+
 ## 6. Safety lessons
 
 - Never reprogram a DMA channel that Live View owns (channel 5): the damage

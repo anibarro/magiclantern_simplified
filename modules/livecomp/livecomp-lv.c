@@ -140,11 +140,11 @@ static void run(void *unused)
         (unsigned)base_first,(show_battery ? LC_INFO_BATTERY:0u)|(show_temp ? LC_INFO_TEMP:0u)|
         (show_time ? LC_INFO_TIME:0u)|(show_frames ? LC_INFO_FRAMES:0u),(unsigned)battery_stop
 #ifdef LC_HWX
-        ,hw_lab ? 11u:0u   /* labs 1 to 10 (LCX8 to LCX16) are answered */
+        ,hw_lab ? 12u:0u   /* labs 1 to 11 (LCX8 to LCX17) are answered */
 #endif
         };
 #ifdef LC_HWX
-    if (hw_lab) o.preview_only=o.dark_frame=o.save_orig=o.base_first=0;
+    if (hw_lab) { o.preview_only=o.dark_frame=o.save_orig=o.base_first=0;o.debug=1;o.mode=LC_MODE_COMPOSITE;o.format=LC_FORMAT_DNG; }
 #endif
     /* Global Draw would draw over the LCD composite: off for the session,
      * then back to the user's setting. */
@@ -301,9 +301,9 @@ static struct menu_entry lv_children[]={
      .help="While running: Live Composite frame count on the status line."},
 #ifdef LC_HWX
     {.name="HW merge lab",.priv=&hw_lab,.max=1,
-     .choices=CHOICES("OFF","K: gates and tables"),
-     .help="Research: SET runs the hardware-merge tests instead of a session (~1 min).",
-     .help2="Log: DCIM/LIVE/LVHWLA11. If it says reboot: take the battery out."},
+     .choices=CHOICES("OFF","L: test + composite"),
+     .help="Research: SET runs the hardware-merge tests instead of a session (~4 min).",
+     .help2="Log: DCIM/LIVE/LVHWLA12. If it says reboot: take the battery out."},
 #endif
     {.name="Debug",.priv=&debug,.max=1,
      .help="ON: write diagnostic LOG/CSV files next to the DNG (DCIM/LIVE).",

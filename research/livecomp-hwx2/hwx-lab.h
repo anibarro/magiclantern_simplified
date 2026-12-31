@@ -707,18 +707,20 @@ static void hwe_frame(const char *what,const struct frlv_result *r,uint8_t *cap)
     for (unsigned k=0;k<6;k++) hwl_log(" %d",hwe_row_mean(u+(r->height-1)*k/5*HWL_PITCH));
     hwl_log("\n");
 }
-/* ---- Lab K (LCX17): which write closes the route, what does a restart need? ----
- * LCX16: Canon's stop list does not open the route, the clock reset does, and
- * configuration + start close it again. A restart inside the frame gives 8 KB
- * and stalls, with or without the reset.
- *  1. Three ordinary frames with every EDMAC setup and start (LVHWREC.TXT).
- *  2. After a reset, how many of Canon's writes can follow before the route
- *     closes? Halving finds the write, it is left out, and again.
- *  3. The registers found, switched off alone in a normal frame: open? is the
- *     frame still good?
- *  4. Which of the twelve units can be restarted inside a frame?
- *  5. Restart with the finished read channels armed again (tables).
- *  6. What works: whole cycles, checked, then 20 and 100 consecutive. */
+/* ---- Lab L (LCX18): everything that is left, in one run ----
+ * LCX17: after a clock reset the route stays open with all settings and all
+ * units running until Canon's zeros reach 0xC0F37000 and 0xC0F37008; both
+ * must keep their reset value, and then no sensor data arrives: they switch
+ * between the two. Writing them in a normal frame and 0 afterwards left the
+ * frame good. Their reset value cannot be seen in the shadow.
+ *  1. After a reset, which values of each register keep the route open?
+ *  2. Pairs of those in a normal frame, without any reset. (Plan A)
+ *  3. If none works: with the eleven units stopped that can be restarted.
+ *  4. If none works: reset, settings, and Canon's restart written exactly as
+ *     recorded, with the two tables of read channel 9 and the one of 8 (plan B;
+ *     LCX17 with only the last table: 3.8 MB of the frame instead of 8 KB).
+ *  5. What works: 4 checked cycles, 100 consecutive frames, and then
+ *     fullres-lv.c goes on with a real composite at 1 s with this merge. */
 #define HWJ_STOP 0x80000000u         /* as "mask": Canon's stop list instead of a clock reset */
 static const uint32_t hwj_stop[][2]={
     {0x37450,0x80000000u},{0x8D68,0x80000000u},{0x8D5C,0},{0x8130,0x80000000u},{0x37A60,0x80000000u},{0x37B7C,0x80000000u},
@@ -734,7 +736,7 @@ static const uint32_t hwj_start[][2]={
 static struct hwi_w *hwi_list,*hwi_try;
 #define HWK_OFF 64u
 static struct hwi_w hwk_off[HWK_OFF];static unsigned hwk_off_n;    /* what HWJ_STOP writes */
-#define HWK_DMA 0xFFFF0000u          /* pseudo register in a list: arm this read channel again */
+#define HWK_DMA 0xFFFF0000u          /* pseudo register in a list: a recorded EDMAC setup, by number */
 static unsigned hwh_n;
 static uint32_t hwh_mask;            /* clock bits of 0xC0F01000 that are switched, or HWJ_STOP */
 static unsigned hwi_pace;            /* longest pause kept between two writes, us */
@@ -744,16 +746,26 @@ static unsigned hwh_ours(uint32_t reg)
     for (unsigned i=0;i<G_N;i++) if (hwl_reg[i]==reg) return 1;
     return reg==PACK16_ENB || reg==DARK_ENB || reg==DSUNPACK_ENB || reg==UNPACK24_ENB || reg==0xC0F06000u;
 }
-static unsigned hwk_read(unsigned c) { return (c>=8 && c<16) || (c>=24 && c<32) || c>=40; }
-static unsigned hwk_rearmed,hwk_busy;
-/* Only a channel Canon started in this frame, that has finished. */
-static void hwk_rearm(unsigned c)
+static unsigned hwk_rearmed,hwk_busy,hwk_aborted;
+/* A recorded setup of channel 8, 9 or 17 again, or (0x100+channel) only the
+ * start of 1 or 2. Canon's own one may still wait: a short wait, then abort. */
+static void hwk_rearm(unsigned i)
 {
-    if (c>=48u || !hwk_read(c) || !hwk_dma[c].set || !hwk_dma[c].started || c==HWL_RA || c==HWL_RB) return;
+    const unsigned only=i&0x100u;
+    if (!only && i>=HWM_SETS) return;
+    const unsigned c=only ? i&0xFFu:hwm_set[i].ch;
+    if (only ? c!=1u && c!=2u:c!=8u && c!=9u && c!=17u) return;
+    unsigned t0=(unsigned)get_us_clock();
+    while (edmac_get_state(c) && (unsigned)get_us_clock()-t0<300u) continue;
+    if (edmac_get_state(c)) {
+        AbortEDmac(c);hwk_aborted++;t0=(unsigned)get_us_clock();
+        while (edmac_get_state(c) && (unsigned)get_us_clock()-t0<1000u) continue;
+    }
     if (edmac_get_state(c)) { hwk_busy++;return; }
-    struct edmac_info info=hwk_dma[c].info;
-    SetEDmac(c,(void *)(uintptr_t)hwk_dma[c].addr,&info,(int)hwk_dma[c].flags);
-    StartEDmac(c,(int)hwk_dma[c].mode);
+    if (only) { StartEDmac(c,0);hwk_rearmed++;return; }
+    struct edmac_info info=hwm_set[i].info;
+    SetEDmac(c,(void *)(uintptr_t)hwm_set[i].addr,&info,(int)hwm_set[i].flags);
+    StartEDmac(c,(int)hwm_set[i].mode);
     hwk_rearmed++;
 }
 /* In order, then the latch. */
@@ -764,7 +776,7 @@ static void hwi_replay(const struct hwi_w *l,unsigned n)
             const unsigned gap=MIN(l[i].t-l[i-1].t,hwi_pace),t0=(unsigned)get_us_clock();
             if (gap>10u) while ((unsigned)get_us_clock()-t0<gap) continue;
         }
-        if (l[i].reg>=HWK_DMA) hwk_rearm(l[i].reg&0xFFu);else EngDrvOut(l[i].reg,l[i].val);
+        if (l[i].reg>=HWK_DMA) hwk_rearm(l[i].reg&0x1FFu);else EngDrvOut(l[i].reg,l[i].val);
     }
     if (hwh_mask!=HWJ_STOP) EngDrvOut(0xC0F06000u,1);
 }
@@ -835,7 +847,7 @@ static unsigned hwh_merge(struct card_info *card,const struct frlv_result *r,uin
     uint8_t *ucap=hwl_uncached(cap),*uacc=hwl_uncached(acc),*save=check ? fio_malloc(3*HWL_BBYTES):NULL;
     unsigned good=0,exact=0,worst=0,late=0,first=0,last=0,lo=~0u,hi=0;
     if (check && !save) { hwl_log("No memory\n");return 0; }
-    show_text(check ? "HW lab K: whole cycle, checked":"HW lab K: every frame");
+    show_text(check ? "HW lab L: whole cycle, checked":"HW lab L: every frame");
     hwl_log("\n%s, %d writes, timing running:\n",check ? "Whole cycle, checked":"Consecutive frames",n);
     hwl_flush(card);
     if (hwh_cycle(r,cap,hwh_mask,list,n,1)<2) { hwl_log("No good frame to start with\n");if (save) fio_free(save);return 0; }
@@ -935,178 +947,217 @@ static unsigned hwj_open(const struct frlv_result *r,uint8_t *cap,const char *na
     hwl_log("%s\n",ok==2 ? " GOOD":"");
     return open+2u*(ok==2);
 }
-/* n writes after a clock reset, then a small job. */
-static unsigned hwk_prefix(const struct hwi_w *l,unsigned n)
+/* ---- the way that was found, kept for the composite ---- */
+#define HWM_LIST 400u
+static struct { unsigned ready,n,off_n,pace;uint32_t mask;struct hwi_w off[HWK_OFF],list[HWM_LIST]; } hwm;
+static void hwm_keep(void)
 {
-    struct hwl_run a;
+    if (hwh_n>HWM_LIST) return;
+    hwm.mask=hwh_mask;hwm.n=hwh_n;hwm.pace=hwi_pace;hwm.off_n=hwk_off_n;
+    memcpy(hwm.list,hwi_list,hwh_n*sizeof(*hwi_list));memcpy(hwm.off,hwk_off,sizeof(hwk_off));
+    hwm.ready=1;
+}
+/* acc = max(acc,cap), whole frame, sensor running, nothing armed. 0 = done. */
+static unsigned hwm_merge(uint8_t *acc,const uint8_t *cap,unsigned height,unsigned *us)
+{
+    struct hwl_run run;
+    sync_caches();
+    hwh_mask=hwm.mask;hwi_pace=hwm.pace;hwk_off_n=hwm.off_n;memcpy(hwk_off,hwm.off,sizeof(hwk_off));
+    hwh_reset(hwh_mask);
+    const unsigned rc=hwl_job(&hwc_cfg[0],acc,cap,acc,height,250000u,&run);
+    hwi_replay(hwm.list,hwm.n);
+    *us=run.us;
+    if (rc || hwl.unsafe) hwm.ready=0;                   /* the CPU takes over */
+    return rc;
+}
+static const uint32_t hwm_reg[2]={0xC0F37000u,0xC0F37008u};
+static void hwm_window(void) { if ((unsigned)get_us_clock()-last_vsync_us>110000u) hwl_wait_vd(1,5); }
+static unsigned hwm_latch;           /* the two registers need 0xC0F06000=1 to be taken over */
+static void hwm_put(unsigned which,uint32_t v)
+{
+    EngDrvOut(hwm_reg[which],v);
+    if (hwm_latch) EngDrvOut(0xC0F06000u,1);
+}
+/* Does a 0 close the route by itself, or only with the latch? */
+static void hwm_find_latch(void)
+{
+    unsigned open[2][2];struct hwl_run a;
+    for (unsigned w=0;w<2 && !hwl.unsafe;w++) for (hwm_latch=0;hwm_latch<2 && !hwl.unsafe;hwm_latch++) {
+        hwm_window();hwh_reset(2);hwm_put(w,0);open[w][hwm_latch]=hwd_probe(&a);
+    }
+    if (hwl.unsafe) return;
+    hwl_log("Reset, then 0 to 37000: %s, with latch %s; 0 to 37008: %s, with latch %s\n",open[0][0] ? "open":"closed",open[0][1] ? "open":"closed",
+        open[1][0] ? "open":"closed",open[1][1] ? "open":"closed");
+    hwm_latch=open[0][0] || open[1][0];
+}
+/* Values of one register that keep the route open after a reset, and those
+ * that open it again after a 0. */
+static unsigned hwm_scan(unsigned which,uint32_t *out,unsigned max)
+{
+    static uint32_t all[65],again[65];
+    unsigned n=0,m=0,tried=0,k=0;
     hwl_wait_vd(1,5);
-    hwh_reset(2);
-    for (unsigned i=0;i<n;i++) EngDrvOut(l[i].reg,l[i].val);
-    return hwd_probe(&a);
+    hwl_log("%x after a reset, open with:",hwm_reg[which]&0xFFFFFu);
+    for (unsigned i=0;i<COUNT(all) && !hwl.unsafe && !ml_shutdown_requested;i++) {
+        static const uint32_t more[6]={0xFFu,0xFFFFu,0x10001u,0x80000001u,0x7FFFFFFFu,0xFFFFFFFFu};
+        const uint32_t v=i<32 ? i:i<59 ? 1u<<(i-27):more[i-59];
+        struct hwl_run a;
+        hwm_window();
+        hwh_reset(2);hwm_put(which,v);
+        tried++;
+        if (hwd_probe(&a)) { hwl_log(" %x",v);all[n++]=v; }
+    }
+    hwl_log(" (%d of %d); opened again after a 0 with:",n,tried);
+    for (unsigned i=0;i<n && !hwl.unsafe && !ml_shutdown_requested;i++) {
+        struct hwl_run a;
+        hwm_window();
+        hwh_reset(2);hwm_put(which,0);hwm_put(which,all[i]);
+        if (hwd_probe(&a)) { hwl_log(" %x",all[i]);again[m++]=all[i]; }
+    }
+    hwl_log(" (%d of %d)\n",m,n);
+    /* For the pairs: those that open it again, else all; evenly spread. */
+    const uint32_t *l=m ? again:all;
+    if (m) n=m;
+    for (;k<MIN(n,max);k++) out[k]=l[n>max ? k*n/max:k];
+    return k;
 }
-/* Opener: the given registers = val (0 or stop), closer: their values before. */
-static void hwk_pair(const uint32_t *reg,unsigned n,uint32_t val,unsigned stop)
+/* Opener and closer for a pair; units: 1 = also stop the eleven restartable
+ * ones, 2 = with the latch. */
+static void hwm_pair(uint32_t a,uint32_t b,unsigned units)
 {
-    hwh_mask=HWJ_STOP;hwh_n=0;
-    hwk_off_n=stop ? hwj_add_stop(hwk_off,0):0;
-    for (unsigned i=0;i<n && hwk_off_n<HWK_OFF;i++) { hwk_off[hwk_off_n].reg=reg[i];hwk_off[hwk_off_n++].val=val; }
-    for (unsigned i=n;i-->0;) { hwi_list[hwh_n].reg=reg[i];hwi_list[hwh_n].val=shamem_read(reg[i]);hwi_list[hwh_n++].t=0; }
-    if (stop) hwh_n=hwj_add_start(hwi_list,hwh_n);
-}
-static unsigned hwk_add_dma(struct hwi_w *l,unsigned n)
-{
-    /* In the order Canon started them. */
-    uint8_t done[48];memset(done,0,sizeof(done));
-    for (;;) {
-        unsigned best=48;
-        for (unsigned c=0;c<48;c++) if (hwk_dma[c].started && hwk_dma[c].set && hwk_read(c) && c!=HWL_RA && c!=HWL_RB && !done[c] &&
-            (best==48 || (int32_t)(hwk_dma[c].start_t-hwk_dma[best].start_t)<0)) best=c;
-        if (best==48) return n;
-        done[best]=1;l[n].reg=HWK_DMA|best;l[n].val=0;l[n++].t=0;
+    const unsigned latch=units&2u || hwm_latch;
+    hwh_mask=HWJ_STOP;hwk_off_n=0;hwh_n=0;hwi_pace=0;units&=1u;
+    if (units) for (unsigned i=0;i<COUNT(hwj_stop);i++) if (hwj_stop[i][0]!=0x8180u) {
+        hwk_off[hwk_off_n].reg=0xC0F00000u+hwj_stop[i][0];hwk_off[hwk_off_n++].val=hwj_stop[i][1];
+    }
+    hwk_off[hwk_off_n].reg=hwm_reg[0];hwk_off[hwk_off_n++].val=a;
+    hwk_off[hwk_off_n].reg=hwm_reg[1];hwk_off[hwk_off_n++].val=b;
+    if (latch) { hwk_off[hwk_off_n].reg=0xC0F06000u;hwk_off[hwk_off_n++].val=1; }
+    for (unsigned i=0;i<2;i++) { hwi_list[hwh_n].reg=hwm_reg[i];hwi_list[hwh_n].val=0;hwi_list[hwh_n++].t=0; }
+    if (latch) { hwi_list[hwh_n].reg=0xC0F06000u;hwi_list[hwh_n].val=1;hwi_list[hwh_n++].t=0; }
+    if (units) for (unsigned i=COUNT(hwj_stop);i-->0;) if (hwj_stop[i][0]!=0x8180u) {
+        hwi_list[hwh_n].reg=0xC0F00000u+hwj_stop[i][0];hwi_list[hwh_n].val=1;hwi_list[hwh_n++].t=0;
     }
 }
-static void hwk_log_dma(const char *when)
+static unsigned hwm_pairs(const struct frlv_result *r,uint8_t *cap,const uint32_t *a,unsigned na,const uint32_t *b,unsigned nb,unsigned units)
 {
-    hwl_log("EDMAC %s (channel:state:bytes done):",when);
-    for (unsigned c=0;c<48;c++) if (hwk_dma[c].started && c!=HWL_RA && c!=HWL_RB && c!=raw_write_chan)
-        hwl_log(" %d:%d:%d",c,edmac_get_state(c),(int)(edmac_get_pointer(c)-physical((void *)(uintptr_t)hwk_dma[c].addr)));
-    hwl_log("\n");
+    unsigned open=0,tried=0,found=0;
+    static uint32_t good[8][2];
+    hwl_wait_vd(1,5);
+    for (unsigned i=0;i<na && !hwl.unsafe && !ml_shutdown_requested;i++) for (unsigned k=0;k<nb && !hwl.unsafe && !ml_shutdown_requested;k++) {
+        struct hwl_run run;
+        hwm_window();
+        hwm_pair(a[i],b[k],units);
+        hwh_reset(hwh_mask);
+        const unsigned ok=hwd_probe(&run);
+        hwi_replay(hwi_list,hwh_n);
+        tried++;
+        if (ok && open<8) { good[open][0]=a[i];good[open][1]=b[k]; }
+        open+=ok;
+    }
+    hwl_log("Pairs in a normal frame%s%s: %d of %d open\n",units&1u ? ", eleven units stopped":"",units&2u || hwm_latch ? ", latched":"",open,tried);
+    if (hwl.unsafe || !hwh_alive(cap)) return 0;
+    for (unsigned i=0;i<MIN(open,8u) && !found && !hwl.unsafe;i++) {
+        static char name[48];
+        hwl_wait_vd(1,5);                                /* one quiet frame */
+        hwm_pair(good[i][0],good[i][1],units);
+        snprintf(name,sizeof(name),"37000=%x 37008=%x",good[i][0],good[i][1]);
+        found=hwj_open(r,cap,name)==3;
+    }
+    return found;
 }
-/* The whole cycle with what is set up now. */
+/* Whole cycles with what is set up now; 1 = every frame merged and good. */
 static unsigned hwk_cycles(struct card_info *card,const struct frlv_result *r,uint8_t *cap,uint8_t *acc)
 {
     hwj_reference(r,cap);
     if (!hwh_merge(card,r,cap,acc,hwi_list,hwh_n,4,1) || hwl.unsafe) return 0;
-    if (hwh_merge(card,r,cap,acc,hwi_list,hwh_n,20,0) && !hwl.unsafe) hwh_merge(card,r,cap,acc,hwi_list,hwh_n,100,0);
-    hwl_log("At the end, plain capture:");hwh_cycle(r,cap,0,NULL,0,1);
-    return 1;
+    const unsigned all=hwh_merge(card,r,cap,acc,hwi_list,hwh_n,100,0);
+    hwl_log("At the end, plain capture:");
+    if (hwh_cycle(r,cap,0,NULL,0,1)==2 && all && !hwl.unsafe) { hwm_keep();return 1; }
+    return 0;
 }
 static void hwi_run(struct card_info *card,const struct frlv_result *r,uint8_t *cap,uint8_t *acc,struct hwi_w *mem)
 {
-    static uint32_t mark[4],gate[8];
-    static char name[64];
-    unsigned res=0,ngate=0,found=0;
+    static uint32_t mark[4],va[24],vb[24];
+    unsigned na,nb,found=0;
     hwi_rec=mem;hwi_list=mem+HWI_MAX;hwi_try=mem+2*HWI_MAX;
-    hwi_pace=0;hwi_n=hwi_lost=0;hwi_max=HWI_MAX;hwi_off_us=300;
+    hwi_pace=0;hwi_n=hwi_lost=0;hwi_max=HWI_MAX;hwi_off_us=300;hwm.ready=0;
     hwf_snapshot();                                      /* for the recovery */
     hwj_reference(r,cap);
     hwl_log("Plain capture:");hwh_cycle(r,cap,0,NULL,0,1);
-    /* 1. Three ordinary frames, with the EDMAC channels. */
-    memset(hwk_dma,0,sizeof(hwk_dma));
+    /* The recordings for plan B first, while everything is untouched. */
+    show_text("HW lab L: recording");
+    memset(hwk_dma,0,sizeof(hwk_dma));hwm_n=0;
     hwl_wait_vd(1,5);
     mark[0]=(uint32_t)get_us_clock();hwi_on=1;
-    const unsigned v0=vsyncs;hwe_wait_frames(v0,3,2000);msleep(5);
+    const unsigned v0=vsyncs;hwe_wait_frames(v0,2,2000);msleep(5);
     hwi_on=0;mark[1]=mark[2]=(uint32_t)get_us_clock();
-    /* No trace: the read channels Live View holds, as programmed. */
-    unsigned traced=0;for (unsigned c=0;c<48;c++) traced+=hwk_dma[c].started && hwk_dma[c].set;
-    if (!traced) {
-        static uint32_t ids[256],st[256];
-        const unsigned nr=hwx_resource_list(ids,st,256);
-        for (unsigned i=0;i<nr;i++) if (st[i] && (ids[i]>>16)==1) {
-            const unsigned k=ids[i]&0xFFFFu,c=k<6 ? k+8:k<12 ? k+18:k+28;
-            if (c>=48) continue;
-            hwk_dma[c].addr=edmac_get_address(c);hwk_dma[c].info=edmac_get_info(c);hwk_dma[c].flags=edmac_get_flags(c);
-            hwk_dma[c].mode=2;hwk_dma[c].set=hwk_dma[c].started=1;hwk_dma[c].set_t=hwk_dma[c].start_t=(uint32_t)last_vsync_us;
-        }
-        hwl_log("No EDMAC trace, channels from the registers. ");
-    }
-    hwl_log("Three frames: %d writes. EDMAC set and started (channel address size flags mode, us after the last vsync):\n",hwi_n);
-    for (unsigned c=0;c<48;c++) if (hwk_dma[c].started || hwk_dma[c].set) {
-        const struct hwk_dma *d=&hwk_dma[c];
-        hwl_log(" %d %x xa%d xb%d xn%d ya%d yb%d yn%d %x %d, set %d start %d%s\n",c,d->addr,d->info.xa,d->info.xb,d->info.xn,d->info.ya,d->info.yb,d->info.yn,
-            d->flags,d->mode,(int)(d->set_t-last_vsync_us),(int)(d->start_t-last_vsync_us),hwk_read(c) ? " READ":"");
-    }
-    hwk_log_dma("5 ms after the vsync");
-    hwl_wait_vd(0,150);hwk_log_dma("150 ms after the vsync");
-    unsigned last=0;
+    static struct hwi_w conf[260],frame[100];
+    unsigned nconf=0,nframe=0,last=0,sets=hwm_n;
     for (unsigned i=0;i<hwi_n;i++) if (hwi_rec[i].reg==0xC0F37450u && hwi_rec[i].val==0x80000000u) last=i;
-    hwl_log("All writes from the last stop on:");
-    for (unsigned i=last;i<hwi_n && i<last+250;i++) hwl_log(" %d:%x=%x",(int)(hwi_rec[i].t-last_vsync_us),hwi_rec[i].reg&0xFFFFFu,hwi_rec[i].val);
-    hwl_log("\n");hwi_save(card,mark);hwl_flush(card);
-    /* Canon's last configuration block. */
-    static struct hwk_dma keep[48];memcpy(keep,hwk_dma,sizeof(keep));
-    hwi_n=0;hwi_on=1;PauseLiveView();msleep(300);ResumeLiveView();msleep(1500);hwi_on=0;
-    memcpy(hwk_dma,keep,sizeof(keep));
+    for (unsigned i=last;i<hwi_n && nframe<COUNT(frame) && hwi_rec[i].t-hwi_rec[last].t<900u;i++) {
+        const uint32_t reg=hwi_rec[i].reg,pg=(reg>>12)&0x3Fu;
+        if ((pg==8 || pg==0x37) && !hwh_ours(reg)) frame[nframe++]=hwi_rec[i];
+        else if (reg==0xC0F3F204u || reg==0xC0F3F208u) { frame[nframe]=hwi_rec[i];frame[nframe++].reg=HWK_DMA|0x100u|((reg&0xFFu)/4u); }
+        else if (reg==0xC0F3F020u || reg==0xC0F3F024u || reg==0xC0F3F044u) { frame[nframe]=hwi_rec[i];frame[nframe++].reg=HWK_DMA|hwi_rec[i].val; }
+    }
+    hwi_save(card,mark);
+    /* 1. */
+    show_text("HW lab L: values");
+    hwm_latch=0;hwm_find_latch();hwl_flush(card);
+    na=hwl.unsafe ? 0:hwm_scan(0,va,COUNT(va));hwl_flush(card);
+    nb=hwl.unsafe ? 0:hwm_scan(1,vb,COUNT(vb));hwl_flush(card);
+    if (hwl.unsafe || ml_shutdown_requested) return;
+    hwi_n=0;hwi_on=1;PauseLiveView();msleep(300);ResumeLiveView();msleep(1500);hwi_on=0;hwm_n=MIN(hwm_n,sets);
+    hwl_log("Pause and resume.");hwj_reference(r,cap);
     unsigned from=0,to=0;
     for (unsigned i=0;i<hwi_n;i++) if (hwi_rec[i].reg==0xC0F37000u) from=i;
     for (to=from;to<hwi_n;to++) if (hwi_rec[to].reg==0xC0F37450u && hwi_rec[to].val==0x80000000u && hwi_rec[to].t-hwi_rec[from].t>10000u) break;
-    unsigned nconf=0;
-    for (unsigned i=from;i<to && nconf<HWI_MAX-200u;i++) {
+    for (unsigned i=from;i<to && nconf<COUNT(conf);i++) {
         const uint32_t reg=hwi_rec[i].reg,pg=(reg>>12)&0x3Fu;
-        if ((pg==8 || pg==0x37) && !hwh_ours(reg)) hwi_try[nconf++]=hwi_rec[i];
+        if ((pg==8 || pg==0x37) && !hwh_ours(reg)) conf[nconf++]=hwi_rec[i];
     }
-    static struct hwi_w conf[600];
-    nconf=MIN(nconf,COUNT(conf));memcpy(conf,hwi_try,nconf*sizeof(*conf));
-    hwl_log("Configuration block: writes %d to %d of %d, %d on pages 08 and 37\n",from,to,hwi_n,nconf);
-    /* 2. Which writes close the route? */
-    show_text("HW lab K: which write closes");
-    unsigned n=hwj_add_start(hwi_try,nconf),open=hwk_prefix(hwi_try,0);
-    hwl_log("After the reset %s, after %d writes %s\n",open ? "OPEN":"closed",n,hwk_prefix(hwi_try,n) ? "OPEN":"closed");hwl_flush(card);
-    while (open && ngate<COUNT(gate) && !hwl.unsafe && !ml_shutdown_requested && !hwk_prefix(hwi_try,n)) {
-        unsigned lo=0,hi=n;                              /* open after lo, closed after hi */
-        while (hi-lo>1 && !hwl.unsafe && !ml_shutdown_requested) { const unsigned m=(lo+hi)/2;if (hwk_prefix(hwi_try,m)) lo=m;else hi=m; }
-        const struct hwi_w w=hwi_try[hi-1];
-        unsigned known=0;for (unsigned i=0;i<ngate;i++) known|=gate[i]==w.reg;
-        if (!known) gate[ngate++]=w.reg;
-        hwl_log("Closed by write %d of %d: %x=%x (before it %x=%x, after it %x=%x)\n",hi,n,w.reg&0xFFFFFu,w.val,
-            hi>1 ? hwi_try[hi-2].reg&0xFFFFFu:0,hi>1 ? hwi_try[hi-2].val:0,hi<n ? hwi_try[hi].reg&0xFFFFFu:0,hi<n ? hwi_try[hi].val:0);hwl_flush(card);
-        if (known) break;
-        unsigned k=0;                                    /* leave out every write to it */
-        for (unsigned i=0;i<n;i++) if (hwi_try[i].reg!=w.reg) hwi_try[k++]=hwi_try[i];
-        n=k;
+    hwl_log("For plan B: %d settings, %d writes per frame, %d EDMAC setups\n",nconf,nframe,sets);hwl_flush(card);
+    /* 2, 3: plan A. */
+    show_text("HW lab L: plan A");
+    if (na && nb) {
+        for (unsigned u=0;u<4 && !found && !hwl.unsafe && !ml_shutdown_requested;u++) {
+            static const uint8_t how[4]={0,2,1,3};       /* plain, latched, units stopped, both */
+            if (u && hwh_cycle(r,cap,0,NULL,0,0)!=2) hwj_recover(r,cap);
+            found=hwm_pairs(r,cap,va,u ? MIN(na,4u):na,vb,u ? MIN(nb,4u):nb,how[u]);hwl_flush(card);
+        }
+        if (hwl.unsafe) return;
+        if (found && hwk_cycles(card,r,cap,acc)) return;
     }
     if (hwl.unsafe || ml_shutdown_requested) return;
-    hwl_log("Without them %s\n",hwk_prefix(hwi_try,n) ? "OPEN":"closed");
-    hwj_recover(r,cap);hwl_flush(card);
-    /* 3. The same registers in a normal frame. */
-    show_text("HW lab K: gates in a normal frame");
-    for (unsigned stop=0;stop<2 && !found;stop++) for (unsigned g=0;g<=ngate && !found && ngate;g++) for (unsigned v=0;v<2 && !found;v++) {
-        if (g==ngate && ngate<2) continue;               /* the last round: all together */
-        hwk_pair(g<ngate ? &gate[g]:gate,g<ngate ? 1:ngate,v ? 0x80000000u:0u,stop);
-        if (g<ngate) snprintf(name,sizeof(name),"%s%x=%x",stop ? "stop list, ":"",gate[g]&0xFFFFFu,v ? 0x80000000u:0u);
-        else snprintf(name,sizeof(name),"%sall of them=%x",stop ? "stop list, ":"",v ? 0x80000000u:0u);
-        res=hwj_open(r,cap,name);hwl_flush(card);
-        if (hwl.unsafe || !hwh_alive(cap)) return;
-        found=res==3;
-        if (res!=3 && hwh_cycle(r,cap,0,NULL,0,0)!=2) hwj_recover(r,cap);
-    }
-    if (found) { hwk_cycles(card,r,cap,acc);return; }
-    /* 4. Each unit restarted alone. */
-    show_text("HW lab K: single units");
-    hwl_log("Stop and start of one unit inside the frame:");
-    for (unsigned u=0;u<COUNT(hwj_stop) && !hwl.unsafe && !ml_shutdown_requested;u++) {
-        unsigned bytes,mean[6];
-        const uint32_t reg=0xC0F00000u+hwj_stop[u][0];
-        hwl_wait_vd(1,5);
-        EngDrvOut(reg,hwj_stop[u][1]);
-        for (const unsigned t0=(unsigned)get_us_clock();(unsigned)get_us_clock()-t0<400u;) continue;
-        EngDrvOut(reg,1);
-        const unsigned ok=hwh_capture(r,cap,&bytes,mean);
-        hwl_log(" %x:%d%s",hwj_stop[u][0],bytes,ok==2 ? " GOOD":"");
-        if (!hwh_alive(cap)) return;
-    }
-    hwl_log("\n");hwl_flush(card);
-    /* 5. Restart with the finished read channels armed again. */
-    show_text("HW lab K: restart with tables");
-    for (unsigned k=0;k<3 && !hwl.unsafe && !ml_shutdown_requested;k++) {
-        static const char *const what[]={"Stop, tables, start","Clock reset, settings, tables, start","Clock reset, settings without the gates, tables, start"};
-        if (k==2 && !ngate) break;
-        hwk_off_n=hwj_add_stop(hwk_off,0);hwh_mask=k ? 2:HWJ_STOP;hwh_n=0;
-        if (k) {
-            for (unsigned i=0;i<nconf;i++) {
-                unsigned skip=0;for (unsigned g=0;k==2 && g<ngate;g++) skip|=conf[i].reg==gate[g];
-                if (!skip) hwi_list[hwh_n++]=conf[i];
-            }
-            hwh_n=hwj_add_stop(hwi_list,hwh_n);
-        }
-        hwh_n=hwj_add_start(hwi_list,hwk_add_dma(hwi_list,hwh_n));
-        hwk_rearmed=hwk_busy=0;
-        res=hwj_open(r,cap,what[k]);
-        hwl_log("  %d channels armed again, %d still busy\n",hwk_rearmed,hwk_busy);hwl_flush(card);
-        if (hwl.unsafe || !hwh_alive(cap)) return;
-        if (res==3) { hwk_cycles(card,r,cap,acc);return; }
+    /* 4: plan B. */
+    show_text("HW lab L: plan B");
+    for (unsigned k=0;k<4 && !hwl.unsafe && !ml_shutdown_requested;k++) {
+        static const char *const what[4]={"Exact restart, no reset","Reset, settings, exact restart","Reset, settings, exact restart, real gaps","Reset, settings, exact restart, all channels"};
         if (hwh_cycle(r,cap,0,NULL,0,0)!=2) hwj_recover(r,cap);
+        /* The recording begins with the stop; the first of its writes is enough as opener. */
+        hwh_mask=k ? 2:HWJ_STOP;hwk_off_n=hwj_add_stop(hwk_off,0);hwh_n=0;hwi_pace=k==1 ? 40:400;
+        if (k) for (unsigned i=0;i<nconf;i++) { hwi_list[hwh_n]=conf[i];hwi_list[hwh_n++].t=0; }
+        for (unsigned i=0;i<nframe;i++) {
+            const uint32_t q=frame[i].reg;               /* channels 1, 2 and 17 only in the last try */
+            if (k<3 && q>=HWK_DMA && (q&0x100u || hwm_set[q&0xFFu].ch==17u)) continue;
+            hwi_list[hwh_n]=frame[i];hwi_list[hwh_n++].t=frame[i].t-frame[0].t;
+        }
+        hwk_rearmed=hwk_busy=hwk_aborted=0;
+        const unsigned res=hwj_open(r,cap,what[k]);
+        hwl_log("  tables sent %d, channels aborted %d, busy %d\n",hwk_rearmed,hwk_aborted,hwk_busy);hwl_flush(card);
+        if (hwl.unsafe || !hwh_alive(cap)) return;
+        if (res==3 && hwk_cycles(card,r,cap,acc)) return;
     }
+    if (hwl.unsafe || ml_shutdown_requested) return;
+    /* Last: what do the two registers hold after a reset? */
+    hwj_recover(r,cap);
+    hwl_log("Reading the registers after a reset: ");hwl_flush(card);
+    hwl_wait_vd(1,5);hwh_reset(2);
+    const uint32_t x0=MEM(0xC0F37000u),x1=MEM(0xC0F37004u),x2=MEM(0xC0F37008u);
+    hwl_log("37000=%x 37004=%x 37008=%x; ",x0,x1,x2);hwl_flush(card);
+    hwj_recover(r,cap);
+    if (x0 && x2 && !hwl.unsafe && hwm_pairs(r,cap,&x0,1,&x2,1,0)) hwk_cycles(card,r,cap,acc);
 }
 static void hwh_run(struct card_info *card,const struct frlv_result *r,uint8_t *cap,uint8_t *acc)
 {
@@ -1233,7 +1284,7 @@ static unsigned hwl_begin(struct card_info *card,unsigned lab)
 {
     uint8_t *keep=hwl.alloc;                         /* never freed: a stuck DMA may own it */
     memset(&hwl,0,sizeof(hwl));hwl.alloc=keep;hwl.ready=lab;hwl_n=0;
-    hwl_log(LIVECOMP_BUILD_ID "\nHardware-merge lab %s\n",lab==11 ? "K: gates and tables":lab==3 ? "C: start in step with the vsync":lab==2 ? "B: max job on other channels":"A: DARK subtract route");
+    hwl_log(LIVECOMP_BUILD_ID "\nHardware-merge lab %s\n",lab==12 ? "L: everything that is left":lab==3 ? "C: start in step with the vsync":lab==2 ? "B: max job on other channels":"A: DARK subtract route");
     if (!hwl.alloc) hwl.alloc=fio_malloc(3*(HWL_PLANE+128)+64);
     if (!hwl.alloc) { hwl_log("No memory\n");hwl_flush(card);return 0; }
     uint8_t *p=hwl_uncached((void *)(((uintptr_t)hwl.alloc+63)&~(uintptr_t)63));
@@ -1242,7 +1293,7 @@ static unsigned hwl_begin(struct card_info *card,unsigned lab)
     sync_caches();
     return 1;
 }
-/* lab: 1 = A, 2 = B, 3 = C, 11 = K (D: git 493bc22, E: 1882a49, F: 539d6b0, G: 9420614, H: 966eee4, I: bc5bbb2, J: eea4687). phase 0: x5 full-res Live View running at 3 fps;
+/* lab: 1 = A, 2 = B, 3 = C, 12 = L (D: git 493bc22, E: 1882a49, F: 539d6b0, G: 9420614, H: 966eee4, I: bc5bbb2, J: eea4687, K: 5e38d95). phase 0: x5 full-res Live View running at 3 fps;
  * phase 1: Live View paused by the caller. Returns 1 if DMA is uncertain. */
 static unsigned hwl_phase(struct card_info *card,unsigned lab,unsigned phase,const struct frlv_result *r,uint8_t *cap,uint8_t *acc)
 {
@@ -1267,7 +1318,7 @@ static unsigned hwl_phase(struct card_info *card,unsigned lab,unsigned phase,con
         if (e[0]==1 || e[1]==1 || e[2]==1 || e[3]==1) hwl_log("Refused: units in use %x %x %x %x\n",e[0],e[1],e[2],e[3]);
         else {
             for (unsigned i=0;i<G_N;i++) hwl_saved[i]=shamem_read(hwl_reg[i]);
-            if (lab==11) { hwl.rf=hwl.wf=F2;hwh_run(card,r,cap,acc); }
+            if (lab==12) { hwl.rf=hwl.wf=F2;hwh_run(card,r,cap,acc); }
             else if (lab==3) hwc_run(card,r,cap,acc);
             else { hwl_sweep(card);hwl_full(r,cap,acc); }
             uint32_t lock;                               /* units powered while restoring */
@@ -1285,8 +1336,8 @@ static const char *hwl_summary(void)
 {
     static char s[96];
     const unsigned t0=(hwl.full_us[0][0]+hwl.full_us[0][1])/1000u,t1=(hwl.full_us[1][0]+hwl.full_us[1][1])/1000u;
-    if (hwl.ready==11) {
-        snprintf(s,sizeof(s),"HW lab K: %s, frame %s %d ms",hwl.unsafe ? "DMA stuck, reboot":hwl.lv_ok ? "MERGE ROUTE OPEN":"done, log saved",
+    if (hwl.ready==12) {
+        snprintf(s,sizeof(s),"HW lab L: %s, frame %s %d ms",hwl.unsafe ? "DMA stuck, reboot":hwl.lv_ok ? "MERGE ROUTE OPEN":"done, log saved",
             !hwl.full_ran[0] ? "-":hwl.full_bad[0] ? "WRONG":"OK",t0);
         return s;
     }

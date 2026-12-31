@@ -1088,6 +1088,10 @@ static unsigned base_wait(struct frlv_result *r,const volatile unsigned *cancel,
     r->resume_start=s0;info_t0=s0;*msg="Composite: first frame...";
     return 1;
 }
+#ifdef LC_HWX
+static unsigned hwm_ready(const struct frlv_result *r,unsigned period_ms);
+static unsigned hwm_frame(const struct frlv_result *r,uint8_t *acc,const uint8_t *cap);
+#endif
 static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
     const volatile unsigned *cancel,const char **msg,unsigned *dma_uncertain,unsigned period_ms,
     unsigned preview_only)
@@ -1211,6 +1215,13 @@ static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
          * never inside the vsync (>= 40 ms after it). preview_show took
          * ~110 ms with memcpy; with the EDMAC copy (LCM64) it is ~6 ms. */
         while (((unsigned)get_us_clock()-last_vsync_us)/1000u<40u) msleep(1);
+#ifdef LC_HWX
+        /* Research build: merged by the image pipeline, now, before the next
+         * capture is armed; it must end well before the readout begins. */
+        const unsigned hw=r->merged && pointer==end && hwm_ready(r,period_ms) && !hwm_frame(r,acc,cap);
+#else
+        const unsigned hw=0;
+#endif
         /* No extra frame after the last one the limit allows. */
         /* LCM69: not after the base frame (base_wait arms after SET). */
         if (cont_arm && !in_flight && r->merged+1<r->limit && !holding) arm_from_task();
@@ -1249,7 +1260,7 @@ static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
         /* 8 bands with a scheduler tick between them keep the camera UI alive
          * (LCM24: was 16; the 10 ms ticks cost 160 ms per frame). Bands are
          * whole 2-block pairs (28 bytes, 16 pixels) for the select kernel. */
-        for (unsigned b=0;b<FRLV_BANDS;b++) {
+        for (unsigned b=0;b<FRLV_BANDS && !hw;b++) {
             unsigned b0=pairs*b/FRLV_BANDS,b1=pairs*(b+1)/FRLV_BANDS;
             /* If the next readout has already written into this band, the
              * rest of this frame is gone: stop here, keep the session going. */
@@ -1330,6 +1341,9 @@ static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
                 if (s>=60) snprintf(line,sizeof(line),"BULB %d  %dm%02ds. Press SET to stop",r->merged,s/60,s%60);
                 else snprintf(line,sizeof(line),"BULB %d  %ds. Press SET to stop",r->merged,s);
             }
+#ifdef LC_HWX
+            else if (r->limit==40u && r->period_ms==1000u) snprintf(line,sizeof(line),"MOVE A LIGHT NOW: %d of 40",r->merged);
+#endif
             else if (r->info&LC_INFO_FRAMES) snprintf(line,sizeof(line),"COMPOSITE %d. Press SET to stop",r->merged);
             else snprintf(line,sizeof(line),"COMPOSITE. Press SET to stop");
             *msg=line;
@@ -1353,6 +1367,38 @@ static void continuous_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,
 /* Let an armed slurp complete (or stop it). Nonzero: DMA ownership uncertain. */
 #ifdef LC_HWX                       /* research build only: research/livecomp-hwx2 */
 #include "hwx-lab.h"
+/* The hardware merge in a real composite (lab L). */
+static unsigned hwm_done,hwm_failed,hwm_max_us,hwm_end_us;
+/* Only in the idle part of the frame: 200 ms for the job, k x 185 readout. */
+static unsigned hwm_ready(const struct frlv_result *r,unsigned period_ms)
+{
+    const unsigned since=((unsigned)get_us_clock()-last_vsync_us)/1000u,k=(cfg.timer_a+1u)/1388u;
+    return hwm.ready && !hwl.unsafe && r->mode==LC_MODE_COMPOSITE && !in_flight && since+200u+185u*k<period_ms;
+}
+/* 0 = merged. A failed job left some maxima in acc: the CPU may repeat it. */
+static unsigned hwm_frame(const struct frlv_result *r,uint8_t *acc,const uint8_t *cap)
+{
+    unsigned us=0;
+#ifdef __ARM__
+    if (preview_dma_on) edmac_memcpy_res_unlock();       /* it owns write channel 0x13 */
+#endif
+    const unsigned rc=hwm_merge(acc,cap,r->height,&us);
+#ifdef __ARM__
+    if (preview_dma_on) edmac_memcpy_res_lock();
+#endif
+    if (rc) hwm_failed++;else { hwm_done++;hwm_max_us=MAX(hwm_max_us,us);hwm_end_us=MAX(hwm_end_us,(unsigned)get_us_clock()-last_vsync_us); }
+    return rc;
+}
+static void hwm_report(const struct frlv_result *r,const char *msg)
+{
+    uint32_t lock;
+    if (!hwl.unsafe && !hwl_lock(&lock)) {               /* the units as Canon left them */
+        for (unsigned i=0;i<G_N;i++) EngDrvOut(hwl_reg[i],hwl_saved[i]);
+        if (hwx_release(lock)) hwl.unsafe=1;
+    }
+    hwl_log("\nReal composite, %d ms frames: %d merged, %d by the hardware (%d failed), missed %d, late %d, partial %d, longest job %d us, ready %d us after the vsync, error %x, %s\n%s\n",
+        r->period_ms,r->merged,hwm_done,hwm_failed,r->missed,r->late_frames,r->partials,hwm_max_us,hwm_end_us,r->error,msg ? msg:"-",r->dng);
+}
 #endif
 static unsigned finish_dma(struct frlv_result *r,unsigned period_ms)
 {
@@ -1391,11 +1437,11 @@ unsigned livecomp_frlv_run(struct card_info *card,const struct lc_frlv_options *
     lc_frr_configure(&cfg,o->fps_index);
     /* Enter at 3 fps; the chosen shutter is switched in at a vsync once the
      * mode is verified (startup = shutter + ~1.5 s instead of 2 shutters). */
-    const unsigned target_a=cfg.timer_a,target_b=cfg.timer_b;
+    unsigned target_a=cfg.timer_a,target_b=cfg.timer_b;
     cfg.timer_a=LC_FRR_ENTRY_A;cfg.timer_b=LC_FRR_ENTRY_B;pending_timers=0;
     r.target_a=target_a;r.target_b=target_b;
     r.period_ms=lc_frr_timing_of(o->fps_index)->period_ms;
-    const unsigned period_ms=r.period_ms;
+    unsigned period_ms=r.period_ms;
     r.iso=raw2iso(lens_info.raw_iso);r.aperture=lens_info.aperture;r.battery_start=battery_level_bars;
     r.limit=o->preview_only ? 1u:o->limit ? o->limit:~0u;   /* 0 = no limit */
     r.preview_only=o->preview_only;
@@ -1554,7 +1600,11 @@ unsigned livecomp_frlv_run(struct card_info *card,const struct lc_frlv_options *
     if (o->hw_lab) {                     /* still 3 fps, sensor running, cap holds a frame */
         if (r.warmup_done && zoom5() && !window_lost()) dma_uncertain=hwl_phase(card,o->hw_lab,0,&r,cap,acc);
         else r.error|=FE_ZOOM;
-        lab_phase0=!r.error;msg="HW lab";goto restore;
+        lab_phase0=!r.error;msg="HW lab";
+        if (r.error || dma_uncertain || !hwm.ready || ml_shutdown_requested || !zoom5()) goto restore;
+        /* The merge works: a real composite with it, 40 frames of 1 s. */
+        r.target_a=target_a=1387u;r.target_b=target_b=23052u;r.period_ms=period_ms=1000u;r.limit=40u;
+        hwm_done=hwm_failed=hwm_max_us=hwm_end_us=0;
     }
 #endif
     /* Switch to the chosen shutter at the next vsync. */
@@ -1569,6 +1619,9 @@ unsigned livecomp_frlv_run(struct card_info *card,const struct lc_frlv_options *
     /* 6: compose until SET, the frame limit or an error. */
     msg="Running";*status=msg;
     continuous_capture(&r,cap,acc,cancel,&msg,&dma_uncertain,period_ms,o->preview_only);
+#ifdef LC_HWX
+    if (o->hw_lab) { hwm_report(&r,msg);hwl_flush(card);if (hwl.unsafe) dma_uncertain=1; }
+#endif
     if (r.merged && !(r.error&~FE_CANCEL)) r.stage=6;
     *status=msg;
 

@@ -1,11 +1,11 @@
-# Hardware-merge lab (LCX8 to LCX17)
+# Hardware-merge lab (LCX8 to LCX18)
 
 Test builds for the EOS M 2.0.2. LCX8 (labs A, B) has run on the camera: results in
 `tests/livecomp/LCX8-camera`, LCX9 (lab C) in `LCX9-camera`. LCX10 (lab D)
 in `LCX10-camera`, LCX11 in `LCX11-camera`,
 LCX12 in `LCX12-camera`, LCX13 in `LCX13-camera`, LCX14 in
 `LCX14-camera`, LCX15 in `LCX15-camera`, LCX16 in
-`LCX16-camera`. **LCX17 (lab K, at the end) has not.**
+`LCX16-camera`, LCX17 in `LCX17-camera`. **LCX18 (lab L, at the end) has not.**
 Background: `modules/livecomp/HARDWARE-MERGE.md` (section 5d summarises this).
 
 ## What the old engine job really is
@@ -150,12 +150,20 @@ Ran as HARDWARE-MERGE.md 5k (code: commit bc5bbb2), log
 
 ## Lab J (LCX16)
 
-Ran as HARDWARE-MERGE.md 5l (code: commit eea4687), log
+Ran as HARDWARE-MERGE.md 5i (code: commit eea4687), log
 `DCIM/LIVE/LVHWLA10.LOG`. The line to look for: `100 of 100 frames merged with a
 good capture, 100 vsyncs in all`.
 
 ## Lab K (LCX17)
 
-The menu now runs lab K only (HARDWARE-MERGE.md 5m), about 2 minutes, log
-`DCIM/LIVE/LVHWLA11.LOG`. In `LVHWREC.TXT` register 3F000+4*channel = SetEDmac
+Ran (code: commit 5e38d95), log `DCIM/LIVE/LVHWLA11.LOG`. In `LVHWREC.TXT` register 3F000+4*channel = SetEDmac
 (value: address), 3F200+4*channel = StartEDmac.
+
+## Lab L (LCX18)
+
+The menu now runs lab L only (HARDWARE-MERGE.md 5i), 3 to 5 minutes, log
+`DCIM/LIVE/LVHWLA12.LOG`. In `LVHWREC.TXT` the value of 3F000+4*channel is now the number of the
+setup. Lines to look for: `37000 after a reset, open with`, `Pairs in a normal frame`,
+`100 of 100 frames merged with a good capture, 100 vsyncs in all`, and `Real composite`.
+Simulations: `build_tools/test_livecomp_hwlab.py` (lab) and
+`build_tools/test_livecomp_hwcomposite.py` (the composite after it).
