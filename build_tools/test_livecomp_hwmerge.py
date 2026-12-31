@@ -4,7 +4,9 @@
 fullres-lv.c on test_livecomp_frlv.py's simulated camera plus a model of the
 merge pipeline: 120 ms per frame, closed while Live View's two route registers
 are 0; a capture is spoiled if the route is open, or the capture not armed,
-when the readout (last 185 ms of a frame) begins. A light moves on in EVERY
+when the readout (last 185 ms of a frame) begins. Every sample has 20 DN of dark
+signal, a bright patch clips in a sum and has 500 DN: with the lens covered only
+those remain. A light moves on in EVERY
 frame, captured or not: a missed frame is a cut in its trail. Not hardware
 evidence."""
 from pathlib import Path
@@ -62,9 +64,12 @@ static void hw_tick(void)
 static unsigned light;
 static void scene(uint8_t *d,unsigned w,unsigned h)
 {
-    static uint8_t *row;uint16_t v[8];
-    if (!row) { row=malloc(w);for (unsigned k=0;k<w/14;k++) { for (unsigned i=0;i<8;i++) v[i]=k<9 ? 2048:2148;lc_raw14_pack((uint16_t *)(void *)(row+14*k),v); } }
-    for (unsigned y=0;y<h;y++) if (y>=28) memcpy(d+y*w,row,w);else for (unsigned k=0;k<w/126;k++) memcpy(d+y*w+126*k,row,126);
+    static uint8_t *rows[2];uint16_t v[8];uint8_t *row=rows[lens_covered];
+    if (!row) { rows[lens_covered]= row=malloc(w);for (unsigned k=0;k<w/14;k++) { for (unsigned i=0;i<8;i++) v[i]=k<9 ? 2048:lens_covered ? 2068:2148;lc_raw14_pack((uint16_t *)(void *)(row+14*k),v); } }
+    for (unsigned y=0;y<h;y++) if (y>=28) memcpy(d+y*w,row,w);else for (unsigned k=0;k<w;k+=126) memcpy(d+y*w+k,row,MIN(126u,w-k));
+    for (unsigned i=0;i<8;i++) v[i]=lens_covered ? 2548:9000;
+    for (unsigned y=3000;y<3008;y++) for (unsigned k=200;k<210;k++) lc_raw14_pack((uint16_t *)(void *)(d+y*w+14*k),v);
+    if (lens_covered) return;
     for (unsigned i=0;i<8;i++) v[i]=12000;
     for (unsigned y=1000+16*(light/60);y<1012+16*(light/60);y++) for (unsigned k=0;k<8;k++) lc_raw14_pack((uint16_t *)(void *)(d+y*w+14*(20+10*(light%60)+k)),v);
 }
@@ -73,7 +78,7 @@ MAIN = r'''
 
 static unsigned pix(const uint8_t *a,unsigned x,unsigned y)      /* the saved buffer: DNG byte order */
 { uint16_t w[7],v[8];memcpy(w,a+y*9240u+x/8*14,14);for (unsigned i=0;i<7;i++) w[i]=(uint16_t)(w[i]>>8|w[i]<<8);lc_raw14_unpack(w,v);return v[x%8]; }
-struct want { const char *name;unsigned fps,mode,hw,fail,limit,ms,on,jobs,gaps;const char *status; };
+struct want { const char *name;unsigned fps,mode,hw,fail,limit,ms,on,jobs,gaps;const char *status;unsigned dark,dark_hw,extra; };   /* dark 1 on, 2 + Save unprocessed; extra 1: no room for LVTM */
 int main(void)
 {
     setvbuf(stdout,0,_IONBF,0);
@@ -89,22 +94,40 @@ int main(void)
         {"capture lost after the check",0,LC_MODE_COMPOSITE,4,0,6,2000,0,1,0,"6 frames of 2.0 s (no hardware merge)"},
         {"stops during 0.5 s",0,LC_MODE_COMPOSITE,2,10,20,500,0,10,0,"9 frames; hardware merge failed"},
         {"stops during 2.5 s: CPU goes on",5,LC_MODE_BULB,2,4,8,2500,0,4,0,"Bulb saved: 8 frames, 20 s"},
+        {"bulb 0.5 s + dark",0,LC_MODE_BULB,0,0,20,500,1,41,0,"20 frames, 10 s, dark subtracted",1,20},
+        {"bulb 1.5 s + dark",3,LC_MODE_BULB,0,0,5,1500,1,11,0,"5 frames, 7 s, dark subtracted",1,5},
+        {"bulb 2.5 s + dark",5,LC_MODE_BULB,0,0,4,2500,1,9,0,"4 frames, 10 s, dark subtracted",1,4},
+        {"bulb 4 s + dark: CPU keeps up",7,LC_MODE_BULB,0,0,4,4000,1,5,0,"4 frames, 16 s, dark subtracted",1,0},
+        {"bulb 0.5 s + dark + unprocessed",0,LC_MODE_BULB,0,0,6,500,1,13,0,"6 frames, 3 s, dark subtracted",2,6},
+        {"bulb 0.5 s, 2 darks: in place",0,LC_MODE_BULB,0,0,2,500,1,3,0,"2 frames, 1 s, dark subtracted",1,0},
+        {"dark merge stops: CPU goes on",0,LC_MODE_BULB,2,11,6,500,0,11,0,"6 frames, 3 s, dark subtracted",1,3},
+        {"no room for the light sum",0,LC_MODE_BULB,0,0,6,500,1,7,0,"6 frames, 3 s, dark subtracted",1,0,1},
+        {"composite 0.5 s + dark",0,LC_MODE_COMPOSITE,0,0,6,500,1,7,0,"6 frames, dark subtracted",1,0},
     };
     volatile unsigned cancel=0;const char *status="";
     /* Every case with Debug ON and OFF: the same picture and message, and with
      * OFF no file but the picture and no trace hook. */
     for (unsigned k=0;k<sizeof(w)/sizeof(*w);k++) for (unsigned dbg=2;dbg-->0;) {
         static uint64_t sum_on;static char status_on[128];
-        struct lc_frlv_options o={w[k].fps,w[k].limit,0,dbg,w[k].mode,0,0,LC_FORMAT_DNG,0,LC_INFO_FRAMES,1,1};
-        reset();memset(hreg,0,sizeof(hreg));memset(hc,0,sizeof(hc));nbig=0;last_log[0]=0;hw_mode=w[k].hw;fail_at=w[k].fail;hw_jobs=held=spoiled=late_us=late_job=0;light=0;hw_done_at=0;closed_at=0;
+        struct lc_frlv_options o={w[k].fps,w[k].limit,0,dbg,w[k].mode,w[k].dark>0,w[k].dark>1,LC_FORMAT_DNG,0,LC_INFO_FRAMES,1,1};
+        reset();memset(hreg,0,sizeof(hreg));memset(hc,0,sizeof(hc));nbig=0;last_log[0]=0;hw_mode=w[k].hw;fail_at=w[k].fail;hw_jobs=held=spoiled=late_us=late_job=0;tmp_fail=w[k].extra;light=0;hw_done_at=0;closed_at=0;
         const unsigned bytes=9240u*3506u;dng_size_ok=2048+bytes;
         const unsigned u=livecomp_frlv_run(&card,&o,&cancel,&status);
         const char *q=NULL;if (dbg) { q=strstr(last_log,"HW_merge_want_on_jobs");unsigned v[9]={0};
         assert(q && sscanf(strchr(q,':')+1," %u,%u,%u,%u,%u,%x,%u,%u,%u",v,v+1,v+2,v+3,v+4,v+5,v+6,v+7,v+8)==9); }
         /* the trail in the saved picture */
-        const uint8_t *acc=(uint8_t *)(((uintptr_t)big[1]+63u)&~(uintptr_t)63);unsigned lit=0,first=~0u,last=0;
+        /* the light sum read back is in the capture buffer */
+        const uint8_t *acc=lvbr_reads ? (uint8_t *)(((uintptr_t)big[0]+64u+63u)&~(uintptr_t)63):(uint8_t *)(((uintptr_t)big[1]+63u)&~(uintptr_t)63);unsigned lit=0,first=~0u,last=0;
         for (unsigned i=0;i<=light;i++) if (pix(acc,8*(20+10*(i%60)+4),1006+16*(i/60))>8000) { lit++;first=MIN(first,i);last=i; }
 
+        unsigned dk[16]={0};
+        if (dbg) { const char *d=strstr(last_log,"Dark_want_");d=strstr(d,": ")+2;for (unsigned i=0;i<16;i++) { dk[i]=strtoul(d,(char **)&d,10);d++; }
+            if (w[k].dark) printf("  dark: state %u (%s), %u frames, %u in hardware, %u ms incl. the 10 s countdown\n",dk[2],status,dk[3],dk[14],dk[6]);
+            assert(dk[14]==w[k].dark_hw && dk[15]==(w[k].dark==1 && w[k].dark_hw>0));
+            if (w[k].dark_hw==w[k].limit) assert(dk[6]<10000+(w[k].limit+3)*w[k].ms+1000); }
+        assert(tmp_files==(w[k].dark==1 && (w[k].dark_hw || w[k].extra)) && tmp_removed==tmp_files);
+        const unsigned patch=pix(acc,1640,3004);assert(w[k].mode==LC_MODE_BULB ? (lit>=3 || w[k].limit==2) && (w[k].limit==2 || patch>=15000):patch>8000);
+        const unsigned net=w[k].dark ? 80:100;
         const unsigned scene=pix(acc,3000,2000),n=w[k].mode==LC_MODE_BULB ? lit:1u;
         printf("%s: %s | %u jobs, %u spoiled, arm to readout at least %u ms, trail %u of %u, scene %u, period %u\n",w[k].name,status,hw_jobs,spoiled,late_us/1000,lit,last-first+1,scene,sim_seen_period);
         uint64_t sum=0;for (unsigned i=0;i<bytes/8;i++) sum=sum*31u+((const uint64_t *)(const void *)acc)[i];
@@ -113,7 +136,8 @@ int main(void)
         if (dbg && getenv("SHOW")) { puts(q);puts(strstr(last_log,"Black_OB")); }
         assert(!u && zoom==1 && allocs==frees && unpatched==(dbg ? 5:4) && !locked && !held && !route());
         assert(strstr(status,w[k].status) && hw_jobs==w[k].jobs && !spoiled && sim_seen_period==w[k].ms*1000u);
-        assert(lit==last-first+1 && (scene>2048+100*n-10 && scene<2048+100*n+10));
+        assert(lit==last-first+1 && (scene>2048+net*n-10 && scene<2048+net*n+10));
+        if (w[k].dark) assert(lit==w[k].limit);
         if (w[k].limit==40) assert(lit==40 && !strstr(status,"late"));
         for (unsigned i=0;i<4;i++) assert(hw_mode==3 || !hreg[0x8014/4]);           /* registers put back */
     }

@@ -188,9 +188,9 @@ To report a problem, turn **Debug** ON, repeat the session, and include the
 
 - Frames follow each other without a gap at every shutter, so moving lights
   leave trails without cuts.
-- Dark frames are subtracted by the CPU: with many short Live Bulb frames
-  that takes longer than the exposure itself (about 3 s per dark frame at
-  0.5 s).
+- Live Bulb dark frames take as long as the exposure itself. With short
+  shutters the picture waits on the card meanwhile as `LVTMnnnn.DNG`, which is
+  deleted at the end, so keep about 33 MB more free.
 - The camera needs about 4 s more before the first frame ("Tactical
   delay..."): it lets the camera get a frame it always cuts short out of the
   way, so no frame of your picture is lost.

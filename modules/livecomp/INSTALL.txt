@@ -1,4 +1,4 @@
-Live Composite / Live Bulb v1.0 (LCM73) - Canon EOS M firmware 2.0.2
+Live Composite / Live Bulb v1.1 (LCM75) - Canon EOS M firmware 2.0.2
 
 Olympus-style Live Composite and Live Bulb for the EOS M at full sensor
 resolution (5208x3478): the camera keeps exposing frames of the chosen
@@ -148,7 +148,8 @@ NOISE REDUCTION
    unprocessed picture is written first, the dark frames are summed in its
    place and saved, then the unprocessed picture is read back from the card
    and the dark sum subtracted. Without it, each dark frame is subtracted as
-   it arrives.
+   it arrives, or with short shutters the same is done with a temporary file
+   (see HARDWARE MERGE).
 
 BATTERY
 When the battery indicator drops to its last (red) level during a session,
@@ -165,9 +166,12 @@ instead with a shutter of at least 2 s (Live Bulb 2.5 s) and says so ("No
 hardware merge: shutter 2 s"). If it fails during a session, one with short
 frames stops and saves ("Hardware merge failed: stopping"); one with longer
 frames goes on with the CPU.
-Dark frames are always subtracted by the CPU: after a Live Bulb with many
-short frames they take longer than the exposure (about 3 s per dark frame at
-0.5 s). For a clean dark frame run use fewer, longer frames.
+The dark frames of a Live Bulb are added up the same way (from 3 frames on,
+at shutters up to 3 s; longer ones leave the CPU enough time), so they take as
+long as the exposure. The light picture waits on the card meanwhile as
+LVTMnnnn.DNG and is deleted once the result is saved: keep about 33 MB more
+free. If a session is interrupted, that file is your picture without dark
+frame subtraction.
 
 LIVE BULB EXPOSURE
 In Live Bulb the image keeps getting brighter: n frames of t seconds give

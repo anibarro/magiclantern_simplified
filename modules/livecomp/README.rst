@@ -38,18 +38,15 @@ livecomp.mo. The validation core is never included in the install ZIP.
 Validation
 ----------
 
-Camera-tested on an EOS M 2.0.2: full-res composites with 2, 2.5, 3, 4, 5, 6
-and 10 s shutters (LCM23-LCM64), exact merges, LCD preview, focus-pixel fix,
-white balance and DNG. Live Bulb: 2.5, 3, 4, 6, 15 and 50 s frames (LCM55-LCM66,
-2.0-2.3 s per added frame), column correction, dark-frame subtraction (in place
-and with Save unprocessed) and single-frame bulbs; composite dark frame
-(LCM61, 6 s); the LCM62/63 start-up delay against the recurring partial
-frame (confirmed). LCM64: ARM merge (1.5 s per frame), preview copy by EDMAC.
-LCM65/66: ARM Live Bulb add (2.0 s). LCM67/68: DNG 1.9 s, MLV 0.9 s.
-LCM72: hardware merge, sessions with 0.5 s frames. Host tests cover the register rewriting, a
-simulated session (incl. dark frames, the late timer latch, a simulated
-Canon abort), the merge/sum/subtract kernels, the column correction, the
-DNG and MLV writers, the key gating and the ARM structure layouts.
+Camera-tested on an EOS M 2.0.2: full-res composites with 0.5, 2, 2.5, 3, 4,
+5, 6 and 10 s shutters, exact merges, LCD preview, focus-pixel fix, white
+balance and DNG. Live Bulb: 2.5, 3, 4, 6, 15 and 50 s frames, column
+correction, dark-frame subtraction (in place and with Save unprocessed) and
+single-frame bulbs; composite dark frame; hardware merge (LCM72);
+hardware dark frames (LCM74). Host tests cover the register
+rewriting, a simulated session (incl. dark frames, the late timer latch, a
+simulated Canon abort), the merge/sum/subtract kernels, the column correction,
+the DNG and MLV writers, the key gating and the ARM structure layouts.
 
 Documentation
 -------------

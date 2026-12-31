@@ -284,6 +284,7 @@ struct frlv_result {
     /* LCM69: base frame first (wait for SET at 3 fps) and the on-screen info */
     unsigned base_first,info,base_wait_ms,resume_start,resume_ms;
     unsigned hw_want,hw_lost,hw_slowed;   /* LCM72: menu; failed during the session; shutter raised without it */
+    unsigned dark_hw,dark_tmp;            /* LCM74: dark frames summed in hardware; the light sum waits in LVTMnnnn.DNG */
     unsigned battery_guard;               /* LCM71: menu "Stop on low battery" */
     char dng[FIO_MAX_PATH_LENGTH],log[FIO_MAX_PATH_LENGTH],mlv[FIO_MAX_PATH_LENGTH];
 };
@@ -397,9 +398,9 @@ static void write_log(const struct frlv_result *r,const char *status)
     n=snprintf(t,sizeof(t),"Merge_code_preview_copy: c,memcpy\n");
 #endif
     ok&=write_text(f,t,n);
-    n=snprintf(t,sizeof(t),"Dark_want_orig_state_frames_partials_lost_wait_ms_sep_origsaved_darksaved_origread_black_merge_us_end_wait_ms: %d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
+    n=snprintf(t,sizeof(t),"Dark_want_orig_state_frames_partials_lost_wait_ms_sep_origsaved_darksaved_origread_black_merge_us_end_wait_ms_hw_tmp: %d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
         r->dark_want,r->save_orig,r->dark_state,r->dark_frames,r->dark_partials,r->dark_lost,r->dark_wait_ms,r->dark_sep,
-        r->orig_saved,r->dark_saved,r->orig_read,r->dark_black,r->dark_merge_us,r->end_wait_ms);
+        r->orig_saved,r->dark_saved,r->orig_read,r->dark_black,r->dark_merge_us,r->end_wait_ms,r->dark_hw,r->dark_tmp);
     ok&=write_text(f,t,n);
     n=snprintf(t,sizeof(t),"Save_format_dng_ms_swap_ms_write_ms_chunk_kb_in_place_mlv_saved_ms_write_ms_size: %d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n"
         "Save_orig_ms_dark_ms_load_ms: %d,%d,%d\nMLV: %s\n",
@@ -942,6 +943,12 @@ static void preview_hold(struct frlv_result *r,const uint8_t *acc,const volatile
  *  - Save unprocessed ON: the light sum is first saved (LVBRnnnn.DNG), the
  *    dark frames are summed in the same buffer (saved as LVDKnnnn.DNG at
  *    the end) and the light sum is read back from the card to subtract.
+ *  - LCM74, Live Bulb with frames too short for the CPU (it needs ~2 s per
+ *    dark frame): the second way with a temporary LVTMnnnn.DNG, and the image
+ *    pipeline sums the dark frames (0.12 s, the same job as the light
+ *    frames). So a dark frame takes one shutter time, and the CPU subtracts
+ *    only once, which keeps clipped pixels clipped. The temporary file is
+ *    deleted after the result is saved.
  * SET during the dark frames stops after the current one (fewer darks). */
 /* LCM61, Live Composite: ONE dark frame at the session shutter. A maximum
  * keeps each pixel from one frame, so hot pixels and dark current are in it
@@ -952,6 +959,9 @@ static void preview_hold(struct frlv_result *r,const uint8_t *acc,const volatile
 enum { DK_OFF=0,DK_SKIPPED=1,DK_FAILED=2,DK_DONE=3,DK_PARTIAL=4 };
 static const char *orig_prefix(const struct frlv_result *r) { return r->mode==LC_MODE_BULB ? "LVBR":"LVCR"; }
 static const char *dark_prefix(const struct frlv_result *r) { return r->mode==LC_MODE_BULB ? "LVDK":"LVCK"; }
+#define FRLV_TMP_PREFIX "LVTM"
+/* Where the light sum waits while acc holds the dark sum. */
+static const char *light_prefix(const struct frlv_result *r) { return r->dark_tmp ? FRLV_TMP_PREFIX:orig_prefix(r); }
 #define FRLV_DARK_COUNTDOWN_MS 10000u
 static void path_prefix(char *dst,unsigned size,const char *src,const char *prefix)
 {
@@ -960,12 +970,14 @@ static void path_prefix(char *dst,unsigned size,const char *src,const char *pref
     if (L>=12) memcpy(dst+L-12,prefix,4);
 }
 /* One frame into dst in FRLV_BANDS bands: kind 0 copy, 1 add, 2 subtract.
+ * from: the pairs before it are already done (hardware job cut short).
  * Returns the bands lost to the next readout (only when it is armed). */
-static unsigned merge_frame(const struct frlv_result *r,uint8_t *dst,const uint8_t *src,const uint8_t *cap,unsigned kind,unsigned black)
+static unsigned merge_frame(const struct frlv_result *r,uint8_t *dst,const uint8_t *src,const uint8_t *cap,unsigned kind,unsigned black,unsigned from)
 {
     const unsigned pairs=r->bytes/28,white=frlv_white(black);
     for (unsigned b=0;b<FRLV_BANDS;b++) {
-        const unsigned b0=pairs*b/FRLV_BANDS,b1=pairs*(b+1)/FRLV_BANDS;
+        const unsigned b0=MAX(from,pairs*b/FRLV_BANDS),b1=pairs*(b+1)/FRLV_BANDS;
+        if (b0>=b1) continue;
         unsigned off=in_flight ? edmac_get_pointer(raw_write_chan)-physical(cap):0;
         if (off && off<=r->bytes && off>b0*28) return FRLV_BANDS-b;
         if (kind==0) memcpy(dst+b0*28,src+b0*28,(b1-b0)*28);
@@ -982,6 +994,15 @@ static void dark_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,const v
     const unsigned N=r->mode==LC_MODE_BULB ? r->merged:1u,t0=get_ms_clock();
     unsigned v=vsyncs,shown=~0u;
     r->dark_state=DK_SKIPPED;
+    /* Subtracted by the CPU also after hardware merges (it keeps clipped
+     * pixels clipped): ~2 s, whatever merge_max_us says. */
+    const unsigned merge_ms=(lchw.jobs ? MAX(r->merge_max_us/1000u,2100u):r->merge_max_us/1000u)+300u;
+    const unsigned k=(cfg.timer_a+1u)/1388u,readout_ms=150u*k+300u;
+    /* Arm the next dark frame before adding this one only if the add ends
+     * before the next readout starts writing (else every other frame). */
+    const unsigned overlap=merge_ms+readout_ms+300u<period_ms;
+    unsigned hw=lchw.on && is_bulb(r) && (r->save_orig || (N>=3u && !overlap));
+    unsigned c0=*cancel,tc=get_ms_clock();
     /* Save unprocessed: the light sum first (the buffer is reused). */
     if (r->save_orig) {
         static struct frlv_result orig;
@@ -989,8 +1010,16 @@ static void dark_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,const v
         orig=*r;path_prefix(orig.dng,sizeof(orig.dng),r->dng,orig_prefix(r));
         r->orig_saved=frlv_save_dng(&orig,acc,0);r->orig_save_ms=orig.save_ms;
         r->dark_sep=r->orig_saved;          /* else: subtract in place */
+        c0=*cancel;tc=get_ms_clock();
     }
-    const unsigned c0=*cancel,tc=get_ms_clock();
+    else if (hw) {                          /* during the countdown (~2 s) */
+        static struct frlv_result tmp;
+        show_text("COVER THE LENS: dark frames in 10 s  SET=skip");
+        tmp=*r;path_prefix(tmp.dng,sizeof(tmp.dng),r->dng,FRLV_TMP_PREFIX);
+        r->dark_sep=r->dark_tmp=frlv_save_dng(&tmp,acc,0);r->orig_save_ms=tmp.save_ms;
+        if (!r->dark_tmp) FIO_RemoveFile(tmp.dng);          /* no room on the card */
+    }
+    if (!r->dark_sep) hw=0;                 /* in place: only the CPU keeps clipped pixels clipped */
     for (;;) {
         const unsigned el=get_ms_clock()-tc;
         if (el>=FRLV_DARK_COUNTDOWN_MS) break;
@@ -1001,15 +1030,9 @@ static void dark_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,const v
         session_tick();
         msleep(50);
     }
-    const unsigned covered=get_ms_clock(),readout_ms=150u*((cfg.timer_a+1u)/1388u)+300u;
+    const unsigned covered=get_ms_clock();
     r->dark_state=DK_FAILED;
-    /* Arm the next dark frame before adding this one only if the add ends
-     * before the next readout starts writing (else every other frame). */
-    /* Subtracted by the CPU also after hardware merges (it keeps clipped
-     * pixels clipped): ~2 s, whatever merge_max_us says. */
-    const unsigned merge_ms=(lchw.jobs ? MAX(r->merge_max_us/1000u,2100u):r->merge_max_us/1000u)+300u;
-    const unsigned overlap=merge_ms+readout_ms+300u<period_ms;
-    const unsigned step_ms=overlap ? period_ms:(merge_ms/period_ms+2u)*period_ms;
+    const unsigned step_ms=overlap || hw ? period_ms:(merge_ms/period_ms+2u)*period_ms;
     snprintf(line,sizeof(line),"Dark: keep the lens covered (%dm%02ds)",(N+1)*step_ms/60000u,(N+1)*step_ms/1000u%60u);show_text(line);
     for (;;) {                                       /* the frame boundary to start at */
         v=vsyncs;
@@ -1052,7 +1075,7 @@ static void dark_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,const v
             break;
         }
         seen=frames_done;
-        const unsigned complete=!done_state && done_pointer==physical(cap)+r->bytes && guards_ok(cap,r->bytes);
+        const unsigned complete=!done_state && done_pointer==(unsigned)physical(cap)+r->bytes && guards_ok(cap,r->bytes);
         const unsigned last=r->dark_frames+1>=N || stop;
         if (!complete) {
             r->dark_partials++;
@@ -1060,15 +1083,38 @@ static void dark_capture(struct frlv_result *r,uint8_t *cap,uint8_t *acc,const v
             msleep(40);a0=get_ms_clock();arm_from_task();
             continue;
         }
-        if (!last && overlap) { msleep(40);a0=get_ms_clock();arm_from_task(); }
-        sync_caches();
-        const unsigned m0=(unsigned)get_us_clock();
-        const unsigned lost=merge_frame(r,acc,(const uint8_t *)physical(cap),cap,r->dark_frames ? kind_next:kind_first,black);
-        r->dark_merge_us=MAX(r->dark_merge_us,(unsigned)get_us_clock()-m0);
-        if (lost) { r->dark_lost++;break; }          /* rows already mixed: stop here */
+        unsigned from=0,cpu=1;
+        const unsigned was_hw=hw;
+        if (hw) {
+            /* As for the light frames: between the vsync and the readout,
+             * nothing armed. Too late for this frame: the next one. */
+            unsigned got,us;
+            v=vsyncs;preview_show();                 /* hide Canon's new frame */
+            while (((unsigned)get_us_clock()-last_vsync_us)/1000u<40u) msleep(1);
+            while (((unsigned)get_us_clock()-last_vsync_us)/1000u+LCHW_JOB_MS+LCHW_READOUT_MS*k>=period_ms &&
+                   zoom5() && !ml_shutdown_requested) {
+                const unsigned v1=vsyncs,t=get_ms_clock();
+                while (vsyncs==v1 && get_ms_clock()-t<period_ms+1000u) msleep(2);
+                msleep(40);
+            }
+            if (!zoom5() || ml_shutdown_requested) break;
+            cpu=hw_merge(r->dark_frames ? LCHW_SUM:LCHW_COPY,acc,cap,r,&got,&us)!=0;
+            if (lchw.unsafe) { *dma_uncertain=1;break; }
+            if (cpu) { hw=0;from=got/28u; }          /* the CPU does the rest and goes on */
+            else { r->dark_hw++;r->dark_merge_us=MAX(r->dark_merge_us,us); }
+        }
+        if (!last && overlap && !was_hw) { msleep(40);a0=get_ms_clock();arm_from_task(); }
+        if (cpu) {
+            sync_caches();
+            const unsigned m0=(unsigned)get_us_clock();
+            const unsigned lost=merge_frame(r,acc,(const uint8_t *)physical(cap),cap,r->dark_frames ? kind_next:kind_first,black,from);
+            r->dark_merge_us=MAX(r->dark_merge_us,(unsigned)get_us_clock()-m0);
+            if (lost) { r->dark_lost++;break; }      /* rows already mixed: stop here */
+        }
         r->dark_frames++;
         if (last) break;
-        if (!overlap) {                              /* next frame boundary, then arm */
+        if (!cpu) { a0=get_ms_clock();arm_from_task(); }     /* still before this frame's readout */
+        else if (!overlap || was_hw) {               /* next frame boundary, then arm */
             v=vsyncs;
             while (vsyncs==v && get_ms_clock()-a0<2*period_ms+3000u) msleep(10);
             msleep(40);a0=get_ms_clock();arm_from_task();
@@ -1585,8 +1631,8 @@ unsigned livecomp_frlv_run(struct card_info *card,const struct lc_frlv_options *
         msleep(50);
     }
     r.zoom_ms=get_ms_clock()-t0;r.zoom_done_ms=get_ms_clock();vd_zoom=vsyncs;
-    if (r.error) { msg="x5 zoom did not engage";goto restore; }
-    if (!wait_vsyncs(2,3*LC_FRR_ENTRY_MS+4000,cancel)) { r.error|=*cancel ? FE_CANCEL:FE_STALL;msg="No LV frames after switch";goto restore; }
+    if (r.error) { msg=*cancel ? "Stopped before the first frame":"x5 zoom did not engage";goto restore; }
+    if (!wait_vsyncs(2,3*LC_FRR_ENTRY_MS+4000,cancel)) { r.error|=*cancel ? FE_CANCEL:FE_STALL;msg=*cancel ? "Stopped before the first frame":"No LV frames after switch";goto restore; }
     r.top_left=shamem_read(0xC0F06800);r.bottom_right=shamem_read(0xC0F06804);
     if (diag) {
         r.reg_6008=shamem_read(0xC0F06008);r.reg_6010=shamem_read(0xC0F06010);
@@ -1744,12 +1790,15 @@ out:
     if (!r.unsafe && alloc[0] && !dark_sep) { fio_free(alloc[0]);alloc[0]=NULL;cap=NULL; }
     if (dark_sep && acc && !ml_shutdown_requested && get_ml_card()==card) {
         static struct frlv_result dr;
-        dr=r;dr.merged=r.dark_frames;dr.acc_black=ob_mean(&r,acc);r.dark_black=dr.acc_black;
-        path_prefix(dr.dng,sizeof(dr.dng),r.dng,dark_prefix(&r));
-        *status="Saving the dark frames";NotifyBox(60000,"Saving the dark frames...");
-        r.dark_saved=frlv_save_dng(&dr,acc,0);r.dark_save_ms=dr.save_ms;
+        r.dark_black=ob_mean(&r,acc);
+        if (!r.dark_tmp) {
+            dr=r;dr.merged=r.dark_frames;dr.acc_black=r.dark_black;
+            path_prefix(dr.dng,sizeof(dr.dng),r.dng,dark_prefix(&r));
+            *status="Saving the dark frames";NotifyBox(60000,"Saving the dark frames...");
+            r.dark_saved=frlv_save_dng(&dr,acc,0);r.dark_save_ms=dr.save_ms;
+        }
         static char lpath[FIO_MAX_PATH_LENGTH];
-        path_prefix(lpath,sizeof(lpath),r.dng,orig_prefix(&r));
+        path_prefix(lpath,sizeof(lpath),r.dng,light_prefix(&r));
         *status="Reading the unprocessed DNG";NotifyBox(60000,"Subtracting the dark frames...");
         uint8_t *light=(uint8_t *)physical(cap);
         const unsigned l0=get_ms_clock();
@@ -1764,8 +1813,8 @@ out:
             }
             acc=light;                                   /* the result; both buffers freed below */
         } else {
-            r.error|=FE_IO;r.dark_state=DK_FAILED;acc=NULL; /* no light sum in memory: LVBR is the result */
-            msg=is_bulb(&r) ? "Dark subtraction failed: see LVBR":"Dark subtraction failed: see LVCR";
+            r.error|=FE_IO;r.dark_state=DK_FAILED;acc=NULL; /* no light sum in memory: that file is the result */
+            msg=r.dark_tmp ? "Dark subtraction failed: see LVTM":is_bulb(&r) ? "Dark subtraction failed: see LVBR":"Dark subtraction failed: see LVCR";
         }
     }
     /* Save unprocessed without dark frames: the sum before any correction. */
@@ -1840,10 +1889,15 @@ out:
         if (!r.saved || (r.format && !r.mlv_saved)) r.error|=FE_IO;
         else r.stage=8;
     }
+    /* The temporary light sum: only once the result is safe on the card. */
+    if (r.dark_tmp && r.saved && !r.unsafe && !ml_shutdown_requested) {
+        static char tpath[FIO_MAX_PATH_LENGTH];
+        path_prefix(tpath,sizeof(tpath),r.dng,FRLV_TMP_PREFIX);FIO_RemoveFile(tpath);
+    }
     if (!r.unsafe) for (unsigned i=0;i<2;i++) if (alloc[i]) fio_free(alloc[i]);
     if (locked) gui_uilock(old_lock);
     if (power) powersave_permit();
-    if (r.unsafe) msg="DMA uncertain: reboot camera";
+    if (r.unsafe) msg=r.dark_tmp ? "Reboot camera; picture saved as LVTM":"DMA uncertain: reboot camera";
     else if (r.preview_only && r.merged && !(r.error&~FE_CANCEL)) {
         static char pv[64];
         snprintf(pv,sizeof(pv),"Preview: clipped %d.%d%%",r.clip_x10/10,r.clip_x10%10);
