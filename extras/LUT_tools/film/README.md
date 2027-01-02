@@ -25,8 +25,8 @@ datasheets, not graded by eye. Not compared with real film yet.
 | `E320T` | Kodak Ektachrome 320T | 3200 K | 320 | slide | Kodak E-145 |
 | `T64` | Fujichrome T64 | 3200 K | 64 | slide | Fujifilm AF3-178E |
 
-Copy them to `ML/XPAN/LUTS/`. XPan shows their names, such as
-*Portra 400*, from the line `# NAME: Portra 400` in each.
+An `XPAN=y` build puts them into its zip, in `ML/XPAN/LUTS/`. XPan shows their
+names, such as *Portra 400*, from the line `# NAME: Portra 400` in each.
 
 Turn **Use LUT WB** ON (*XPan > Custom LUT*): each file has a line with the
 light the film is made for, `# WB: 5500 K` (daylight) or `# WB: 3200 K` (lamps),

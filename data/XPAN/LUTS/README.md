@@ -12,10 +12,9 @@ Limits (src/xpan-native-cube.c and src/xpan-cube.c):
 
 * at most 64 files; the list is sorted by name. *LUTs in Live View* picks the
   ones to step through in Live View
-* a line `# NAME: Portra 400` among the first lines gives the name to show
-  instead of the file name
-* lines `# WB: 5500 K` and `# ISO: 400` before the numbers give the white
-  balance and ISO that *Use LUT WB* and *Use LUT ISO* set
+* optional comment lines at the top: `# NAME: Portra 400` (shown instead of the
+  file name), `# WB: 5500 K` and `# ISO: 400` (for *Use LUT WB* and *Use LUT
+  ISO*). Rules: *LUT file metadata* in [README-XPAN.md](../../../README-XPAN.md)
 * file name shorter than 48 characters, printable ASCII only
 * on FAT32 cards the camera lists only 8.3 names (`KODAK2~1.CUB` for
   `Kodak 2383.cube`), which XPan accepts. The full name is shown if it has at

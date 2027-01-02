@@ -70,7 +70,8 @@ software, so XPan is off there.
 * **AF box**: Canon's own, moved with the picture. Tap or drag in the picture
   to place it; it always stays inside the visible frame.
 * **Custom LUT**: any `.cube` file from `ML/XPAN/LUTS/` (up to 33^3), with
-  strength. It is converted into Canon's native colour table, so the look is
+  strength. 18 film looks are included. A LUT can bring its own name, white
+  balance and ISO (*LUT file metadata*, below). It is converted into Canon's native colour table, so the look is
   applied by the camera itself, to the JPEG and to Live View. While a LUT
   loads, a "Loading..." box shows its name in the middle of Live View. If a
   camera setting XPan sets (see above) still is not right after a few
@@ -89,7 +90,7 @@ software, so XPan is off there.
 * **Watermark** (SET: ON/OFF, PLAY: options): the XPan logo in the top-left
   or bottom-left corner, small (386 px) or big (776 px wide), in **Orange**
   (`ML/XPAN/WMARK_1.BIN`) or **White** (`WMARK_2.BIN`). With *LUT name* ON,
-  the name of the LUT applied to the photo (its file name without `.cube`)
+  the name of the LUT applied to the photo (its `# NAME:`, or its file name)
   is written to the right of the logo, centred on it, in the logo's colour
   (#ff3300 or white), with the OneSlot font from `ML/XPAN/WMFONT.BIN`. Long
   names are cut with "...". Nothing is written when no LUT was applied.
@@ -129,12 +130,11 @@ or any other grading tool that exports `.cube` LUTs.
   camera only sees the short 8.3 form of a file name, and a `.cube` extension
   already counts as long. Every `.cube` file still works, but its name is
   shortened: `MONO.cube` shows as `MONO`, `Cine Kodak.cube` as `CINEKO`. To
-  see a name in full in the menu, the HUD and the watermark, keep it to at most
-  6 characters before `.cube`, give the LUT a name (see below), or make the
-  file's `TITLE` line the same as its
-  name, as in `Kodak 2383.cube`: `TITLE "Kodak 2383"` (at most 31 characters).
-  The full names appear a few seconds after the start. exFAT cards (larger cards) show full names,
-  spaces included: `Cine Kodak.cube` appears as "Cine Kodak".
+  see a name in full, put it into the file as `# NAME:` (see *LUT file
+  metadata* below). A `TITLE` line that is the same as the file name does it
+  too, as in `Kodak 2383.cube`: `TITLE "Kodak 2383"`. exFAT cards (larger
+  cards) show full names, spaces included: `Cine Kodak.cube` appears as "Cine
+  Kodak".
 
 Copy the files to `ML/XPAN/LUTS/` and use *Refresh Cube list*, or restart the
 camera.
@@ -143,55 +143,68 @@ Ready-made looks of 18 films (Portra, Ektar, Gold, Superia, Pro 400H, Velvia,
 Provia, Ektachrome, Kodachrome, Tri-X; for the night Portra 800, Pro 800Z,
 Superia 1600, T-Max P3200 and the tungsten films Vision3 500T, Ektachrome 320T
 and T64), calculated from the
-manufacturers' datasheets, are in
-[extras/LUT_tools/film](extras/LUT_tools/film/README.md). They are not in the
-zip. Each has its white balance and ISO in it (see below).
+manufacturers' datasheets, are in the zip. What they are and how they were made:
+[extras/LUT_tools/film](extras/LUT_tools/film/README.md). They are made for
+*Tone base = Cineon log*.
 
-### Name of a LUT
+### LUT file metadata
 
-The display, the menu and the watermark show the file name, or the name in a
-comment line among the first lines of the file (512 characters), up to 31
-characters:
+A `.cube` file can carry three optional facts about itself, as comment lines
+above its numbers. XPan reads them; every other program ignores them.
 
 ```
+TITLE "Kodak Portra 400"
 # NAME: Portra 400
-```
-
-It costs no loading time: the name of the LUT in use is read with the LUT, the
-others one by one while the camera is idle. Until then, a few seconds after the
-start, they show their file names.
-
-### White balance and ISO of a LUT
-
-A film is made for one colour of light, mostly daylight of 5500 K, and shows
-every other light as it is. To get that, a `.cube` file can say which white
-balance it is made for, with a comment line before its numbers:
-
-```
 # WB: 5500 K
-```
-
-Any text editor can add it; other programs ignore the line. Values from 2500
-to 10000 K count, in steps of 100. Films for lamp light have 3200 K.
-
-The film's speed goes into a line of its own, as on the box:
-
-```
 # ISO: 400
+LUT_3D_SIZE 17
+0.05934 0.05946 0.06494
+...
 ```
 
-With *Custom LUT > Use LUT WB* ON, XPan sets the camera to that value while
-the LUT is in use, in photo and movie mode, and Canon's white balance shift to
-0. The display then says **LUT WB**, and the setting can't be changed there. Your own
-white balance comes back with a LUT that has no such line, with Custom LUT or
-XPan OFF, and with *Use LUT WB* OFF (the default), also after the camera was
-switched off in between.
+| Line | Meaning | Values | Used by |
+| --- | --- | --- | --- |
+| `# NAME: Portra 400` | name to show instead of the file name | up to 31 characters, plain ASCII | the photo display, the video selector, the menu, the watermark |
+| `# WB: 5500 K` | light the LUT is made for | 2500 to 10000, rounded to 100 K; the `K` may be left out | *Use LUT WB* |
+| `# ISO: 400` | speed of the film | 6 to 25600 | *Use LUT ISO* |
 
-*Custom LUT > Use LUT ISO* (OFF by default) does the same with the ISO; the
-display says **LUT ISO**. The camera is set to its value nearest to the film's:
-below ISO 100 to 100, and where Canon refuses a step between full stops (160,
-320, 500) to the nearest full stop. Only the setting changes, the look of the
-LUT is the same at every ISO.
+To add them to a LUT of your own, open it in a text editor (Notepad, TextEdit
+in plain text mode), put the lines at the top, save it under the same name and
+use *Refresh Cube list* on the camera.
+
+* Each fact has its own line, starting with `#`, with nothing else on it:
+  `# WB: 5500 K daylight` does not count. Capitals or not makes no difference,
+  and `=` works like `:`.
+* All lines must come before the first row of numbers, and `# NAME:` within the
+  first 512 characters of the file, so best right at the top.
+* Each line is optional. A LUT without them works as before.
+* They cost no loading time. The name of the LUT in use is read with the LUT,
+  the others one by one while the camera is idle; until then, a few seconds
+  after the start, those show their file names. The list stays sorted by file
+  name.
+
+Of the LUTs in the zip, the 18 film looks have all three lines. *Kodak 2383*
+and *Fujifilm 3513* are print films, without a white balance or ISO of their
+own.
+
+### Use LUT WB and Use LUT ISO
+
+A film is made for one colour of light, mostly daylight of 5500 K, for some
+films lamps of 3200 K, and shows every other light as it is. With *Custom LUT >
+Use LUT WB* ON, XPan sets the camera to the white balance in the LUT while it
+is in use, in photo and movie mode, and Canon's white balance shift to 0. A
+daylight film then turns a lamp-lit street orange, and a tungsten film turns
+daylight blue.
+
+*Custom LUT > Use LUT ISO* does the same with the ISO. The camera is set to its
+value nearest to the film's: below ISO 100 to 100, and where Canon refuses a
+step between full stops (160, 320, 500) to the nearest full stop. Only the
+setting changes, the look of the LUT is the same at every ISO.
+
+Both are OFF by default. While they are in use, the display says **LUT WB** and
+**LUT ISO**, and these two settings can't be changed there. Your own settings
+come back with a LUT that has no such line, with Custom LUT or XPan OFF, and
+with the option OFF, also after the camera was switched off in between.
 
 ### LUTs in Live View
 
@@ -215,7 +228,8 @@ ML/XPAN/WMARK_1.BIN        orange watermark logo (from extras/XPan_tools)
 ML/XPAN/WMARK_2.BIN        white watermark logo
 ML/XPAN/WMFONT.BIN         font for the LUT name next to the logo
 ML/XPAN/GRAIN.BIN          grain texture for Grain type = Canon
-ML/XPAN/LUTS/              your looks: every *.cube in data/XPAN/LUTS/
+ML/XPAN/LUTS/              looks: every *.cube in data/XPAN/LUTS/ and
+                           extras/LUT_tools/film/
 ```
 
 The zip contains **one module**, `lvgl_ui.mo` (the menu, see "LVGL menu"

@@ -57,7 +57,8 @@ $(addprefix $(BUILD_DIR)/,xpan-native-table.o xpan-cube.o xpan-lut.o): CFLAGS +=
 #   data/XPAN/*.BIN    WMARK_1/2.BIN (orange/white logo), WMFONT.BIN (LUT name
 #                      font), GRAIN.BIN (Canon grain texture)
 #   data/XPAN/LUTS/    user looks (*.cube); the folder is created even if empty
-# Shipped .cube names have at most 6 characters before the dot: on FAT32 cards
+#   extras/LUT_tools/film/*.cube   film looks, into ML/XPAN/LUTS/ as well
+# The tone bases' names have at most 6 characters before the dot: on FAT32 cards
 # the camera opens them through their 8.3 alias (NAME~1.CUB).
 # Rebuilt on every zip so files removed from the repository leave the card too.
 XPAN_DATA_DIR = $(TOP_DIR)/data/XPAN
@@ -65,6 +66,7 @@ zip_contents:: $(ZIP_DIR) | $(BUILD_DIR)
 	rm -rf $(ZIP_DIR)/ML/XPAN
 	mkdir -p $(ZIP_DIR)/ML/XPAN/LUTS
 	$(CP) $(XPAN_DATA_DIR)/*.cube $(XPAN_DATA_DIR)/*.BIN $(ZIP_DIR)/ML/XPAN/
+	$(CP) $(TOP_DIR)/extras/LUT_tools/film/*.cube $(ZIP_DIR)/ML/XPAN/LUTS/
 	find $(XPAN_DATA_DIR)/LUTS -maxdepth 1 -type f -iname '*.cube' -exec $(CP) {} $(ZIP_DIR)/ML/XPAN/LUTS/ \;
 # XPan is incompatible with almost every module, so ship only lvgl_ui (the
 # menu's look, doc/lvgl_ui/DESIGN.md), switched on by its .en file. This rule
