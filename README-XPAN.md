@@ -130,7 +130,8 @@ or any other grading tool that exports `.cube` LUTs.
   already counts as long. Every `.cube` file still works, but its name is
   shortened: `MONO.cube` shows as `MONO`, `Cine Kodak.cube` as `CINEKO`. To
   see a name in full in the menu, the HUD and the watermark, keep it to at most
-  6 characters before `.cube`, or make the file's `TITLE` line the same as its
+  6 characters before `.cube`, give the LUT a name (see below), or make the
+  file's `TITLE` line the same as its
   name, as in `Kodak 2383.cube`: `TITLE "Kodak 2383"` (at most 31 characters).
   The full names appear a few seconds after the start. exFAT cards (larger cards) show full names,
   spaces included: `Cine Kodak.cube` appears as "Cine Kodak".
@@ -145,6 +146,20 @@ and T64), calculated from the
 manufacturers' datasheets, are in
 [extras/LUT_tools/film](extras/LUT_tools/film/README.md). They are not in the
 zip. Each has its white balance and ISO in it (see below).
+
+### Name of a LUT
+
+The display, the menu and the watermark show the file name, or the name in a
+comment line among the first lines of the file (512 characters), up to 31
+characters:
+
+```
+# NAME: Portra 400
+```
+
+It costs no loading time: the name of the LUT in use is read with the LUT, the
+others one by one while the camera is idle. Until then, a few seconds after the
+start, they show their file names.
 
 ### White balance and ISO of a LUT
 

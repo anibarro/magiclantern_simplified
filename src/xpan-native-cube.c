@@ -114,14 +114,15 @@ void xpan_cube_display_name(char *name,unsigned size)
     if (title) snprintf(name,size,"%s",title);
     else cube_strip(name);
 }
-/* Read the title of one file whose long name the card can't give. Returns 1
- * while there may be more: one a call, so that nothing has to wait for 64. */
+/* Read the name to show of one file. Returns 1 while there may be more: one a
+ * call, so that nothing has to wait for 64. The LUT in use needs none of this,
+ * its name is taken while it loads. */
 int xpan_native_cube_read_title(struct card_info *card)
 {
     int i=card && list_state==XPAN_CUBE_LIST_READY ? cube_title_next():-1;
     if (i<0) return 0;
     char path[FIO_MAX_PATH_LENGTH];
-    const int size=512;
+    const int size=CUBE_HEAD_BYTES;
     int bytes=0;
     snprintf(path,sizeof(path),"%s:/ML/XPAN/LUTS/%s",card->drive_letter,cube_names[i]);
     char *text=fio_malloc(size);
@@ -290,6 +291,7 @@ static const char *cube_read(FILE *file,uint32_t bytes,struct xpan_cube_parser *
         for (uint32_t pos=0; pos<n; pos+=sizeof(buffer)) {
             unsigned part=MIN((uint32_t)sizeof(buffer),n-pos);
             memcpy(buffer,io+pos,part);
+            if (hash && !consumed && !pos) cube_read_title(cube_index,buffer,MIN(part,CUBE_HEAD_BYTES));
             if (hash) for (unsigned i=0; i<part; i++) *hash=(*hash^(unsigned char)buffer[i])*16777619u;
             if (!xpan_cube_feed(parser,buffer,part)) { error="Invalid Cube"; break; }
         }

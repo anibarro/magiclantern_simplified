@@ -13,7 +13,7 @@ IIE_NEG, IIE_SLIDE = .60, .35
 I = np.log10
 # Made for 3200 K (tungsten); all others are daylight films, calculated for D55
 T = {'5219', 't320', 't64'}
-NAMES = {                            # file name (6 characters, FAT32): film, kind, log H of 18% grey, ISO
+NAMES = {                            # file name (6 characters, in full on FAT32): film, kind, log H of 18% grey, ISO
  'PTR160': ('Kodak Portra 160', 'portra160', 'neg', -1.04, 160),   # Kodak's Log H Ref
  'PTR400': ('Kodak Portra 400', 'portra400', 'neg', -1.44, 400),
  'EKTAR':  ('Kodak Ektar 100', 'ektar100', 'neg', -.84, 100),
@@ -38,6 +38,10 @@ NAMES = {                            # file name (6 characters, FAT32): film, ki
 # the curve itself puts it: ISO 5800, 1.01 above the point 0.15 over the base;
 # ISO 2240, midway between 0.2 and 2.0 over it.  The same calculation gives Kodak's
 # own Log H Ref for the Portras, Ektar and Gold within 0.2 stops.
+SHOWN = dict(PTR160='Portra 160', PTR400='Portra 400', EKTAR='Ektar 100', GOLD='Gold 200', XTRA='Superia 400',
+    PRO400='Pro 400H', VELVIA='Velvia 50', PROVIA='Provia 100F', E100='Ektachrome E100', K64='Kodachrome 64',
+    TRIX='Tri-X 400', PTR800='Portra 800', PRO800='Pro 800Z', S1600='Superia 1600', V500T='Vision3 500T',
+    E320T='Ektachrome 320T', T64='Fujichrome T64', P3200='T-Max P3200')       # on the camera's screen
 b = 10**((95-685)*.002/.6)           # as in build_tools/xpan_cineon_base_v7.py
 lin = lambda c: np.clip((10**((c*1023-685)/300)-b)/(1-b), 0, None)
 cineon = lambda l: np.clip((685+300*np.log10(np.clip(l, 0, None)*(1-b)+b))/1023, 0, 1)
@@ -64,6 +68,6 @@ if __name__ == '__main__':
     for n, (x, look) in build()[1].items():
         v = cube(look); t, f, _, _, iso = NAMES[n]
         # WB and ISO: XPan sets the camera to them (Use LUT WB, Use LUT ISO).
-        open('%s/%s.cube' % (out, n), 'w').write('\n'.join(['TITLE "%s"' % t, '# XPan, Tone base = Cineon log; curves: %s' % C[f]['source'], '# WB: %d K' % (3200 if f in T else 5500), '# ISO: %d' % iso,
+        open('%s/%s.cube' % (out, n), 'w').write('\n'.join(['TITLE "%s"' % t, '# NAME: %s' % SHOWN[n], '# XPan, Tone base = Cineon log; curves: %s' % C[f]['source'], '# WB: %d K' % (3200 if f in T else 5500), '# ISO: %d' % iso,
             'LUT_3D_SIZE 17', 'DOMAIN_MIN 0 0 0', 'DOMAIN_MAX 1 1 1']+['%.5f %.5f %.5f' % tuple(r) for r in v])+'\n')
         print(n, t)
