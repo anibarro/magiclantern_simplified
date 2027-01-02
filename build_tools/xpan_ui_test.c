@@ -3,11 +3,12 @@
  *   src/xpan-af-box.inc       finding, moving and erasing Canon's AF box
  *   src/xpan-canon-keep.inc   the saved copy of the user's Canon settings
  *   src/xpan-lut-list.inc     the LUT list and the choice for Live View
- *   src/xpan-lut-wb.inc       the LUT's white balance, and the user's after it
+ *   src/xpan-lut-wb.inc       the LUT's white balance and ISO, and the user's after them
  * and a simulated 65:24 screen for the box. No camera is needed. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdint.h>
 #define MIN(a,b) ((a)<(b) ? (a):(b))
 #define MAX(a,b) ((a)>(b) ? (a):(b))
@@ -21,12 +22,14 @@
 #include "../src/xpan-lut-list.inc"
 /* The camera for xpan-lut-wb.inc: takes a request when the clock moves on */
 #include "xpan_sim_defs.inc"
-enum { PROP_WB_MODE_LV,PROP_WB_MODE_PH };
-static struct { unsigned wb_mode,kelvin,raw_picstyle; int8_t wbs_gm,wbs_ba; } lens_info,asked;
-static int shooting_mode=SHOOTMODE_M,movie,clock_ms=1000,refuse_custom,asks;
+enum { PROP_WB_MODE_LV,PROP_WB_MODE_PH,PROP_ISO };
+#define MIN_ISO 72
+#define MAX_ISO 128
+static struct { unsigned wb_mode,kelvin,raw_picstyle,raw_iso; int8_t wbs_gm,wbs_ba; } lens_info,asked;
+static int shooting_mode=SHOOTMODE_M,movie,clock_ms=1000,refuse_custom,asks,thirds=1,iso_max=128;
 static int is_movie_mode(void) { return movie; }
 static int get_ms_clock(void) { return clock_ms; }
-static void prop_request_change(int p,const int *v,int n) { (void)n; if (p==PROP_WB_MODE_LV) { asks++; if (!refuse_custom || *v!=WB_CUSTOM) asked.wb_mode=*v; } }
+static void prop_request_change(int p,const int *v,int n) { (void)n; if (p==PROP_ISO) { asks++; if (*v<=iso_max && (thirds || !(*v&7))) asked.raw_iso=*v; } if (p==PROP_WB_MODE_LV) { asks++; if (!refuse_custom || *v!=WB_CUSTOM) asked.wb_mode=*v; } }
 static void lens_set_kelvin_value_only(int k) { asked.kelvin=k; }
 static void lens_set_kelvin(int k) { asks++; asked.wb_mode=WB_KELVIN; asked.kelvin=k; }
 static void lens_set_wbs_gm(int v) { asked.wbs_gm=v; }
@@ -147,6 +150,63 @@ static void test_white_balance(void)
     canon_kept_d=1|(0<<1)|(900<<5); workflow_recall_canon(); CHECK(!previous_wb.saved);
     canon_kept_d=-1; workflow_recall_canon(); CHECK(!previous_wb.saved); canon_kept_d=0;
 }
+static void iso_worker(int iso,int passes)
+{
+    while (passes--) { workflow_iso(iso); clock_ms+=100; lens_info=asked; }
+}
+static void test_iso(void)
+{
+    /* film speeds and the camera's codes, in 1/3 and in full stops */
+    static const struct { int iso,code,full; } c[]={{6,72,72},{50,72,72},{64,72,72},{100,72,72},{125,75,72},{160,77,80},{200,80,80},
+        {320,85,88},{400,88,88},{500,91,88},{800,96,96},{1000,99,96},{1600,104,104},{3200,112,112},{12800,128,128},{25600,128,128}};
+    for (unsigned i=0;i<sizeof(c)/sizeof(*c);i++)
+        CHECK(workflow_iso_code(c[i].iso,0)==c[i].code && workflow_iso_code(c[i].iso,1)==c[i].full);
+    for (int user=0;user<=104;user=user ? user+32:72) for (thirds=0;thirds<2;thirds++) {
+        wb_camera(WB_AUTO,5200,0,0); lens_info.raw_iso=user; asked=lens_info;
+        iso_worker(0,3); CHECK((int)lens_info.raw_iso==user && !canon_kept_e);
+        asks=0; iso_worker(3200,20); CHECK(lens_info.raw_iso==112 && asks==1 && xpan_native_look_iso_held());
+        /* a speed between full stops, whether Canon takes it or not */
+        iso_worker(500,60); CHECK(lens_info.raw_iso==(thirds ? 91u:88u));
+        asked.raw_iso=80; lens_info=asked; iso_worker(500,8); CHECK(lens_info.raw_iso==(thirds ? 91u:88u));
+        asks=0; iso_worker(500,60); CHECK(!asks);
+        /* power cycle */
+        CHECK(canon_kept_e>0); memset(&previous_iso,0,sizeof(previous_iso)); lut_iso=0; workflow_recall_canon();
+        iso_worker(400,9); CHECK(lens_info.raw_iso==88);
+        shooting_mode=SHOOTMODE_M+20; iso_worker(0,9); CHECK(previous_iso.saved); shooting_mode=SHOOTMODE_M;
+        iso_worker(0,9); CHECK((int)lens_info.raw_iso==user && !canon_kept_e && !xpan_native_look_iso_held());
+        asked.raw_iso=96; lens_info=asked; iso_worker(0,9); CHECK(lens_info.raw_iso==96);
+    }
+    thirds=1;
+    /* The user's ISO is not there in movie mode: it comes back in photo mode,
+     * and meanwhile the movie's can be changed. */
+    lens_info.raw_iso=128; asked=lens_info; iso_worker(400,5); movie=1; iso_max=112; iso_worker(400,5); iso_worker(0,60);
+    CHECK(previous_iso.saved && canon_kept_e); asked.raw_iso=80; lens_info=asked; iso_worker(0,60); CHECK(lens_info.raw_iso==80);
+    movie=0; iso_max=128; iso_worker(0,9); CHECK(lens_info.raw_iso==128 && !previous_iso.saved && !canon_kept_e);
+    /* refused in photo mode too: given up */
+    iso_worker(400,5); iso_max=112; iso_worker(0,60); CHECK(!previous_iso.saved && !canon_kept_e); iso_max=128;
+    canon_kept_e=1|(40<<1); workflow_recall_canon(); CHECK(!previous_iso.saved);
+    canon_kept_e=-1; workflow_recall_canon(); CHECK(!previous_iso.saved); canon_kept_e=0;
+}
+static const char *title_of(const char *alias,const char *text)
+{
+    cube_count=1; cube_index=0; cube_titles[0][0]=0; strcpy(cube_names[0],alias);
+    if (cube_title_next()!=0) return "not asked";
+    cube_read_title(0,text,strlen(text)); CHECK(cube_title_next()<0);
+    const char *t=cube_title(alias); return t ? t:"";
+}
+static void test_titles(void)
+{
+    CHECK(!strcmp(title_of("KODAK2~1.CUB","TITLE \"Kodak 2383\"\nLUT_3D_SIZE 17\n"),"Kodak 2383"));
+    CHECK(!strcmp(title_of("FUJIFI~12.CUB","# a\r\n#\r\nTITLE \"Fujifilm 3513\"\r\n"),"Fujifilm 3513"));
+    CHECK(!strcmp(title_of("AB2C~1.CUB","TITLE \"a.b 2c\"\n"),"a.b 2c"));
+    /* another title, none, one cut off or too long: the alias stays */
+    static const char *const no[]={"TITLE \"Generated by Resolve\"\n","TITLE \"Kodak\"\n","TITLE \"\"\n","TITLE \"Kodak 2383","TITLE \"","TITLE","",
+        "LUT_3D_SIZE 17\n0 0 0","TITLE \"Kodak 2383 and a very long description\"\n","TITLE \"Kodak\t2383\"\n"};
+    for (unsigned i=0;i<sizeof(no)/sizeof(*no);i++) CHECK(!*title_of("KODAK2~1.CUB",no[i]));
+    /* names the card gives in full need no title */
+    CHECK(!strcmp(title_of("Kodak 2383.cube",""),"not asked")); CHECK(!strcmp(title_of("KODAK.CUB",""),"not asked"));
+    cube_count=0; memset(cube_titles,0,sizeof(cube_titles));
+}
 static void test_lut_list(void)
 {
     CHECK(cube_step(0,3,1)==0 && !cube_live_reach());
@@ -261,7 +321,7 @@ static void test_box(void)
 
 int main(void)
 {
-    test_values(); test_keep(); test_white_balance(); test_lut_list(); test_box();
+    test_values(); test_keep(); test_white_balance(); test_iso(); test_titles(); test_lut_list(); test_box();
     printf(failed ? "XPan controls and AF box: %d FAILED\n":"XPan controls and AF box: all checks passed\n",failed);
     return failed!=0;
 }

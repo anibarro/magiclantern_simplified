@@ -79,9 +79,10 @@ static void set_shooting_mode(int m) { shooting_mode=m; }
 static void xpan_photo_capture_format_set(int q) { pic_quality=q; }
 static void xpan_native_look_step_cube(int s) { looks+=s; }
 static void xpan_photo_hud_refresh(void);
-static int wb_held;
+static int wb_held,iso_held;
+int xpan_native_look_iso_held(void) { return iso_held; }
 int xpan_native_look_wb_held(void) { return wb_held; }
-int xpan_hud_controls_field_enabled(int f) { return f!=XPAN_HUD_FOCUS && !(f==XPAN_HUD_WB && wb_held); }
+int xpan_hud_controls_field_enabled(int f) { return f!=XPAN_HUD_FOCUS && !(f==XPAN_HUD_WB && wb_held) && !(f==XPAN_HUD_ISO && iso_held); }
 static void mpu_send_value(int id, int value);
 #include "xpan_controls_cut.inc"
 static void xpan_photo_hud_refresh(void) { redraws++; shown=xpan_hud_controls_value(hud_field,field_current(hud_field)); }
@@ -187,6 +188,9 @@ int main(void)
     CHECK(lens_info.wb_mode!=WB_KELVIN); lens_info.wb_mode=WB_FLASH; wb_taps=1; run(900); CHECK(lens_info.wb_mode==WB_KELVIN);
     wb_taps=1; run(900); CHECK(lens_info.wb_mode==WB_AUTO);
     lens_info.wb_mode=WB_CUSTOM; wheel_clicks=1; run(900); CHECK(lens_info.wb_mode==WB_AUTO);
+    /* The film's ISO: the dial leaves it alone too. */
+    hud_field=XPAN_HUD_ISO; lens_info.raw_iso=91; iso_held=1; wheel_clicks=1; run(300); CHECK(lens_info.raw_iso==91);
+    iso_held=0; wheel_clicks=1; run(300); CHECK(lens_info.raw_iso==96); hud_field=XPAN_HUD_WB;
     /* The LUT's white balance: the dial leaves it alone, and it does not become the last Kelvin value. */
     lens_info.wb_mode=WB_KELVIN; lens_info.kelvin=4300; run(100);
     wb_held=1; lens_info.kelvin=5500; wheel_clicks=1; run(300); CHECK(lens_info.kelvin==5500);

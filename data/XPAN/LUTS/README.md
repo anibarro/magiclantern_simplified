@@ -12,13 +12,14 @@ Limits (src/xpan-native-cube.c and src/xpan-cube.c):
 
 * at most 64 files; the list is sorted by name. *LUTs in Live View* picks the
   ones to step through in Live View
-* a line `# WB: 5500 K` before the numbers gives the white balance that
-  *Use LUT WB* sets
+* lines `# WB: 5500 K` and `# ISO: 400` before the numbers give the white
+  balance and ISO that *Use LUT WB* and *Use LUT ISO* set
 * file name shorter than 48 characters, printable ASCII only
-* on FAT32 cards the camera lists only 8.3 names (`KODAK~1.CUB` for
-  `KODAK.cube`), which XPan accepts; names of at most 6 characters before
-  `.cube` (like the samples here) are shown in full; exFAT cards show full
-  names, spaces included
+* on FAT32 cards the camera lists only 8.3 names (`KODAK2~1.CUB` for
+  `Kodak 2383.cube`), which XPan accepts. The full name is shown if it has at
+  most 6 characters before `.cube`, or if the file's `TITLE` line is the same
+  name (`TITLE "Kodak 2383"`, at most 31 characters). exFAT cards show full
+  names
 * `LUT_3D_SIZE` 2..33 (17 recommended: every look is resampled onto Canon's
   10x10x10 table), `DOMAIN_MIN 0 0 0` / `DOMAIN_MAX 1 1 1`, file up to 4 MB
 * input is Rec.709 / sRGB, the same as for any display-referred look. With

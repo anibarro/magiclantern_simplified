@@ -124,25 +124,29 @@ or any other grading tool that exports `.cube` LUTs.
   out softer than in Resolve.
 * **Format limits.** One 3D LUT per file: no 1D or shaper LUTs, and
   `DOMAIN_MIN 0 0 0` / `DOMAIN_MAX 1 1 1` with output values between 0 and 1.
-  At most 16 files, with plain ASCII names under 48 characters.
+  At most 64 files, with plain ASCII names under 48 characters.
 * **FAT32 cards** (cards of 32 GB or less formatted in the camera): the
   camera only sees the short 8.3 form of a file name, and a `.cube` extension
   already counts as long. Every `.cube` file still works, but its name is
-  shortened: `KODAK.cube` shows as `KODAK`, `Cine Kodak.cube` as `CINEKO`.
-  Keep names to at most 6 characters before `.cube` to see them in full in the
-  menu, the HUD and the watermark. exFAT cards (larger cards) show full names,
+  shortened: `MONO.cube` shows as `MONO`, `Cine Kodak.cube` as `CINEKO`. To
+  see a name in full in the menu, the HUD and the watermark, keep it to at most
+  6 characters before `.cube`, or make the file's `TITLE` line the same as its
+  name, as in `Kodak 2383.cube`: `TITLE "Kodak 2383"` (at most 31 characters).
+  The full names appear a few seconds after the start. exFAT cards (larger cards) show full names,
   spaces included: `Cine Kodak.cube` appears as "Cine Kodak".
 
 Copy the files to `ML/XPAN/LUTS/` and use *Refresh Cube list*, or restart the
 camera.
 
-Ready-made looks of 11 photo films (Portra, Ektar, Gold, Superia, Pro 400H,
-Velvia, Provia, Ektachrome, Kodachrome, Tri-X), calculated from the
+Ready-made looks of 18 films (Portra, Ektar, Gold, Superia, Pro 400H, Velvia,
+Provia, Ektachrome, Kodachrome, Tri-X; for the night Portra 800, Pro 800Z,
+Superia 1600, T-Max P3200 and the tungsten films Vision3 500T, Ektachrome 320T
+and T64), calculated from the
 manufacturers' datasheets, are in
 [extras/LUT_tools/film](extras/LUT_tools/film/README.md). They are not in the
-zip. Each has its white balance in it (see below).
+zip. Each has its white balance and ISO in it (see below).
 
-### White balance of a LUT
+### White balance and ISO of a LUT
 
 A film is made for one colour of light, mostly daylight of 5500 K, and shows
 every other light as it is. To get that, a `.cube` file can say which white
@@ -153,7 +157,13 @@ balance it is made for, with a comment line before its numbers:
 ```
 
 Any text editor can add it; other programs ignore the line. Values from 2500
-to 10000 K count, in steps of 100.
+to 10000 K count, in steps of 100. Films for lamp light have 3200 K.
+
+The film's speed goes into a line of its own, as on the box:
+
+```
+# ISO: 400
+```
 
 With *Custom LUT > Use LUT WB* ON, XPan sets the camera to that value while
 the LUT is in use, in photo and movie mode, and Canon's white balance shift to
@@ -161,6 +171,12 @@ the LUT is in use, in photo and movie mode, and Canon's white balance shift to
 white balance comes back with a LUT that has no such line, with Custom LUT or
 XPan OFF, and with *Use LUT WB* OFF (the default), also after the camera was
 switched off in between.
+
+*Custom LUT > Use LUT ISO* (OFF by default) does the same with the ISO; the
+display says **LUT ISO**. The camera is set to its value nearest to the film's:
+below ISO 100 to 100, and where Canon refuses a step between full stops (160,
+320, 500) to the nearest full stop. Only the setting changes, the look of the
+LUT is the same at every ISO.
 
 ### LUTs in Live View
 
@@ -259,7 +275,7 @@ behind `CONFIG_XPAN`. Other cameras are unaffected (`CONFIG_EOSM`).
 | `src/xpan-af-box.inc` | lifting Canon's AF box from its back buffer, moving and erasing it |
 | `src/xpan-canon-keep.inc` | your own Canon settings, kept in the config file while XPan is ON |
 | `src/xpan-native-look.c`, `src/xpan-workflow.inc` | look menu and state machine (LUT, tone base, headroom, movie) |
-| `src/xpan-cube.c`, `src/xpan-lut.c`, `src/xpan-native-cube.c`, `src/xpan-native-table.c`, `src/xpan-lut-list.inc`, `src/xpan-lut-wb.inc` | `.cube` parsing, LUT list, white balance of a LUT, interpolation and conversion into Canon's native colour table |
+| `src/xpan-cube.c`, `src/xpan-lut.c`, `src/xpan-native-cube.c`, `src/xpan-native-table.c`, `src/xpan-lut-list.inc`, `src/xpan-lut-wb.inc` | `.cube` parsing, LUT list, white balance and ISO of a LUT, interpolation and conversion into Canon's native colour table |
 | `src/xpan-live-native.c`, `src/xpan-live-neutral*.inc` | the same table on the Live View / movie path |
 | `src/xpan-live-color-probe.c` | guarded hooks at Canon's LCD colour-transfer writes, used by the above |
 | `src/xpan-native-jpeg.c` | 65:24 crop of Canon's JPEG encoder and JPEG/CR2 metadata |

@@ -107,7 +107,8 @@ int xpan_photo_hud_is_enabled(void) { return hud_on; }
 int xpan_photo_ui_active(void) { return 1; }
 int xpan_photo_grid_mode(void) { return grid; }
 int xpan_photo_theme_color(void) { return COLOR_ORANGE; }
-static int wb_held;
+static int wb_held,iso_held;
+int xpan_native_look_iso_held(void) { return iso_held; }
 int xpan_native_look_wb_held(void) { return wb_held; }
 int xpan_native_look_loading(void) { return loading; }
 const char *xpan_native_look_blocked(void) { return blocked; }
@@ -122,7 +123,7 @@ int xpan_native_look_movie_lut_shown(void) { return 0; }
 void xpan_native_look_hud_label(char *n, unsigned ns, char *s, unsigned ss) { snprintf(n,ns,"PORTRA 400"); snprintf(s,ss,"100%%"); }
 static int selected=XPAN_HUD_SHUTTER;
 int xpan_hud_controls_field(void) { return selected; }
-int xpan_hud_controls_field_enabled(int f) { return f!=XPAN_HUD_FOCUS && !(f==XPAN_HUD_WB && wb_held); }
+int xpan_hud_controls_field_enabled(int f) { return f!=XPAN_HUD_FOCUS && !(f==XPAN_HUD_WB && wb_held) && !(f==XPAN_HUD_ISO && iso_held); }
 void xpan_hud_controls_debug(char *b, int n) { snprintf(b,n,"-"); }
 void xpan_hud_controls_events(char *b, int n) { snprintf(b,n,"-"); }
 int xpan_hud_controls_value(int f, int v) { return f==pending_field ? pending_value:v; }
@@ -296,7 +297,9 @@ int main(int argc, char **argv)
     shooting_mode=SHOOTMODE_M; lens_info.raw_shutter=16; lens_info.raw_iso=128; lens_info.iso=12800; frame(20); shot(out,"m_long");
     /* Use LUT WB: the cell says whose white balance it is, at once. */
     memcpy(before,real_,sizeof(real_)); wb_held=1; lens_info.kelvin=5500; frame(10);
-    CHECK(memcmp(before,real_,sizeof(real_))); shot(out,"lut_wb"); wb_held=0;
+    CHECK(memcmp(before,real_,sizeof(real_))); shot(out,"lut_wb");
+    memcpy(before,real_,sizeof(real_)); iso_held=1; lens_info.raw_iso=91; lens_info.iso=500; frame(10);
+    CHECK(memcmp(before,real_,sizeof(real_))); shot(out,"lut_wb_iso"); wb_held=iso_held=0;
     /* Without memory for the strip: the old way still works. */
     xpan_ui_memory(0); free_memory=100000; clock_ms+=5000; canon_draw(); frame(20); frame(700);
     CHECK(xpan_photo_af_source()==2); CHECK(real_[400*BMPPITCH+3]==COLOR_BLACK); shot(out,"no_memory");

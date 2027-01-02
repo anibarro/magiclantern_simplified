@@ -222,7 +222,7 @@ void xpan_native_look_hud_label(char *name, unsigned name_size, char *state, uns
     /* Copy RAM-only state; the LCD drawing task must never touch SD files. */
     const char *label=selected_look==3 ? xpan_native_cube_filename_after(cube_file_delta,cube_live_delta):"LUT OFF";
     snprintf(name,name_size,"%s",label);
-    if (selected_look==3) xpan_cube_display_name(name);
+    if (selected_look==3) xpan_cube_display_name(name,name_size);
     /* Canon's formatter consumes an argument even for literal%%. Copy the
      * percent as a%s argument instead. The HUD sub-label is strength only;
      * loading/LCD status remains in the XPan menu. */
@@ -236,7 +236,7 @@ int xpan_native_look_photo_lut(char *name, unsigned size)
      * the Cube; the Cube table only changes while the worker is idle. */
     if (!size || !matched || armed_look!=3) return 0;
     snprintf(name,size,"%s",xpan_native_cube_loaded_name());
-    xpan_cube_display_name(name);
+    xpan_cube_display_name(name,size);
     return name[0]!=0;
 }
 /* Video LUT selector (xpan-photo-hud.inc): Custom LUT on, two or more files
@@ -448,9 +448,16 @@ static MENU_SELECT_FUNC(request_live_preview)
     if (!workflow_menu_can_change() || selected_look!=3) return;
     live_preview_enabled=!live_preview_enabled; workflow_changed();
 }
+static const char *workflow_cube_name(char *name,unsigned size)
+{
+    snprintf(name,size,"%s",xpan_native_cube_filename());
+    xpan_cube_display_name(name,size);
+    return name;
+}
 static MENU_UPDATE_FUNC(cube_file_display)
 {
-    MENU_SET_VALUE("%s",xpan_native_cube_filename());
+    char name[48];
+    MENU_SET_VALUE("%s",workflow_cube_name(name,sizeof(name)));
     /* Status goes to the help line, never next to the value. */
     MENU_SET_HELP("%s%s",
         (cube_refresh_requested || cube_file_delta || cube_live_delta) ? "Queued. ":look_busy ? "Loading. ":"",
@@ -459,17 +466,26 @@ static MENU_UPDATE_FUNC(cube_file_display)
         xpan_native_cube_list_state()==XPAN_CUBE_LIST_EMPTY)
         MENU_SET_WARNING(MENU_WARN_ADVICE,"%s",xpan_native_cube_status());
 }
-/* Use LUT WB. The worker applies it (xpan-lut-wb.inc), no LUT is reloaded. */
-static int workflow_lut_kelvin(void)
+/* Use LUT WB and Use LUT ISO. The worker applies them (xpan-lut-wb.inc), no
+ * LUT is reloaded. */
+static void workflow_lut_settings(void)
 {
-    return use_lut_wb && selected_look==3 && (is_movie_mode() ? xpan_movie_enabled():xpan_photo_enabled()) ?
-        xpan_native_cube_kelvin():0;
+    int in_use=selected_look==3 && (is_movie_mode() ? xpan_movie_enabled():xpan_photo_enabled());
+    workflow_white_balance(in_use && use_lut_wb ? xpan_native_cube_kelvin():0);
+    workflow_iso(in_use && use_lut_iso ? xpan_native_cube_iso():0);
 }
 static MENU_UPDATE_FUNC(lut_wb_display)
 {
     int kelvin=xpan_native_cube_kelvin();
     if (kelvin) MENU_SET_HELP("This LUT is made for %d K. ON: the camera is set to it.",kelvin);
     else MENU_SET_HELP("This LUT has no white balance: yours is used.");
+    if (selected_look!=3) MENU_SET_WARNING(MENU_WARN_NOT_WORKING,"Only with Custom LUT ON.");
+}
+static MENU_UPDATE_FUNC(lut_iso_display)
+{
+    int iso=xpan_native_cube_iso();
+    if (iso) MENU_SET_HELP("This film has ISO %d. ON: the camera is set to it.",iso);
+    else MENU_SET_HELP("This LUT has no ISO: yours is used.");
     if (selected_look!=3) MENU_SET_WARNING(MENU_WARN_NOT_WORKING,"Only with Custom LUT ON.");
 }
 /* LUTs in Live View: one ON/OFF row per file. The rows exist from the start,
@@ -497,7 +513,7 @@ static MENU_UPDATE_FUNC(cube_live_row_display)
 {
     char name[48];
     snprintf(name,sizeof(name),"%s",xpan_native_cube_name((int *)entry->priv-xpan_native_cube_live()));
-    xpan_cube_display_name(name);
+    xpan_cube_display_name(name,sizeof(name));
     if (name[0]) MENU_SET_NAME("%s",name);
 }
 static MENU_UPDATE_FUNC(cube_live_display)
@@ -562,7 +578,7 @@ static void workflow_movie_lut(struct card_info *card)
     if (cube_reload_requested) { xpan_native_cube_invalidate(); cube_reload_requested=0; movie_lut_ready=0; }
     look_cancel=0;
     int loaded=xpan_native_cube_load(card,&look_cancel);
-    if (loaded || !look_cancel) workflow_white_balance(workflow_lut_kelvin());
+    if (loaded || !look_cancel) workflow_lut_settings();
     if (!loaded)
     { movie_lut_ready=0; movie_lut_failed=!look_cancel; movie_lut_status=xpan_native_cube_status(); return; }
     if (headroom_stops==1) workflow_base_load(card);
@@ -609,6 +625,8 @@ static struct menu_entry workflow_menu[]={
           .help="The LUT: a .cube file from ML/XPAN/LUTS." },
         { .name="Use LUT WB", .priv=&use_lut_wb, .max=1, .update=lut_wb_display,
           .help="Set the white balance the LUT is made for, if it has one." },
+        { .name="Use LUT ISO", .priv=&use_lut_iso, .max=1, .update=lut_iso_display,
+          .help="Set the ISO of the film the LUT is made for, if it has one." },
         { .name="LUTs in Live View", .select=menu_open_submenu, .select_Q=menu_open_submenu, .update=cube_live_display,
           .submenu_width=710, .submenu_height=450, .children=cube_live_menu,
           .help="Pick the LUTs to step through in Live View. Cube file has all." },
@@ -755,6 +773,9 @@ static void xpan_workflow_task(void *unused)
             if (gui_menu_shown()) menu_redraw();
         }
         if (!card) catalogue_card=NULL;
+        /* Long names for the display, one file a pass and only when idle. */
+        else if ((start_ms[START_READY] || get_ms_clock()-start>=3*START_LATEST_MS) && !RECORDING && workflow_menu_can_change() &&
+            xpan_native_cube_read_title(card) && gui_menu_shown()) menu_redraw();
         if (card && !preloaded) { preloaded=1; workflow_preload(card); }
         if (!canon_started)
         {
@@ -809,7 +830,7 @@ static void xpan_workflow_task(void *unused)
             look_status=enabled ? "XPan is photo mode only":"XPan OFF";
             workflow_set_phase("Restoring Canon base");
             workflow_restore_base();
-            workflow_white_balance(0);
+            workflow_white_balance(0); workflow_iso(0);
             if (!enabled && aspect_saved && xpan_image_aspect_ratio_valid==1)
             {
                 if (xpan_image_aspect_ratio!=previous_aspect)
@@ -881,7 +902,7 @@ static void xpan_workflow_task(void *unused)
         {
             /* A malformed/missing Cube is retried only on a new selection or
              * Refresh, rather than reopening the SD file every100ms. */
-            if (failed_request==workflow_request && prepared_card==card) { workflow_white_balance(0); continue; }
+            if (failed_request==workflow_request && prepared_card==card) { workflow_white_balance(0); workflow_iso(0); continue; }
             automatic_capture_ready=0; look_busy=1;
             unsigned request=workflow_request;
             look_cancel=0;
@@ -896,7 +917,7 @@ static void xpan_workflow_task(void *unused)
             /* Missing base is reported in the menu; capture then stays Neutral. */
             if (ok && selected_look==3 && headroom_stops==1) workflow_base_load(card);
             /* Before the long steps, so that it is in effect when they are done. */
-            if (ok) workflow_white_balance(workflow_lut_kelvin());
+            if (ok) workflow_lut_settings();
             if (ok && selected_look==3) {
                 workflow_set_phase("Building LCD look"); prepare_live_preview(card);
             }
@@ -922,7 +943,7 @@ static void xpan_workflow_task(void *unused)
             if (gui_menu_shown()) menu_redraw();
         }
         automatic_capture_ready=prepared==workflow_request && prepared_card==card;
-        workflow_white_balance(workflow_lut_kelvin());   /* a new Use LUT WB, or Canon's menu changed it */
+        workflow_lut_settings();   /* switched ON or OFF, or changed in Canon's menu */
         if (automatic_capture_ready) look_status="Ready; automatic crop and look";
         workflow_set_phase(look_status);
         struct card_info *shooting=get_shooting_card();

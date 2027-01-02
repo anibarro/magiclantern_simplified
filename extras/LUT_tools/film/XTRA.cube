@@ -1,6 +1,7 @@
 TITLE "Fujicolor Superia X-TRA 400"
 # XPan, Tone base = Cineon log; curves: Fujifilm AF3-0217E
 # WB: 5500 K
+# ISO: 400
 LUT_3D_SIZE 17
 DOMAIN_MIN 0 0 0
 DOMAIN_MAX 1 1 1

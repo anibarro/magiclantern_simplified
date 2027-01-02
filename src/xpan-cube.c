@@ -91,24 +91,29 @@ static void store(struct xpan_cube_parser *p,const uint16_t rgb[3])
     for (unsigned c=0; c<3; c++) p->rgb[p->components++]=rgb[c];
 }
 
-/* The white balance a LUT is made for: a comment line "# WB: 5500 K" before
- * the data, which every other program ignores. ':' and 'K' may be missing.
- * Canon's range and 100 K steps; any other comment means nothing. */
+/* The white balance and film speed a LUT is made for: comment lines
+ * "# WB: 5500 K" and "# ISO: 400" before the data, which every other program
+ * ignores. ':' and 'K' may be missing. Canon's Kelvin range and 100 K steps;
+ * the speed as on the film's box, the camera takes its nearest (ISO 64: 100).
+ * Any other comment means nothing. */
 static void comment(struct xpan_cube_parser *p)
 {
     const char *s=p->line;
     p->line[p->line_used]=0;
     if (p->components) return;
     while (space(*s)) s++;
-    if (lower(s[0])!='w' || lower(s[1])!='b') return;
-    s+=2;
+    int wb=lower(s[0])=='w' && lower(s[1])=='b';
+    if (!wb && (lower(s[0])!='i' || lower(s[1])!='s' || lower(s[2])!='o')) return;
+    s+=wb ? 2:3;
     while (space(*s) || *s==':' || *s=='=') s++;
-    unsigned kelvin=0;
-    while (*s>='0' && *s<='9' && kelvin<100000) kelvin=kelvin*10+(*s++-'0');
+    unsigned value=0;
+    while (*s>='0' && *s<='9' && value<100000) value=value*10+(*s++-'0');
     while (space(*s)) s++;
-    if (lower(*s)=='k') s++;
+    if (wb && lower(*s)=='k') s++;
     while (space(*s)) s++;
-    if (!*s && kelvin>=2500 && kelvin<=10000) p->kelvin=(kelvin+50)/100*100;
+    if (*s) return;
+    if (wb && value>=2500 && value<=10000) p->kelvin=(value+50)/100*100;
+    if (!wb && value>=6 && value<=25600) p->iso=value;
 }
 static int line(struct xpan_cube_parser *p)
 {

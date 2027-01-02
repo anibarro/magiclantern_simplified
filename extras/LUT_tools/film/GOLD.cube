@@ -1,6 +1,7 @@
 TITLE "Kodak Gold 200"
 # XPan, Tone base = Cineon log; curves: Kodak Alaris E-7022 (2-16)
 # WB: 5500 K
+# ISO: 200
 LUT_3D_SIZE 17
 DOMAIN_MIN 0 0 0
 DOMAIN_MAX 1 1 1

@@ -28,14 +28,17 @@ enum xpan_cube_list_state xpan_native_cube_list_state(void);
 void xpan_native_cube_invalidate(void);
 const char *xpan_native_cube_filename(void);
 const char *xpan_native_cube_filename_after(int delta,int live_delta);
-/* Display form of a Cube file name: no .cube/.CUB, no FAT32 "~1" suffix. */
-void xpan_cube_display_name(char *name);
+/* Display form of a Cube file name: no .cube/.CUB, no FAT32 "~1" suffix; the
+ * long name from the file's TITLE where a FAT32 card gives only an alias. */
+void xpan_cube_display_name(char *name,unsigned size);
+int xpan_native_cube_read_title(struct card_info *card);
 const char *xpan_native_cube_loaded_name(void);
 const char *xpan_native_cube_status(void);
 int xpan_native_cube_load(struct card_info *card,volatile int *cancel);
 const struct xpan_lut *xpan_native_cube_table(void);
 int xpan_native_cube_identity(void);
 int xpan_native_cube_kelvin(void);
+int xpan_native_cube_iso(void);
 unsigned xpan_native_cube_revision(void);
 int xpan_native_cube_save(struct card_info *card,unsigned number,
     const struct xpan_native_cube_stats *stats,unsigned strength,

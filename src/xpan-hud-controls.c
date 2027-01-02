@@ -61,6 +61,7 @@ extern int expo_override_active();
 void xpan_photo_capture_format_set(int quality);
 void xpan_native_look_step_cube(int delta);
 int xpan_native_look_wb_held(void);
+int xpan_native_look_iso_held(void);
 
 /* Left-to-right order of the HUD (the mode box sits top-left of the values). */
 /* FOCUS is display-only: the EOS M ignores ML's PROP_AF_MODE requests (v20). */
@@ -191,6 +192,7 @@ int xpan_hud_controls_field_enabled(int field)
         case XPAN_HUD_APERTURE:                             /* no electronic aperture, or auto */
             return lens_info.lens_exists && (mode==SHOOTMODE_M || mode==SHOOTMODE_AV);
         case XPAN_HUD_SHUTTER: return mode==SHOOTMODE_M || mode==SHOOTMODE_TV;
+        case XPAN_HUD_ISO: return !xpan_native_look_iso_held(); /* Use LUT ISO */
         case XPAN_HUD_WB: return !xpan_native_look_wb_held();   /* Use LUT WB */
         case XPAN_HUD_EV: return mode!=SHOOTMODE_M || !lens_info.raw_iso; /* M: Auto ISO only */
     }

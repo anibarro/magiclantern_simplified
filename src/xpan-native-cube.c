@@ -21,7 +21,7 @@ static unsigned cube_name_hash(const char *s)
 }
 static uint16_t *cube_rgb;
 static struct xpan_lut cube;
-static int cube_valid,cube_identity,cube_kelvin;
+static int cube_valid,cube_identity,cube_kelvin,cube_iso;
 static unsigned cube_revision;
 static struct card_info *cached_card;
 static char cached_name[CUBE_NAME_BYTES];
@@ -83,6 +83,8 @@ unsigned xpan_native_cube_live_reach(void) { return cube_count ? cube_live_reach
 const char *xpan_native_cube_name(unsigned i) { return i<cube_count ? cube_names[i]:""; }
 /* White balance the loaded Cube is made for (Kelvin), 0: not defined. */
 int xpan_native_cube_kelvin(void) { return cube_valid ? cube_kelvin:0; }
+/* Speed of the film the loaded Cube is made for (ISO), 0: not defined. */
+int xpan_native_cube_iso(void) { return cube_valid ? cube_iso:0; }
 /* Name of the Cube whose table is loaded (empty when none). */
 const char *xpan_native_cube_loaded_name(void) { return cube_valid ? cached_name:""; }
 unsigned xpan_native_cube_file_count(void) { return cube_count; }
@@ -93,9 +95,9 @@ const struct xpan_lut *xpan_native_cube_table(void) { return cube_valid ? &cube:
 int xpan_native_cube_identity(void) { return cube_valid && cube_identity; }
 unsigned xpan_native_cube_revision(void) { return cube_valid ? cube_revision:0; }
 
-/* Display form of a Cube file name: without .cube / .CUB and without the
- * "~N" of a FAT32 8.3 alias (KODAK~1.CUB -> KODAK). */
-void xpan_cube_display_name(char *name)
+/* Without .cube / .CUB and without the "~N" of a FAT32 8.3 alias
+ * (MONO~1.CUB -> MONO). */
+static void cube_strip(char *name)
 {
     unsigned n=strlen(name);
     if (n>=5 && !strcasecmp(name+n-5,".cube")) n-=5;
@@ -104,6 +106,30 @@ void xpan_cube_display_name(char *name)
     unsigned d=n;
     while (d>0 && name[d-1]>='0' && name[d-1]<='9') d--;
     if (d<n && d>=2 && name[d-1]=='~') name[d-1]=0;
+}
+/* Display form of a Cube file name. */
+void xpan_cube_display_name(char *name,unsigned size)
+{
+    const char *title=cube_title(name);
+    if (title) snprintf(name,size,"%s",title);
+    else cube_strip(name);
+}
+/* Read the title of one file whose long name the card can't give. Returns 1
+ * while there may be more: one a call, so that nothing has to wait for 64. */
+int xpan_native_cube_read_title(struct card_info *card)
+{
+    int i=card && list_state==XPAN_CUBE_LIST_READY ? cube_title_next():-1;
+    if (i<0) return 0;
+    char path[FIO_MAX_PATH_LENGTH];
+    const int size=512;
+    int bytes=0;
+    snprintf(path,sizeof(path),"%s:/ML/XPAN/LUTS/%s",card->drive_letter,cube_names[i]);
+    char *text=fio_malloc(size);
+    FILE *file=text ? FIO_OpenFile(path,O_RDONLY|O_SYNC):NULL;
+    if (file) { bytes=FIO_ReadFile(file,text,size); FIO_CloseFile(file); }
+    cube_read_title(i,text ? text:"",bytes>0 && bytes<=size ? bytes:0);
+    if (text) fio_free(text);
+    return 1;
 }
 /* FAT32 cards: Canon's file system only knows the 8.3 alias of a long name,
  * and a .cube extension already makes a name long. The alias is usually the
@@ -189,11 +215,12 @@ int xpan_native_cube_select(struct card_info *card,int delta,int live_delta,int 
     if (!cube_count || refresh) {
         char previous[CUBE_NAME_BYTES],path[FIO_MAX_PATH_LENGTH];
         snprintf(previous,sizeof(previous),"%s",cube_count ? cube_names[cube_index]:"IDENT.cube");
-        xpan_cube_display_name(previous);
+        cube_strip(previous);
         /* Browsing must not invalidate a table a Canon transfer may be using.
          * cached_name still lets the later loader detect a changed selection. */
         list_state=XPAN_CUBE_LIST_SCANNING;
         cube_count=cube_index=0;
+        memset(cube_titles,0,sizeof(cube_titles));
         snprintf(path,sizeof(path),"%s:/ML/XPAN/LUTS/",card->drive_letter);
         struct fio_file file;
         struct fio_dirent *dir=FIO_FindFirstEx(path,&file);
@@ -231,7 +258,7 @@ int xpan_native_cube_select(struct card_info *card,int delta,int live_delta,int 
         for (unsigned i=0; i<cube_count; i++) {
             char shown[CUBE_NAME_BYTES];
             snprintf(shown,sizeof(shown),"%s",cube_names[i]);
-            xpan_cube_display_name(shown);
+            cube_strip(shown);
             if ((cube_saved_name && cube_name_hash(cube_names[i])==(unsigned)cube_saved_name) ||
                 (!cube_saved_name && !strcasecmp(previous,shown))) cube_index=i;
         }
@@ -304,7 +331,7 @@ int xpan_native_cube_load(struct card_info *card,volatile int *cancel)
     if (!xpan_lut_init(&cube,cube_rgb,parser.size,parser.components)) {
         snprintf(cube_status,sizeof(cube_status),"Invalid Cube buffer"); return 0;
     }
-    cube_identity=parser.identity; cube_kelvin=parser.kelvin; cube_valid=1; cached_card=card;
+    cube_identity=parser.identity; cube_kelvin=parser.kelvin; cube_iso=parser.iso; cube_valid=1; cached_card=card;
     /* Identifies loaded RGB contents even when the same buffer/name is reused. */
     if (!++cube_revision) cube_revision=1;
     snprintf(cached_name,sizeof(cached_name),"%s",name);

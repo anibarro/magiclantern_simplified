@@ -13,7 +13,8 @@ ill = lambda n: colour.SDS_ILLUMINANTS[n].copy().align(SHAPE).values
 D50, D55 = ill('D50'), ill('D55')
 BB = lambda T: 1/(W**5*(np.exp(1.4388e7/(W*T))-1))*1e18
 HEAT = np.interp(W, [380, 500, 600, 650, 700, 750, 780], [.85, .89, .83, .70, .53, .36, .28])   # heat absorbing glass, KG1 type
-LAMP = BB(3200)/BB(3200).max()*HEAT
+TUNGSTEN = BB(3200)/BB(3200).max()
+LAMP = TUNGSTEN*HEAT
 CAT = lambda a, b: colour.adaptation.matrix_chromatic_adaptation_VonKries(a, b, transform='Bradford')
 M709 = colour.RGB_COLOURSPACES['sRGB'].matrix_XYZ_to_RGB; WD65 = np.linalg.inv(M709) @ np.ones(3)
 
@@ -73,12 +74,13 @@ def floor(x, rgb):
 GRID = np.linspace(-6, 4, 801)                           # log10 H
 COUPLE = .75*np.array([[0, 1, 0], [1, 0, 1], [0, 1, 0]])   # red, green, blue layer
 class Film:
-    """kind: 'slide' | 'neg'; href: log H of an 18% grey at the film's speed"""
-    def __init__(s, f, kind, href, iie, dye=None):
+    """kind: 'slide' | 'neg'; href: log H of an 18% grey at the film's speed;
+    light: the one it is balanced for, and the camera's white balance"""
+    def __init__(s, f, kind, href, iie, light=D55):
         s.f, s.kind, s.href, s.iie = f, kind, href, iie
         # 1. scene RGB -> exposure of the layers (1 = white): 3x3, white kept, least
         #    error in stops over real surfaces
-        E = REFL*D55 @ sens(f).T; E /= D55 @ sens(f).T; R = scene_rgb(REFL)
+        E = REFL*light @ sens(f).T; E /= light @ sens(f).T; R = scene_rgb(REFL, light)
         def mat(p): m = np.zeros((3, 3)); m[:, :2] = p.reshape(3, 2); m[:, 2] = 1-m[:, 0]-m[:, 1]; return m
         fit = least_squares(lambda p: np.log2(np.maximum(R@mat(p).T, .002)/np.maximum(E, .002)).ravel(), [1, 0, 0, 1, 0, 0], loss='soft_l1', f_scale=.3)
         s.A = mat(fit.x); s.fit = np.sqrt(np.mean(np.log2(np.maximum(R@s.A.T, .002)/np.maximum(E, .002))**2, 0))
@@ -93,7 +95,8 @@ class Film:
             r = least_squares(lambda p: np.r_[(p[:3]@mk(p)-net)[m], .02*(p[3:6]-1)*10, .002*p[6:]], [.9]*3+[1]*3+[0]*3)
             s.dye = mk(r.x); s.dyefit = np.sqrt(np.mean((r.x[:3]@s.dye-net)[m]**2)); s.shift = r.x[3:]; st = STM
             b = -np.log10(10**-s.dmin @ st.T); D = D-D.min(0)+b
-        s.amt = solve(s.dye, s.dmin, st, D)
+        s.amt = solve(s.dye, s.dmin, st, D); s.stretch = 1.
+        g = (GRID > href-.6) & (GRID < href+.6); s.gamma = np.mean([np.polyfit(GRID[g], D[g, i], 1)[0] for i in range(3)])
         d = s.amt.max(0)-s.amt if kind == 'slide' else s.amt-s.amt.min(0)
         d = np.maximum.accumulate(d, 0); m = (GRID > href-.6) & (GRID < href+.6)
         s.dev = d/np.array([np.polyfit(GRID[m], d[m, i], 1)[0] for i in range(3)])     # in units of log H
@@ -141,7 +144,7 @@ def chain(film, paper):
         return out
     lg = paper.expose(film.dens(G18))[0]; film.balance = None
     c = least_squares(lambda c: paper.xyz((lg+c)[None])[0]@TO709.T-.18, -1.2-lg).x
-    return lambda rgb: paper.xyz(lg+c+paper.grad*(paper.expose(film.dens(rgb))-lg))@TO709.T
+    return lambda rgb: paper.xyz(lg+c+film.stretch*paper.grad*(paper.expose(film.dens(rgb))-lg))@TO709.T
 
 def calibrate(paper, films):
     """Gradient of each paper layer so that the films it was made for print a
@@ -150,6 +153,14 @@ def calibrate(paper, films):
         paper.grad = np.r_[p, 3-p.sum()]; o = np.mean([np.log(np.maximum(chain(x, paper)(GREYS), 1e-5)) for x in films], 0)
         return (o-o.mean(1, keepdims=True)).ravel()
     p = least_squares(f, [1, 1]).x; f(p); return paper.grad
+
+def match(film, paper, gamma):
+    """For a negative made for another print material: its contrast on this paper as
+    that of a film with 'gamma', its layers matched so that greys print neutral"""
+    def f(p):
+        film.stretch = np.r_[p, 3-p.sum()]*gamma/film.gamma; o = np.log(np.maximum(chain(film, paper)(GREYS), 1e-5))
+        return (o-o.mean(1, keepdims=True)).ravel()
+    f(least_squares(f, [1, 1]).x)
 
 class Mono:
     """black and white negative; printed on paper of normal contrast: the Endura
