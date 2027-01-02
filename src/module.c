@@ -2300,6 +2300,18 @@ static void module_unload_offline_strings(int mod_number)
     }
 }
 
+#ifdef CONFIG_XPAN
+/* XPan's start-up first (its colour tables and the HUD's buffer): modules
+ * would slow it down and could take the memory it needs. 8 s at most, so a
+ * LUT that can't be loaded doesn't keep the modules (lvgl_ui) out. */
+static void module_wait_for_xpan(void)
+{
+    extern int xpan_native_look_starting(void);
+    for (int i = 0; i < 80 && xpan_native_look_starting() && !ml_shutdown_requested; i++)
+        msleep(100);
+}
+#endif
+
 static void module_load_task(void* unused) 
 {
     char *lockstr = "If you can read this, ML crashed last time. To save from faulty modules, autoload gets disabled.";
@@ -2315,6 +2327,10 @@ static void module_load_task(void* unused)
         }
         else
         {
+#ifdef CONFIG_XPAN
+            module_wait_for_xpan();
+            if (ml_shutdown_requested) return;  /* switched off meanwhile */
+#endif
             FILE *handle = FIO_CreateFile(module_lockfile);
             if (handle)
             {
@@ -2325,6 +2341,11 @@ static void module_load_task(void* unused)
             /* now load modules */
             _module_load_all(0);
             module_menu_update();
+#ifdef CONFIG_XPAN
+            /* lvgl_ui changes ML's fonts: no HUD half in the old ones */
+            extern void xpan_photo_hud_force_redraw(void);
+            xpan_photo_hud_force_redraw();
+#endif
         }
     }
     else

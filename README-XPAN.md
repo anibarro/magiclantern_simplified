@@ -12,12 +12,13 @@ created and no image buffer is reserved at boot.
 **Only the EOS M 2.0.2 is supported.** Use at your own risk, like any Magic
 Lantern build.
 
-> **Disable all external modules.** XPan changes Canon's colour tables, JPEG
+> **Disable all external modules** except `lvgl_ui`, which comes with this
+> build and only draws the menu. XPan changes Canon's colour tables, JPEG
 > encoder, sensor crop, key routing and several properties. These changes make
 > it incompatible with almost every other Magic Lantern module (`.mo` files
 > in `ML/MODULES/`). Before using this build, go to the **Modules** tab, set
-> every module to OFF and restart the camera. Better still, start from an
-> empty `ML/MODULES/` folder. Do not load raw video, crop, Dual ISO, Lua or
+> every other module to OFF and restart the camera. Better still, start from
+> an empty `ML/MODULES/` folder. Do not load raw video, crop, Dual ISO, Lua or
 > other modules together with XPan. They can conflict with it, corrupt images
 > or make the camera lock up.
 
@@ -151,8 +152,10 @@ ML/XPAN/GRAIN.BIN          grain texture for Grain type = Canon
 ML/XPAN/LUTS/              your looks: every *.cube in data/XPAN/LUTS/
 ```
 
-The zip contains **no modules**: `ML/MODULES/` holds only the symbol file
-(`EOSM_202.sym`). Unzipping does not delete modules already on the card, so
+The zip contains **one module**, `lvgl_ui.mo` (the menu, see "LVGL menu"
+below), and the symbol file `EOSM_202.sym`. Always copy `autoexec.bin`,
+`EOSM_202.sym` and `lvgl_ui.mo` together: modules only load with the symbol
+file of the same build. Unzipping does not delete modules already on the card, so
 delete any old `.mo` files from `ML/MODULES/` yourself (see the warning above).
 
 `ML/XPAN/LUTS/` is created even when the repository folder holds no looks.
@@ -165,7 +168,8 @@ captured once on an EOS M. Grain type *Film* does not use it.
 ## Building
 
 Requirements: `arm-none-eabi-gcc` (12.x tested), `make`, `python3` with
-`docutils` (for module help strings), `zip`.
+`docutils` (for module help strings) and Pillow (for the menu's fonts), `zip`.
+The first build downloads the LVGL library (`modules/lvgl_ui/fetch_lvgl.sh`).
 
 ```
 build_tools/build_xpan.sh                  # Linux / WSL
@@ -179,7 +183,8 @@ build directory (`platform/EOSM.202/build_xpan`). Unzip
 
 `build_xpan.sh` first runs `build_tools/xpan_host_tests.sh` (a few seconds, no
 camera needed): halation, LUT file reader, setting steps, AF box, the controls against a
-simulated Canon, and the HUD on a simulated screen.
+simulated Canon, the HUD on a simulated screen, and the width of the menu's
+help texts.
 `build_tools/xpan_host_tests.sh OUT_DIR` also writes the simulated screens as
 `.ppm` images, which is a quick way to see a HUD change.
 
@@ -225,6 +230,7 @@ behind `CONFIG_XPAN`. Other cameras are unaffected (`CONFIG_EOSM`).
 | `src/xpan-native-jpeg.c` | 65:24 crop of Canon's JPEG encoder and JPEG/CR2 metadata |
 | `src/xpan-film-grain.c` | film grain (CPU or Canon's grain engine), halation, watermark blend |
 | `src/xpan-film-pixels.inc`, `src/xpan-halation.inc` | the pixel loops of Film grain and Halation |
+| `modules/lvgl_ui/` | the menu's look and ML's text fonts ([doc/lvgl_ui/DESIGN.md](doc/lvgl_ui/DESIGN.md)) |
 | `src/property.c`, `src/propvalues.c`, `src/shoot.c`, `src/gui-common.c`, `src/tweaks.c`, `src/zebra.c`, ... | small hooks: property allow-list, key routing, display filter, 1:1 movie crop |
 
 ## Halation (2026-11-13, works on the EOS M; faster loops 2026-12-24 and 2026-12-31)
@@ -234,7 +240,7 @@ XPan > **Halation** (right below Film grain), SET: ON/OFF, PLAY: **Strength** 1-
 * The look of the M50's pixel code (camera-tested there), in faster loops (`src/xpan-halation.inc`); `build_tools/xpan_halation_test.c` runs it on the host at every build (`build_xpan.sh`), `build_tools/xpan_halation_proto.py` is the offline prototype.
 * EOS M: in Canon's capture hook on the finished YUV image, the same descriptor checks as the Film grain, before the grain and the watermark (both go over the glow), only on the rows the JPEG keeps (65:24: the 1920-row crop). One task, in place on the uncached buffer, like `film_apply`: histogram of every 8th row -> white, 1/16 key map, blur, then the glow.
 * Memory: heap only while Halation is ON (about 280 KB in three blocks).
-* The menu help shows the last photo's time, white and share of pixels changed. The user reports several seconds per photo with the first version.
+* The second help line shows the last photo's time, white and share of pixels changed. The user reports several seconds per photo with the first version.
 * Speed: see "Faster grain and halation" below.
 * Tests: `xpan_halation_test.c` keeps the first version as the reference. Highlight pixels must be equal; the rest may not be further from the exact formula than the first version (mean 0.32 against 0.36 levels, most 2.9 against 5.1). `build_tools/xpan_halation_arm_test.py` runs the camera's build of the halation and grain loops, with its assembly, in an emulator (skipped without the Python package `unicorn`).
 
@@ -246,8 +252,17 @@ Grain type *Film* and Halation are per-pixel work for the CPU: 5 million words i
 * **Halation**: the glow colour is worked out once per 16 x 16 cell instead of per pixel pair, and the change of a colour value comes from a table instead of a linear-light blend; dark cells are skipped faster when the map is made.
 * **Watermark**: its wait for Canon's writer (up to 0.4 s) now counts from the start of the photo's processing, so after grain or halation there is none.
 * Canon may still be writing the lower rows when XPan's hook starts. Halation samples the picture before and after making its map and repeats the part that changed; Film grain does so for each row.
-* Estimates, from the camera's code in an ARM emulator with memory costs based on measurements on the EOS M (livecomp LCB1-3), 65:24: grain 2.5 -> 0.9 s; halation 3.0 -> 1.5 s with a fifth of the picture glowing, 5.4 -> 2.7 s with half. 3:2 takes 1.8 times as long. The real times are in the menu help of *Grain type* and *Halation*.
+* Estimates, from the camera's code in an ARM emulator with memory costs based on measurements on the EOS M (livecomp LCB1-3), 65:24: grain 2.5 -> 0.9 s; halation 3.0 -> 1.5 s with a fifth of the picture glowing, 5.4 -> 2.7 s with half. 3:2 takes 1.8 times as long. The real times are in the second help line of *Film grain*, *Grain type* and *Halation* ("Last photo: 1.52 s").
 * **Dedicated hardware.** Grain type *Canon* already runs on Canon's image engine: it subtracts a noise plane from the luma and applies a tone table. It cannot make the *Film* grain, whose strength follows each pixel's brightness, nor the glow, which changes the colour depending on the picture's own colour. Canon's other known engine (`research/livecomp-hwx`, commit `23c2c5354`) takes the maximum of two RAW pictures. The DMA channels only copy.
+
+## LVGL menu (2027-01-02, not camera-tested in the XPan build yet)
+
+The menu of the `lvgl_ui` branch, as a module in the XPan zip, switched on by `ML/SETTINGS/LVGL_UI.EN`. It also draws ML's texts, so the values on the XPan HUD are in its font (Montserrat).
+
+* **Classic menu:** Modules tab > `lvgl_ui` OFF and restart, or delete `ML/SETTINGS/LVGL_UI.EN`. After a battery pull or a crash ML skips modules once, so the menu is the classic one until the next clean restart.
+* Modules load after XPan's start-up (LUT, watermark, grain), 8 s at the latest, so "Ready" comes as early as before and XPan gets its memory first. Until then the menu and the HUD are in the classic font.
+* `autoexec.bin` grew with the merge. Memory after it belongs to Canon's start-up, and a test build that ended at 0x15bd00 did not start; so the key log of *Debug info* (44 KB) is now allocated when Debug info is switched on, and Canon's second Live View table is recognised by its hash. The end is now at 0x14d800, 44 KB lower than before the merge.
+* XPan's help texts are shorter, one line each, also in the classic menu; `build_tools/xpan_texts_test.py` checks that at every build.
 
 ## Video LUT selector (2026-11-13, not camera-tested on the EOS M)
 

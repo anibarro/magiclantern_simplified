@@ -381,6 +381,12 @@ int xpan_native_look_loading(void)
     if (is_movie_mode()) return xpan_movie_enabled() && !movie_lut_ready && !movie_lut_failed;
     return xpan_photo_enabled() && (look_settled_request!=workflow_request || !start_extras_done);
 }
+/* Still starting up? Modules are loaded after this (module.c). */
+int xpan_native_look_starting(void)
+{
+    if (!xpan_photo_enabled() || is_movie_mode()) return 0;
+    return !start_extras_done || (selected_look==3 && look_settled_request!=workflow_request);
+}
 static MENU_SELECT_FUNC(request_cube_refresh)
 {
     /* A failed allocation can be retried; an existing worker is never cloned. */
@@ -425,9 +431,10 @@ static MENU_UPDATE_FUNC(headroom_display)
     workflow_cube_only(entry,info);
     static const char *const why[]={"applied","Neutral","HTP/ALO on","WB block check","table prepare","look not active","base file missing","tone row check"};
     int code=COERCE(headroom_code,0,7);
-    MENU_SET_HELP("Last: %s (mode %d, wb %d, row %d/%d, flags %x, guard %x, look %d). %s",
-        why[code],headroom_last,headroom_obwb_code,headroom_angel_code,xpan_native_angel_diff,format_flags,last_guard_mask,(int)look_reason,
-        headroom_stops==1 ? xpan_native_base_status():"");
+    if (xpan_photo_debug_enabled())
+        MENU_SET_HELP("%s, mode %d, wb %d, row %d/%d, flags %x, guard %x, look %d",
+            why[code],headroom_last,headroom_obwb_code,headroom_angel_code,xpan_native_angel_diff,format_flags,last_guard_mask,(int)look_reason);
+    else MENU_SET_HELP("Last photo: %s. %s",why[code],headroom_stops==1 ? xpan_native_base_status():"");
     if (headroom_stops==1 && !xpan_native_base_table() && selected_look==3)
         MENU_SET_WARNING(MENU_WARN_NOT_WORKING,"%s",xpan_native_base_status());
 }
@@ -527,29 +534,29 @@ static struct menu_entry workflow_menu[]={
     { .name="Custom LUT", .icon_type=IT_BOOL,
       .select=request_custom_lut, .update=custom_lut_display,
       .select_Q=menu_open_submenu,
-      .help="ON: apply the selected Cube file on Canon Neutral + Tone base. OFF: Canon passthrough.",
+      .help="Look from a Cube file. SET: ON/OFF, PLAY: options.",
       .children=(struct menu_entry[]) {
         { .name="Cube file", .select=request_cube_file, .update=cube_file_display,
           .icon_type=IT_DICE, .edit_mode=EM_SHOW_LIVEVIEW,
-          .help="Cycle files and select Custom .cube. Live LUT preview enables the LCD effect." },
+          .help="The LUT: a .cube file from ML/XPAN/LUTS." },
         /* Movie LUT has no switch any more: in movie mode it follows Custom LUT. */
         { .name="Refresh Cube list", .select=request_cube_refresh, .update=cube_refresh_display,
-          .help="Rescan Cube files and reload the selected file. The menu stays open." },
+          .help="Read the list of .cube files and the selected one again." },
         { .name="Cube strength", .priv=&cube_strength, .max=100,
           .select=request_cube_strength, .update=cube_strength_display,
           .edit_mode=EM_SHOW_LIVEVIEW, .unit=UNIT_PERCENT,
-          .help="Blend the custom Cube0..100 percent. Zero preserves Canon colour." },
+          .help="Strength of the LUT. 0 %: Canon's colours." },
         { .name="Tone base", .priv=&headroom_stops, .max=1,
           .select=request_headroom, .update=headroom_display,
           .choices=CHOICES("Canon Neutral","Cineon log"),
-          .help="Canon Neutral: Cube on Canon's render. Cineon log: extra highlight range, Cube gets Cineon log." },
+          .help="Cineon log: more highlight range, for LUTs made for it." },
         { .name="Highlight headroom", .priv=&headroom_ev, .min=1, .max=2,
           .select=request_headroom_ev, .update=headroom_ev_display,
           .choices=CHOICES("+1 EV","+2 EV"),
-          .help="+1 EV: smoother shadows. +2 EV: one more stop of highlight colour, coarser deep shadows." },
+          .help="+2 EV keeps more highlights; +1 EV has smoother shadows." },
         { .name="Live LUT preview", .priv=&live_preview_enabled, .max=1,
           .select=request_live_preview, .update=live_preview_display,
-          .help="Show the selected custom Cube on the LCD. Saved photos keep the look either way." },
+          .help="Show the LUT in Live View. Photos have it either way." },
         MENU_EOL
       } },
 };

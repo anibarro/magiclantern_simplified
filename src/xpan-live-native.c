@@ -15,7 +15,10 @@
 /* Exact Neutral base captured twice in Test34; coefficients differ from the
  * JPEG fallback. This is a known-domain guard, not a color-space calibration. */
 #include "xpan-live-neutral.inc"
-#include "xpan-live-neutral-enabled.inc"
+/* Canon's second Neutral LCD table ("enabled") only has to be recognised, so
+ * its hash is kept instead of its 4 kB. The table itself is in
+ * xpan-live-neutral-enabled.inc; the host tests check it against this. */
+#define NEUTRAL_ENABLED_HASH 0xcccf5d4du
 static uint32_t output[2][1024] __attribute__((aligned(64)));
 static volatile int active_slot,inflight=-1,ready;
 static unsigned prepared_revision,prepared_strength;
@@ -97,8 +100,7 @@ void xpan_live_native_init(unsigned observer_hooks)
         *(volatile uint32_t *)0x287a4!=0x29140 ||
         *(volatile uint32_t *)0x28514!=0xebff7967 ||
         *(volatile uint32_t *)0xff50c058!=0xeb2c72d1 ||
-        native_hash(xpan_live_neutral)!=0xd5c31d39u ||
-        native_hash(xpan_live_neutral_enabled)!=0xcccf5d4du)
+        native_hash(xpan_live_neutral)!=0xd5c31d39u)
     { install_error=-1; return; }
     install_error=patch_hook_function(0x29140,0xe92d4010,native_complete,"XPan LCD table copy complete");
     installed=!install_error;
@@ -187,8 +189,8 @@ void xpan_live_native_transfer(uint32_t *regs,uint32_t *stack,uint32_t pc)
     for (unsigned i=0;i<1024;i++) {
         uint32_t word=source[i]; hash=(hash^word)*16777619u;
         if (word!=xpan_live_neutral[i]) variants&=~1u;
-        if (word!=xpan_live_neutral_enabled[i]) variants&=~2u;
     }
+    if (hash!=NEUTRAL_ENABLED_HASH) variants&=~2u;
     observed_hash=hash; last_variant=variants;
     if (!variants) {
         unknown_calls++; guard_mask=64;

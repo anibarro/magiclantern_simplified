@@ -606,7 +606,7 @@ static MENU_UPDATE_FUNC(xpan_mode_display)
         /* Movie mode: only the LUT rows apply; the XPan photo UI is off. */
         MENU_SET_VALUE("%s",xpan_movie_on ? "ON":"OFF");
         MENU_SET_ENABLED(xpan_movie_on);
-        MENU_SET_HELP("Movie mode: SET toggles the XPan Movie LUT. PLAY opens Custom LUT / Cube / Tone base.");
+        MENU_SET_HELP("Movie mode: SET turns the movie LUT on and off.");
         return;
     }
     MENU_SET_VALUE("%s",XPAN_ACTIVE ? "ON":"OFF");
@@ -636,7 +636,7 @@ static MENU_UPDATE_FUNC(xpan_photo_aspect_display)
     xpan_alignment_hide(!xpan_photo_is_panoramic() || is_movie_mode());
     MENU_SET_VALUE("%s", xpan_photo_is_panoramic() ? "65:24" : "3:2");
     MENU_SET_ENABLED(!lens_info.job_state && !get_halfshutter_pressed() && !is_movie_mode() && !PLAY_OR_QR_MODE);
-    MENU_SET_HELP("Switch XPan framing between the centered 65:24 crop and full native 3:2.");
+    MENU_SET_HELP("65:24 panorama, or Canon's full 3:2 picture.");
 }
 /* Manual lens values are only used for an unchipped lens. */
 /* Frame alignment row, found by name (the submenu order is not fixed). */
@@ -698,21 +698,21 @@ static struct menu_entry xpan_photo_menu[] = {
                 .max = 2,
                 .choices = (const char *[]) {"Top", "Bottom", "Split"},
                 .update = xpan_photo_alignment_display,
-                .help = "Top/Bottom: frame against that edge, HUD in the rest. Split: thin top bar, frame, HUD below.",
+                .help = "Picture at the top or bottom, or Split: a bar above it.",
             },
             {
                 .name = "Capture format",
                 .priv = &pic_quality,
                 .select = xpan_photo_capture_format_select,
                 .update = xpan_photo_capture_format_display,
-                .help = "XPan: JPEG or RAW+JPEG (Large Fine). RAW+JPEG supplies the cropped camera preview.",
+                .help = "JPEG or RAW+JPEG, both Large Fine.",
             },
             {
                 .name = "JPEG size/quality",
                 .priv = &pic_quality,
                 .select = xpan_photo_jpeg_quality_select,
                 .update = xpan_photo_jpeg_quality_display,
-                .help = "Full-width XPan JPEG: Large Fine or Large Normal. RAW+JPEG uses Large Fine.",
+                .help = "Large Fine or Large Normal. RAW+JPEG uses Large Fine.",
             },
             /* --- Look (Cube LUT) --- */
             MENU_PLACEHOLDER("Custom LUT"),   /* submenu: Cube file, strength, Tone base, ... */
@@ -727,14 +727,14 @@ static struct menu_entry xpan_photo_menu[] = {
                 .priv = &xpan_photo_hud_enabled,
                 .max = 1,
                 .choices = (const char *[]) {"OFF", "ON"},
-                .help = "Hide or show the XPan bitmap overlay; framing and capture stay active.",
+                .help = "Show or hide the HUD. Framing and photos don't change.",
             },
             {
                 .name = "Grid lines",
                 .priv = &xpan_grid_mode,
                 .max = 1,
                 .choices = (const char *[]) {"OFF", "3rds Grid"},
-                .help = "Rule-of-thirds lines inside the frame, in 65:24 and 3:2. Hidden while magnified.",
+                .help = "Rule-of-thirds lines. Hidden while magnified.",
             },
             {
                 .name = "Color theme",
@@ -765,7 +765,7 @@ static struct menu_entry xpan_photo_menu[] = {
                 .min = 0,
                 .max = 1000,
                 .update = xpan_photo_manual_lens_display,
-                .help = "Fallback focal length for an unchipped lens; 0 disables it. Readout only; does not affect exposure.",
+                .help = "Focal length of a lens without contacts. 0: OFF.",
             },
             {
                 .name = "Manual aperture",
@@ -774,7 +774,7 @@ static struct menu_entry xpan_photo_menu[] = {
                 .max = 320,
                 .unit = UNIT_x10,
                 .update = xpan_photo_manual_lens_display,
-                .help = "Fallback f-number for an unchipped lens; enter the value set on its aperture ring. Readout only.",
+                .help = "Aperture set on a lens without contacts. Display only.",
             },
             /* --- Development --- */
             {
@@ -782,7 +782,7 @@ static struct menu_entry xpan_photo_menu[] = {
                 .priv = &xpan_photo_debug,
                 .max = 1,
                 .choices = (const char *[]) {"OFF", "ON"},
-                .help = "Development only: key and touch diagnostics on the XPan HUD. Keep OFF.",
+                .help = "For development: key log and HUD test line. Keep OFF.",
             },
             MENU_EOL
         },

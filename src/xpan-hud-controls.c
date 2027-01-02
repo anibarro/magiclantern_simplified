@@ -566,16 +566,24 @@ struct key_log_entry {
     int16_t value;
 };
 #define KEY_LOG_SIZE 1024
-static struct key_log_entry key_log[KEY_LOG_SIZE];
+/* 44 kB, so only while Debug info is used: allocated by key_log_flush() and
+ * kept (the hooks below may be writing). Until then nothing is logged. */
+static struct key_log_entry * volatile key_log;
 static volatile unsigned key_log_head;
 static unsigned key_log_written;
-static struct key_log_entry *key_log_add(void)
+/* A new entry with the state of the controls at this moment. */
+static void key_log_begin(struct key_log_entry *e, int type)
 {
-    struct key_log_entry *e=&key_log[key_log_head%KEY_LOG_SIZE];
     unsigned target=xpan_photo_wheel_targets();
-    e->ms=get_ms_clock(); e->mask=controls_block_mask(); e->field=hud_field;
+    memset(e,0,sizeof(*e));
+    e->ms=get_ms_clock(); e->type=type; e->mask=controls_block_mask(); e->field=hud_field;
     e->target=target; e->value=target_value(target);
-    return e;
+}
+static void key_log_put(const struct key_log_entry *e)
+{
+    uint32_t old=cli();
+    if (key_log) { key_log[key_log_head%KEY_LOG_SIZE]=*e; key_log_head++; }
+    sei(old);
 }
 int xpan_hud_controls_key(struct event *event)
 {
@@ -583,14 +591,12 @@ int xpan_hud_controls_key(struct event *event)
     if (!xpan_photo_debug_enabled() || event->param==GMT_OLC_INFO_CHANGED) return key_inner(event);
     /* The entry records the state before the handler and its decision. */
     struct key_log_entry entry,*e=&entry;
-    entry=*key_log_add();
-    e->type=event->type; e->param=event->param; e->arg=event->arg; e->fake=IS_FAKE(event) ? 1:0;
+    key_log_begin(e,event->type);
+    e->param=event->param; e->arg=event->arg; e->fake=IS_FAKE(event) ? 1:0;
     e->obj=(int)event->obj; e->obj0=event_obj_word(event,0);
     e->obj1=event_obj_word(event,1); e->obj2=event_obj_word(event,2);
     e->result=key_inner(event);
-    uint32_t old=cli();
-    key_log[key_log_head%KEY_LOG_SIZE]=entry; key_log_head++;
-    sei(old);
+    key_log_put(&entry);
     return entry.result;
 }
 /* Non-button GUI events (type != 0), logged only; Canon always gets them.
@@ -598,14 +604,13 @@ int xpan_hud_controls_key(struct event *event)
 void xpan_hud_controls_log_other(struct event *event)
 {
     if (!xpan_photo_debug_enabled() || (event->type==2 && event->param==0x36)) return;
-    struct key_log_entry entry=*key_log_add();
-    entry.type=event->type; entry.param=event->param; entry.arg=event->arg; entry.fake=0;
+    struct key_log_entry entry;
+    key_log_begin(&entry,event->type);
+    entry.param=event->param; entry.arg=event->arg;
     entry.obj=(int)event->obj; entry.obj0=event_obj_word(event,0);
     entry.obj1=event_obj_word(event,1); entry.obj2=event_obj_word(event,2);
     entry.result=1;
-    uint32_t old=cli();
-    key_log[key_log_head%KEY_LOG_SIZE]=entry; key_log_head++;
-    sei(old);
+    key_log_put(&entry);
 }
 /* Canon's physical-button dispatcher (EOS M 2.0.2 ROM, FF0CC564): r0 = MPU
  * button id, r1 = value (signed byte for dials). It turns buttons into the
@@ -617,12 +622,10 @@ static int button_hook_state;          /* 0 not tried, 1 installed, -1 failed */
 static void button_dispatch_hook(uint32_t *regs, uint32_t *stack, uint32_t pc)
 {
     if (pc!=BUTTON_DISPATCH || !xpan_photo_debug_enabled()) return;
-    struct key_log_entry entry=*key_log_add();
-    entry.type=9; entry.param=(int)regs[0]; entry.arg=(int)regs[1]; entry.fake=0;
-    entry.obj=0; entry.obj0=entry.obj1=entry.obj2=-1; entry.result=1;
-    uint32_t old=cli();
-    key_log[key_log_head%KEY_LOG_SIZE]=entry; key_log_head++;
-    sei(old);
+    struct key_log_entry entry;
+    key_log_begin(&entry,9);
+    entry.param=(int)regs[0]; entry.arg=(int)regs[1];
+    key_log_put(&entry);
 }
 static void button_hook_install(void)
 {
@@ -632,12 +635,10 @@ static void button_hook_install(void)
     int error=patch_hook_function(BUTTON_DISPATCH,BUTTON_DISPATCH_INSTR,button_dispatch_hook,
             "XPan button dispatch log");
     if (!error) button_hook_state=1;
-    struct key_log_entry entry=*key_log_add();
-    entry.type=11; entry.param=button_hook_state; entry.arg=error; entry.fake=0;
-    entry.obj=0; entry.obj0=entry.obj1=entry.obj2=-1; entry.result=1;
-    uint32_t old=cli();
-    key_log[key_log_head%KEY_LOG_SIZE]=entry; key_log_head++;
-    sei(old);
+    struct key_log_entry entry;
+    key_log_begin(&entry,11);
+    entry.param=button_hook_state; entry.arg=error;
+    key_log_put(&entry);
 }
 /* Canon's "send to MPU" routine (RAM 0x38C4; the ROM debug command send_mpu
  * calls it as (class, id, data_len, data)). Debug only, log-only: record
@@ -665,9 +666,7 @@ static void mpu_send_hook(uint32_t *regs, uint32_t *stack, uint32_t pc)
         entry.obj1=(bytes[4]<<24)|(bytes[5]<<16)|(bytes[6]<<8)|bytes[7];
         entry.obj2=(bytes[8]<<24)|(bytes[9]<<16)|(bytes[10]<<8)|bytes[11];
     }
-    uint32_t old=cli();
-    key_log[key_log_head%KEY_LOG_SIZE]=entry; key_log_head++;
-    sei(old);
+    key_log_put(&entry);
 }
 static void mpu_hook_install(void)
 {
@@ -684,9 +683,7 @@ static void mpu_hook_install(void)
     memset(&entry,0,sizeof(entry));
     entry.ms=get_ms_clock(); entry.type=5; entry.param=mpu_hook_state;
     entry.arg=error; entry.obj=(int)mpu_hook_instr;
-    uint32_t old=cli();
-    key_log[key_log_head%KEY_LOG_SIZE]=entry; key_log_head++;
-    sei(old);
+    key_log_put(&entry);
 }
 /* Messages from the MPU (buttons, dial, properties), Debug info only.
  * InitializeIntercom (RAM 0x380C, ROM FFA6CD9C) stores Canon's receive
@@ -786,9 +783,7 @@ static int mpu_recv_hook(uint8_t *buf, int a1, int a2, int a3)
         entry.obj0=(bytes[0]<<24)|(bytes[1]<<16)|(bytes[2]<<8)|bytes[3];
         entry.obj1=(bytes[4]<<24)|(bytes[5]<<16)|(bytes[6]<<8)|bytes[7];
         entry.obj2=(bytes[8]<<24)|(bytes[9]<<16)|(bytes[10]<<8)|bytes[11];
-        uint32_t old=cli();
-        key_log[key_log_head%KEY_LOG_SIZE]=entry; key_log_head++;
-        sei(old);
+        key_log_put(&entry);
     }
     if (drop==1) return 0;
     return mpu_recv_original(buf,a1,a2,a3);
@@ -840,38 +835,39 @@ static void hud_watch(unsigned mask)
         memset(&entry,0,sizeof(entry));
         entry.ms=get_ms_clock(); entry.type=2; entry.param=px; entry.arg=af;
         entry.obj=ax; entry.obj0=ay; entry.obj1=aw; entry.obj2=ah; entry.field=CURRENT_GUI_MODE;
-        uint32_t old=cli();
-        key_log[key_log_head%KEY_LOG_SIZE]=entry; key_log_head++;
-        sei(old);
+        key_log_put(&entry);
         if (last_px>=0 && (!p0 || !p1 || !p2)) xpan_photo_hud_force_redraw();
         last_px=px; last_af=af; last_ax=ax;
     }
 }
 static void key_log_flush(void)
 {
+    static int tried;
+    if (!key_log && !tried && xpan_photo_debug_enabled()) {
+        tried=1;
+        key_log=malloc(KEY_LOG_SIZE*sizeof(struct key_log_entry));
+    }
     button_hook_install();
     mpu_hook_install();
     mpu_recv_install();
     static int last_ms,last_target=-1,last_value;
-    if (!xpan_photo_debug_enabled()) { key_log_written=key_log_head; return; }
+    if (!xpan_photo_debug_enabled() || !key_log) { key_log_written=key_log_head; return; }
     /* Canon's dial target value, logged whenever it changes. */
     unsigned target=xpan_photo_wheel_targets();
     int value=target_value(target);
     if ((int)target!=last_target || value!=last_value) {
-        uint32_t old=cli();
-        struct key_log_entry *e=key_log_add();
-        e->type=0; e->param=-1; e->arg=0; e->fake=0; e->result=-1; e->obj=0; e->obj0=e->obj1=e->obj2=-1;
-        key_log_head++;
-        sei(old);
+        struct key_log_entry entry;
+        key_log_begin(&entry,0);
+        entry.param=-1;
+        key_log_put(&entry);
         last_target=target; last_value=value;
     }
     static int last_dispsize=-1;
     if (lv_dispsize!=last_dispsize) {
-        uint32_t old=cli();
-        struct key_log_entry *e=key_log_add();
-        e->type=8; e->param=lv_dispsize; e->arg=0; e->fake=0; e->result=0; e->obj=0; e->obj0=e->obj1=e->obj2=-1;
-        key_log_head++;
-        sei(old);
+        struct key_log_entry entry;
+        key_log_begin(&entry,8);
+        entry.param=lv_dispsize;
+        key_log_put(&entry);
         last_dispsize=lv_dispsize;
     }
     unsigned head=key_log_head;
@@ -1020,12 +1016,11 @@ static void clear_hud_on_exit(void)
 static void zoom_log(int stage, int requested)
 {
     if (!xpan_photo_debug_enabled()) return;
-    uint32_t old=cli();
-    struct key_log_entry *e=key_log_add();
-    e->type=7; e->param=stage; e->arg=requested; e->obj=lv_dispsize; e->fake=0; e->result=0;
+    struct key_log_entry entry,*e=&entry;
+    key_log_begin(e,7);
+    e->param=stage; e->arg=requested; e->obj=lv_dispsize;
     e->obj0=gui_state; e->obj1=CURRENT_GUI_MODE; e->obj2=RECORDING;
-    key_log_head++;
-    sei(old);
+    key_log_put(e);
 }
 static void xpan_zoom_step(void)
 {

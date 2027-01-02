@@ -1195,12 +1195,19 @@ static MENU_SELECT_FUNC(select_engine)
     if (!idle()) return;
     grain_engine=!grain_engine; ready=0; epoch++; if (film_grain) status="Preparing grain";
 }
+/* How long the last photo took, for the help line: "2.71 s". */
+static void last_time(char *text, int size, unsigned us)
+{
+    if (us) snprintf(text,size,"%d.%02d s",(int)(us/1000000),(int)(us/10000%100));
+    else snprintf(text,size,"-");
+}
 static MENU_UPDATE_FUNC(display_engine)
 {
     MENU_SET_VALUE("%s",grain_engine ? "Canon":"Film");
     if (!film_grain) MENU_SET_WARNING(MENU_WARN_NOT_WORKING,"Film grain is OFF.");
-    MENU_SET_HELP("Film: soft, brightness-dependent grain (last %d ms). Canon: native Grainy filter (last %d ms).",
-        (int)(film_us/1000),(int)(native_us/1000));
+    char film[24],canon[24];
+    last_time(film,sizeof(film),film_us); last_time(canon,sizeof(canon),native_us);
+    MENU_SET_HELP("Last photo: Film %s, Canon %s.",film,canon);
 }
 static MENU_SELECT_FUNC(select_size)
 {
@@ -1220,22 +1227,24 @@ static MENU_UPDATE_FUNC(display_grain)
     /* The menu's green status dot follows the real capture switch, not availability. */
     MENU_SET_ENABLED(film_grain);
     MENU_SET_VALUE("%s",film_grain ? "ON":"OFF");
-    MENU_SET_HELP("SET: ON/OFF, PLAY: options. Saved JPEG only; Canon Creative Filters must be OFF. %s",status);
+    char time[24]; last_time(time,sizeof(time),grain_engine ? native_us:film_us);
+    MENU_SET_HELP("Last photo: %s. %s",time,status);
     if (film_grain && !ready) MENU_SET_WARNING(MENU_WARN_ADVICE,"%s",status);
 }
 static MENU_UPDATE_FUNC(display_halation)
 {
     MENU_SET_ENABLED(halation_on);
     MENU_SET_VALUE("%s",halation_on ? "ON":"OFF");
-    MENU_SET_HELP("Red-orange glow around strong highlights on the saved JPEG. %s. Last %d ms, white %d, %d.%d%% glows.",
-        hal_status,(int)(hal_us/1000),(int)hal_white,(int)(hal_permille/10),(int)(hal_permille%10));
+    char time[24]; last_time(time,sizeof(time),hal_us);
+    MENU_SET_HELP("Last photo: %s, white %d, %d.%d%% glows.",time,
+        (int)hal_white,(int)(hal_permille/10),(int)(hal_permille%10));
     if (halation_on && !hal_ready) MENU_SET_WARNING(MENU_WARN_ADVICE,"%s",hal_status);
 }
 static MENU_UPDATE_FUNC(display_strength)
 {
     MENU_SET_VALUE("%d%s",COERCE(grain_strength,1,100),"%");
     MENU_SET_ENABLED(1);
-    MENU_SET_HELP("25 is the accepted Subtle recipe;100 is the original strong grain. Live view has no grain.");
+    MENU_SET_HELP("25: subtle. 100: strong.");
     if (!film_grain) MENU_SET_WARNING(MENU_WARN_NOT_WORKING,"Film grain is OFF.");
 }
 static MENU_SELECT_FUNC(select_watermark)
@@ -1247,8 +1256,8 @@ static MENU_UPDATE_FUNC(display_watermark)
 {
     MENU_SET_ENABLED(xpan_watermark_enabled());
     MENU_SET_VALUE("%s",xpan_watermark_enabled() ? "ON":"OFF");
-    MENU_SET_HELP("SET: ON/OFF, PLAY: options. %s (%d ms, %d rows redone).",
-        wm_status,(int)(wm_us/1000),(int)wm_repairs);
+    char time[24]; last_time(time,sizeof(time),wm_us);
+    MENU_SET_HELP("Last photo: %s, %d rows redone. %s",time,(int)wm_repairs,wm_status);
     if (xpan_watermark_enabled() && !wm_ready) MENU_SET_WARNING(MENU_WARN_ADVICE,"%s",wm_status);
 }
 /* Values from older builds (four corners, Medium) are folded into range. */
@@ -1276,13 +1285,13 @@ static MENU_UPDATE_FUNC(display_watermark_lut)
 static struct menu_entry entries[]={
     { .name="Film grain",.priv=&film_grain,.max=1,.select=select_grain,.update=display_grain,
       .select_Q=menu_open_submenu,
-      .help="Optional native grain on the saved JPEG, independent of Canon Creative Filters.",
+      .help="Film grain on the saved JPEG. SET: ON/OFF, PLAY: options.",
       .children=(struct menu_entry[]) {
         { .name="Grain strength",.priv=&grain_strength,.min=1,.max=100,.unit=UNIT_PERCENT,
-          .select=select_strength,.update=display_strength,.help="Strength1..100; default25 Subtle." },
+          .select=select_strength,.update=display_strength,.help="Grain strength, 1-100 %. Not shown in Live View." },
         { .name="Grain type",.priv=&grain_engine,.max=1,.select=select_engine,.update=display_engine,
           .choices=CHOICES("Film","Canon"),
-          .help="Film: soft, brightness-dependent grain (CPU). Canon: native Grainy filter." },
+          .help="Film: soft, follows brightness. Canon: Grainy filter." },
         { .name="Grain size",.priv=&grain_size,.max=2,.select=select_size,.update=display_size,
           .choices=CHOICES("Fine","Medium","Coarse"),
           .help="Film grain size." },
@@ -1298,20 +1307,20 @@ static struct menu_entry entries[]={
       } },
     { .name="Watermark",.priv=&wm_enabled,.max=1,.select=select_watermark,.update=display_watermark,
       .select_Q=menu_open_submenu,
-      .help="XPan logo in a corner of the saved JPEG, optionally with the LUT name.",
+      .help="XPan logo on the saved JPEG. SET: ON/OFF, PLAY: options.",
       .children=(struct menu_entry[]) {
         { .name="Logo colour",.priv=&wm_color,.max=1,.update=display_watermark_color,
           .choices=CHOICES("Orange","White"),
-          .help="Orange: WMARK_1.BIN, LUT name in #ff3300. White: WMARK_2.BIN, white LUT name." },
+          .help="Logo and LUT name in orange or white." },
         { .name="Position",.priv=&wm_place,.max=1,.update=display_watermark_option,
           .choices=CHOICES("Top left","Bottom left"),
-          .help="Logo in the top-left or bottom-left corner; the LUT name goes to its right." },
+          .help="Corner of the logo; the LUT name goes to its right." },
         { .name="Size",.priv=&wm_size,.max=1,.update=display_watermark_option,
           .choices=CHOICES("Small","Big"),
           .help="Logo width: small 386 px, big 776 px (of the 5184 px image)." },
         { .name="LUT name",.priv=&wm_lut_name,.max=1,.update=display_watermark_lut,
           .choices=CHOICES("OFF","ON"),
-          .help="Name of the LUT applied to the photo, next to the logo (font: ML/XPAN/WMFONT.BIN)." },
+          .help="Write the name of the photo's LUT next to the logo." },
         MENU_EOL
       } },
 };

@@ -8,6 +8,8 @@ cd "$(dirname "$0")/.."
 B=${B:-build_xpan}
 # Everything that can be checked without a camera, first.
 build_tools/xpan_host_tests.sh || { echo "XPAN HOST TESTS FAILED"; exit 1; }
+# The menu module's graphics library (a pinned version, not in the repository).
+modules/lvgl_ui/fetch_lvgl.sh
 LOG=platform/EOSM.202/$B.log
 make -C platform/EOSM.202 -j"$(nproc)" BUILD_DIR=$B ZIP_DIR=$B/zip CONFIG_QEMU=n XPAN=y \
   ${ARM_BINPATH:+ARM_BINPATH=$ARM_BINPATH} 2>&1 | tee "$LOG"

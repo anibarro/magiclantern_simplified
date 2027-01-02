@@ -70,6 +70,7 @@ pixels_arm halation build_tools/xpan_halation_test.c build_tools/xpan_pixels_pla
 cube     > "$T/6.log" 2>&1 & G=$!
 grain    > "$T/7.log" 2>&1 & H=$!
 pixels_arm grain build_tools/xpan_grain_test.c > "$T/8.log" 2>&1 & I=$!
+python3 -I build_tools/xpan_texts_test.py > "$T/9.log" 2>&1 & J=$!
 RC=0
 wait $A || RC=1
 wait $B || RC=1
@@ -79,5 +80,6 @@ wait $F || RC=1
 wait $G || RC=1
 wait $H || RC=1
 wait $I || RC=1
-cat "$T"/[1-8].log
+wait $J || RC=1
+cat "$T"/[1-9].log
 exit $RC

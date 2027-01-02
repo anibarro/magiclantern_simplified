@@ -47,7 +47,7 @@ include ../Makefile
 # CFLAGS must be appended after ../Makefile has initialised them.
 ifeq ($(XPAN),y)
 CFLAGS += -DCONFIG_XPAN=1
-$(BUILD_DIR)/xpan-live-native.o: $(SRC_DIR)/xpan-live-neutral.inc $(SRC_DIR)/xpan-live-neutral-enabled.inc
+$(BUILD_DIR)/xpan-live-native.o: $(SRC_DIR)/xpan-live-neutral.inc
 # The 1000-node colour-table preparation is the only hot loop; keep the rest
 # of Magic Lantern at its usual size-oriented -Os.
 $(addprefix $(BUILD_DIR)/,xpan-native-table.o xpan-cube.o xpan-lut.o): CFLAGS += -O2
@@ -66,9 +66,14 @@ zip_contents:: $(ZIP_DIR) | $(BUILD_DIR)
 	mkdir -p $(ZIP_DIR)/ML/XPAN/LUTS
 	$(CP) $(XPAN_DATA_DIR)/*.cube $(XPAN_DATA_DIR)/*.BIN $(ZIP_DIR)/ML/XPAN/
 	find $(XPAN_DATA_DIR)/LUTS -maxdepth 1 -type f -iname '*.cube' -exec $(CP) {} $(ZIP_DIR)/ML/XPAN/LUTS/ \;
-# XPan is incompatible with almost every module, so ship none: ML/modules/
-# keeps only the symbol file. This rule runs after the generic zip_contents
-# rules in ../Makefile, which have already copied the default modules.
+# XPan is incompatible with almost every module, so ship only lvgl_ui (the
+# menu's look, doc/lvgl_ui/DESIGN.md), switched on by its .en file. This rule
+# runs after the generic zip_contents rules in ../Makefile, which have already
+# copied the default modules.
 	rm -f $(ZIP_MODULES_DIR)/*.mo $(ZIP_MODULES_DIR)/*.MO $(ZIP_MODULES_DIR)/*.hid $(ZIP_MODULES_DIR)/*.HID
+	$(MAKE) -C $(MODULES_DIR)/lvgl_ui BUILD_DIR=$(BUILD_DIR)
+	$(CP) $(MODULES_DIR)/lvgl_ui/$(BUILD_DIR)/lvgl_ui.mo $(ZIP_MODULES_DIR)/
+	mkdir -p $(ZIP_DIR)/ML/SETTINGS
+	: > $(ZIP_DIR)/ML/SETTINGS/LVGL_UI.EN
 endif
 .DEFAULT_GOAL := $(BUILD_DIR)/cam_complete
