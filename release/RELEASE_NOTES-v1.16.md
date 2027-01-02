@@ -76,10 +76,12 @@ aberration correction). See `README-XPAN.md` for the full manual.
   (GPL).
 - OneSlot typeface by Darren Rigby (Starving-4 Entertainment, 2003),
   distributed under the [Design Science License](http://dsl.org/copyleft/dsl.txt).
-- Menu drawn with [LVGL](https://github.com/lvgl/lvgl), Copyright (c) LVGL Kft,
+- Menu drawn with [LVGL](https://github.com/lvgl/lvgl), Copyright (c) 2025 LVGL Kft,
   [MIT licence](https://github.com/lvgl/lvgl/blob/master/LICENCE.txt).
 - Montserrat typeface, Copyright The Montserrat Project Authors,
   [SIL Open Font License 1.1](https://openfontlicense.org).
+- Menu symbols from [DejaVu Sans](https://dejavu-fonts.github.io) and
+  [Font Awesome 5 Free](https://fontawesome.com) (SIL Open Font License 1.1).
 - XPan is an independent project, not affiliated with Canon, Hasselblad or
   Fujifilm.
 
