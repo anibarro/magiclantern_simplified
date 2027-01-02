@@ -84,14 +84,13 @@ static volatile int hud_owns_lv;              /* HUD controls active (shoot_task
 static volatile int mpu_btn38_ms,mpu_sw1_ms;  /* "control used" / half-press switch */
 static volatile int mpu_dial_armed;           /* one dial message per "control used" */
 static volatile int mpu_dial_drop_ms;         /* last dropped dial message */
-static volatile int mpu_dial_id;              /* what the dial moved last, same ids */
+static volatile int mpu_dial_id;              /* what the dial moved last: 5 shutter, 6 aperture, 8 compensation */
 /* "control used" and nothing else since: no new value and no key. After
  * MPU_BARE_MS it is a dial click at the end of the MPU's range. */
 #define MPU_BARE_MS 40
 static volatile int mpu_click_bare,mpu_blocked; /* the newest one; older ones */
 static volatile int left_swallow,left_swallow_ms; /* dropping a LEFT press/release */
-static struct xpan_dial dial_tv,dial_av;      /* the MPU's copies */
-static volatile int dial_resync_id;           /* copy to put back: 5 shutter, 6 aperture */
+static volatile int dial_resync_id,dial_resync_value; /* MPU copy to put back */
 static volatile int right_press_ms;           /* last PRESS_RIGHT, to pair its release */
 void xpan_photo_hud_force_redraw(void);       /* xpan-photo-hud.inc */
 static volatile int dbg_wheel_raw,dbg_wheel_seen;
@@ -335,11 +334,13 @@ static int key_inner(struct event *event)
         case BGMT_UNPRESS_UP:
             break;
         case BGMT_PRESS_RIGHT:                    /* next field */
-            right_press_ms=get_ms_clock(); request_add(&select_request,1); break;
+            right_press_ms=get_ms_clock(); request_add(&select_request,1);
+            mpu_dial_id=0;                        /* Av+- key: the dial may change over */
+            break;
         case BGMT_UNPRESS_RIGHT:
             /* Some RIGHT presses arrive as the release only. */
             if (get_ms_clock()-right_press_ms>500) request_add(&select_request,1);
-            right_press_ms=0;
+            right_press_ms=0; mpu_dial_id=0;
             break;
         default:
             return 1;
@@ -712,9 +713,11 @@ static int (*mpu_recv_original)(uint8_t *buf, int a1, int a2, int a3);
  *   dial : 06 26 01 ("control used"), then within ~1 ms 01 05 xx (shutter)
  *          or 01 06 xx (aperture) with the value the MPU moved its dial
  *          target to (+-3 per click). The message is dropped, so Canon's
- *          exposure never changes; the direction is how the MPU's own copy
- *          moved (xpan_dial_click, clockwise = up); shoot_task puts the
- *          camera's value back into the MPU when the wheel rests.
+ *          exposure never changes; the sign is the direction (clockwise =
+ *          up); shoot_task puts the camera's value back into the MPU.
+ *          In Av and Tv the dial can also stand on exposure compensation:
+ *          Canon's Av+- key is RIGHT, which XPan uses for the next field.
+ *          Then the value comes as 01 08 xx (signed) and is treated alike.
  *          At the end of its range the MPU has no new value to send; see
  *          take_blocked_clicks().
  *   LEFT : 06 26 01, 09 0C 01, 05 00 ... 05 0B, 09 0C 00: Canon would turn
@@ -769,15 +772,21 @@ static int mpu_input(uint8_t *buf, int len, int now)
     int recent=now-mpu_btn38_ms<=20;
     /* Only the first dial-target message after "control used": the MPU's
      * echoes of later camera-side changes (XPan's own step) are not clicks. */
-    if (cls==0x01 && (id==0x05 || id==0x06) && v>=0 && recent && mpu_dial_armed) {
-        int cur=id==0x05 ? lens_info.raw_shutter:lens_info.raw_aperture;
-        int target=xpan_hud_controls_value(id==0x05 ? XPAN_HUD_SHUTTER:XPAN_HUD_APERTURE,cur);
-        int sign=xpan_dial_click(id==0x05 ? &dial_tv:&dial_av,v,cur,target);
+    if (cls==0x01 && (id==0x05 || id==0x06 || id==0x08) && v>=0 && recent && mpu_dial_armed) {
+        int cur,target;
+        if (id==0x08) {                      /* signed */
+            v=(int8_t)v; cur=lens_info.ae; target=xpan_hud_controls_value(XPAN_HUD_EV,cur);
+            if (target!=cur && v==target) return 0;   /* the echo of XPan's own step */
+        } else {
+            cur=id==0x05 ? lens_info.raw_shutter:lens_info.raw_aperture;
+            target=xpan_hud_controls_value(id==0x05 ? XPAN_HUD_SHUTTER:XPAN_HUD_APERTURE,cur);
+        }
+        int sign=cur || id==0x08 ? xpan_dial_sign(v,cur,target):0;
         if (!sign) return 0;                 /* an echo: the click may still follow */
         mpu_dial_armed=0; mpu_click_bare=0; mpu_dial_id=id;
         uint32_t old=cli();
         wheel_clicks=COERCE(wheel_clicks+sign,-24,24);
-        dial_resync_id=id; mpu_dial_drop_ms=now;
+        dial_resync_id=id; dial_resync_value=target; mpu_dial_drop_ms=now;
         sei(old);
         return 1;
     }
@@ -807,33 +816,18 @@ static int mpu_recv_hook(uint8_t *buf, int a1, int a2, int a3)
     if (drop==1) return 0;
     return mpu_recv_original(buf,a1,a2,a3);
 }
-/* The message Canon itself sends for it (class 01, 2 bytes). */
-static void mpu_send_dial(int id, int value)
-{
-    static uint8_t data[2];
-    int (*send)(int,int,int,const void *)=(int (*)(int,int,int,const void *))MPU_SEND;
-    data[0]=value; data[1]=0;
-    send(0x01,id,2,data);
-}
-/* Put the camera's dial target value back into the MPU once the wheel rests:
- * DIAL_REST_MS after the last click. The MPU reports a click's value again
- * about 20 ms later (0A 08); in the key log it had taken a value sent after
- * 60 ms. Since v1.15 this was sent within 10 ms of the click, and turning the
- * wheel back then did nothing for ISO, compensation and WB, as if the MPU had
- * not taken it. (Shutter and aperture get a new value from Canon anyway.)
- * At once when a photo may follow: the MPU must not expose with its copy. */
-#define DIAL_REST_MS 60
+/* Put the camera's dial target value back into the MPU after a dropped dial
+ * message, with the message Canon itself sends for it (class 01, 2 bytes). */
 static void dial_resync(void)
 {
     uint32_t old=cli();
-    int id=dial_resync_id;
-    if (!id || (get_ms_clock()-mpu_dial_drop_ms<DIAL_REST_MS && !get_halfshutter_pressed())) { sei(old); return; }
-    dial_resync_id=0;
-    struct xpan_dial *d=id==5 ? &dial_tv:&dial_av;
-    d->sent=1;
+    int id=dial_resync_id,value=dial_resync_value; dial_resync_id=0;
     sei(old);
-    int cur=id==5 ? lens_info.raw_shutter:lens_info.raw_aperture;
-    if (cur) mpu_send_dial(id,xpan_hud_controls_value(id==5 ? XPAN_HUD_SHUTTER:XPAN_HUD_APERTURE,cur));
+    if (!id) return;
+    static uint8_t data[2];
+    int (*send)(int,int,int,const void *)=(int (*)(int,int,int,const void *))MPU_SEND;
+    data[0]=value; data[1]=0;                /* compensation: signed byte */
+    send(0x01,id,2,data);
 }
 /* Installed while the XPan photo UI is active: the HUD controls need it. */
 static void mpu_recv_install(void)
@@ -983,14 +977,21 @@ static void take_blocked_clicks(int active)
     int clicks=mpu_blocked; mpu_blocked=0;
     sei(old);
     if (!clicks || !active) return;
-    int tv=xpan_dial_copy(&dial_tv,lens_info.raw_shutter),av=xpan_dial_copy(&dial_av,lens_info.raw_aperture);
-    int tv_end=xpan_dial_blocked_sign(tv,16,FASTEST_SHUTTER_SPEED_RAW);
-    int av_end=xpan_dial_blocked_sign(av,lens_info.raw_aperture_min,lens_info.raw_aperture_max);
+    int tv=lens_info.raw_shutter,av=lens_info.raw_aperture;
+    int tv_end=xpan_dial_blocked_sign(tv,xpan_hud_controls_value(XPAN_HUD_SHUTTER,tv),16,FASTEST_SHUTTER_SPEED_RAW);
+    int av_end=xpan_dial_blocked_sign(av,xpan_hud_controls_value(XPAN_HUD_APERTURE,av),
+        lens_info.raw_aperture_min,lens_info.raw_aperture_max);
     /* What the dial moves: shutter in Tv, aperture in Av. In M one of them,
-     * whichever stands at an end; both: the one it moved last. */
+     * whichever stands at an end; if that doesn't tell, what it moved last,
+     * or Canon's selected value. */
     int use_av=shooting_mode==SHOOTMODE_AV;
-    if (shooting_mode==SHOOTMODE_M) use_av=!tv_end || (av_end && mpu_dial_id==6);
-    int sign=use_av ? av_end:tv_end;
+    if (shooting_mode==SHOOTMODE_M) {
+        int tv_at=ABS(tv_end)==2,av_at=ABS(av_end)==2;
+        use_av=tv_at!=av_at ? av_at : mpu_dial_id ? mpu_dial_id==6 : xpan_photo_wheel_targets()==XPAN_WHEEL_APERTURE;
+    }
+    int end=use_av ? av_end:tv_end,sign=end<0 ? -1:end>0 ? 1:0;
+    /* On compensation: only its own ends (+-3 EV) say something. */
+    if (mpu_dial_id==8) sign=lens_info.ae<=-24 ? -1:lens_info.ae>=24 ? 1:0;
     blocked_click_log(clicks,sign,use_av);
     old=cli(); wheel_clicks=COERCE(wheel_clicks+sign*clicks,-24,24); sei(old);
 }

@@ -83,44 +83,17 @@ static int xpan_dial_sign(int v, int cur, int target)
     if (target<cur) return v<cur ? -1:1;
     return v>cur ? 1:v<cur ? -1:0;
 }
-/* The MPU's own copy of the shutter or aperture, as far as XPan knows. */
-struct xpan_dial {
-    int last;   /* what the last dial click moved it to; 0 = none yet */
-    int cur;    /* the camera's value at that click */
-    int sent;   /* the camera's value was sent back to the MPU since */
-    int kept;   /* ... but the MPU went on from 'last' */
-};
-/* Direction of a click that moved the MPU's copy to v, 0 = none. The copy
- * starts from 'last' until the camera's value is sent back, and from 'cur'
- * after that, if the MPU took it. One click is at most half a stop (4), so
- * the distance tells which one it was; where both fit, what it did before. */
-static int xpan_dial_click(struct xpan_dial *d, int v, int cur, int target)
-{
-    int sign;
-    if (!cur) return 0;
-    if (!d->last || d->cur!=cur || target!=cur) {
-        sign=xpan_dial_sign(v,cur,target); d->kept=0;
-    } else {
-        int from_last=v>d->last ? 1:v<d->last ? -1:0, from_cur=v>cur ? 1:v<cur ? -1:0;
-        int near_last=from_last && v-d->last<=4 && d->last-v<=4, near_cur=from_cur && v-cur<=4 && cur-v<=4;
-        if (d->sent && near_last!=near_cur) d->kept=near_last;
-        sign=!d->sent || d->kept ? from_last:from_cur;
-    }
-    if (!sign) return 0;
-    d->last=v; d->cur=cur; d->sent=0;
-    return sign;
-}
-/* Where the MPU's copy stands now. */
-static int xpan_dial_copy(const struct xpan_dial *d, int cur)
-{
-    return d->last && d->cur==cur && (!d->sent || d->kept) ? d->last:cur;
-}
 /* Direction of a click that moved nothing: the MPU's copy is at the end of
- * its range and the click went further that way. 0 = not at an end. */
-static int xpan_dial_blocked_sign(int copy, int lo, int hi)
+ * its range and the click went further that way. +-2 = cur is at that end;
+ * +-1 = only the nearer end. The MPU may stop before the ends known here (a
+ * zoom lens whose widest aperture depends on the focal length, flash sync
+ * speed). 0 = the value or its range is not known. */
+static int xpan_dial_blocked_sign(int cur, int target, int lo, int hi)
 {
-    if (!copy || lo>=hi) return 0;
-    return copy<=lo ? -1:copy>=hi ? 1:0;
+    if (!cur || lo>=hi) return 0;
+    if (cur<=lo || target<=lo) return -2;
+    if (cur>=hi || target>=hi) return 2;
+    return 2*cur<=lo+hi ? -1:1;
 }
 /* The f-number Canon prints (x10); 0 = not a Canon step. */
 static int xpan_nominal_aperture(int raw)

@@ -6,7 +6,6 @@
  * xpan_controls_cut.inc is cut out of src/xpan-hud-controls.c. */
 #include <stdio.h>
 #include <stdint.h>
-#include <string.h>
 #include "xpan_sim_defs.inc"
 #include "xpan-mode.h"
 #include "xpan-hud-controls.h"
@@ -34,19 +33,18 @@ static int icu_uilock,sensor_cleaning,ml_shutdown_requested,dbg_used,hud_field;
 static volatile int wheel_clicks,value_request,wb_taps;
 static int expo_override_active(void) { return 0; }
 static volatile int select_request,hud_owns_lv=1,mpu_btn38_ms,mpu_sw1_ms,mpu_dial_armed,mpu_dial_drop_ms;
-static volatile int mpu_click_bare,mpu_blocked,left_swallow,left_swallow_ms,dial_resync_id;
+static volatile int mpu_click_bare,mpu_blocked,left_swallow,left_swallow_ms,dial_resync_id,dial_resync_value;
 static volatile int mpu_dial_id;
 static void blocked_click_log(int clicks, int sign, int av) { (void)clicks; (void)sign; (void)av; }
 static int mpu_av_min,mpu_av_max;                /* 0 = as the lens says */
+static int mpu_ae,on_ae;                         /* dial on compensation */
 static int mpu_tv,mpu_av;                        /* the MPU's copies */
-static struct xpan_dial dial_tv,dial_av;
-/* The MPU takes the camera's value only mpu_deaf ms after a click. */
-static int mpu_deaf,clicked_ms,half_shutter;
-static int get_halfshutter_pressed(void) { return half_shutter; }
-static void mpu_send_dial(int id, int value)
+static void dial_resync(void)
 {
-    if (now_ms-clicked_ms<mpu_deaf) return;
-    if (id==5) mpu_tv=value; else mpu_av=value;
+    if (dial_resync_id==5) mpu_tv=dial_resync_value;
+    if (dial_resync_id==6) mpu_av=dial_resync_value;
+    if (dial_resync_id==8) mpu_ae=dial_resync_value;
+    dial_resync_id=0;
 }
 static void request_add(volatile int *c, int n) { *c+=n; }
 static unsigned wheel_target;
@@ -69,7 +67,7 @@ static void apply_property(int p, int v)
     if (p==PROP_ISO) lens_info.raw_iso=v;
     if (p==PROP_SHUTTER) lens_info.raw_shutter=mpu_tv=v;   /* Canon tells the MPU */
     if (p==PROP_APERTURE) lens_info.raw_aperture=mpu_av=v;
-    if (p==PROP_AE) lens_info.ae=v;
+    if (p==PROP_AE) lens_info.ae=mpu_ae=v;
     if (p==PROP_WB_MODE_LV) lens_info.wb_mode=v;
     if (p==PROP_DRIVE) drive_mode=v;
     if (p==PROP_METERING_MODE) metering_mode=v;
@@ -95,13 +93,28 @@ int xpan_hud_controls_field_enabled(int f) { return f!=XPAN_HUD_FOCUS; }
 static void xpan_photo_hud_refresh(void) { redraws++; shown=xpan_hud_controls_value(hud_field,field_current(hud_field)); }
 
 static int mpu_input(uint8_t *buf, int len, int now);
-static void message(int cls, int id, int v) { uint8_t b[5]={5,cls,id,v,0}; mpu_input(b,5,now_ms); }
+static int leaked;                               /* dial values that reached Canon */
+static int message(int cls, int id, int v)
+{
+    uint8_t b[5]={5,cls,id,v,0}; int drop=mpu_input(b,5,now_ms);
+    /* What is not dropped, Canon applies. */
+    if (drop!=1 && cls==1) {
+        if (id==5) { leaked+=lens_info.raw_shutter!=v; lens_info.raw_shutter=v; }
+        if (id==6) { leaked+=lens_info.raw_aperture!=v; lens_info.raw_aperture=v; }
+        if (id==8) { leaked+=lens_info.ae!=(int8_t)v; lens_info.ae=(int8_t)v; }
+    }
+    return drop;
+}
 /* One click of the wheel, as the MPU reports it. 'echo': at the end of the
  * range it repeats the value, instead of sending none (not known which). */
 static void wheel(int sign, int echo)
 {
+    if (on_ae) {
+        int was=mpu_ae,r=was+3*sign; r=COERCE(r,-24,24); mpu_ae=r;
+        message(0x06,0x26,1); if (r!=was || echo) message(0x01,8,r); return;
+    }
     int av=shooting_mode==SHOOTMODE_AV || wheel_target==XPAN_WHEEL_APERTURE;
-    int *v=av ? &mpu_av:&mpu_tv, was=*v; clicked_ms=now_ms;
+    int *v=av ? &mpu_av:&mpu_tv, was=*v;
     *v=av ? COERCE(was+3*sign,mpu_av_min ? mpu_av_min:lens_info.raw_aperture_min,mpu_av_max ? mpu_av_max:lens_info.raw_aperture_max) : COERCE(was+3*sign,16,152);
     message(0x06,0x26,1);
     if (*v!=was || echo) message(0x01,av ? 6:5,*v);
@@ -176,6 +189,11 @@ int main(void)
         message(6,0x26,1); mpu_click_bare=0; run(300);   /* key_inner() on the GUI event */
         CHECK(lens_info.raw_iso==96 && !wheel_clicks);
     }
+    /* The MPU stops elsewhere than the lens data says: a zoom at 45 mm is
+     * f/6.3 wide open, the data says f/3.5. */
+    shooting_mode=SHOOTMODE_AV; wheel_target=0; hud_field=XPAN_HUD_ISO; mpu_av_min=lens_info.raw_aperture=mpu_av=53; lens_info.raw_iso=96;
+    wheel(-1,0); run(300); CHECK(lens_info.raw_iso==88); wheel(1,0); run(300); CHECK(lens_info.raw_iso==96);
+    hud_field=XPAN_HUD_EV; lens_info.ae=0; wheel(-1,0); run(300); CHECK(lens_info.ae==-3); mpu_av_min=0;
     /* M, the dial moves the aperture, Canon's selection cannot be read. Live
      * View messages in between (class 09, not a key) do not matter. */
     shooting_mode=SHOOTMODE_M; hud_field=XPAN_HUD_ISO; lens_info.raw_aperture=mpu_av=37; lens_info.raw_shutter=mpu_tv=112;
@@ -186,33 +204,24 @@ int main(void)
     lens_info.raw_shutter=mpu_tv=152; mpu_dial_id=6; message(6,0x26,1); run(300); CHECK(lens_info.raw_iso==80);
     mpu_dial_id=5; message(6,0x26,1); run(300); CHECK(lens_info.raw_iso==88);
     lens_info.raw_shutter=mpu_tv=112;
-    /* Reported from the camera (v1.15): left did nothing for ISO, compensation
-     * and WB after right, while shutter and aperture worked. Every field, slow
-     * and fast, whether the MPU takes the camera's value at once, only some
-     * time after a click, or never. */
-    static const int deaf[]={0,25,55,1000000}, steps[]={1,1,1,-1,-1,-1,-1,1,-1,1,1,-1,1,1,1,1,-1,-1,-1,-1}, pause[]={10,30,70,120,400};
-    for (int c=0;c<4*5*2*2;c++) {
-        mpu_deaf=deaf[c%4]; int ms=pause[c/4%5], av=c/20%2;
-        shooting_mode=av ? SHOOTMODE_AV:SHOOTMODE_TV; wheel_target=0; half_only=half_stops=c/40;
-        lens_info.raw_aperture=mpu_av=56; lens_info.raw_shutter=mpu_tv=112; lens_info.raw_iso=96; lens_info.ae=0; drive_mode=DRIVE_SINGLE;
-        memset(&dial_tv,0,sizeof(dial_tv)); memset(&dial_av,0,sizeof(dial_av)); run(500);
-        hud_field=XPAN_HUD_LUT; looks=0; int sum=0;
-        for (unsigned i=0;i<COUNT(steps);i++) { wheel(steps[i],0); run(ms); sum+=steps[i]; CHECK(looks==sum); }
-        hud_field=XPAN_HUD_ISO; for (int k=0;k<2;k++) { wheel(1,0); run(ms); } wheel(-1,0); run(ms); wheel(-1,0); run(500); CHECK(lens_info.raw_iso==96);
-        wheel(-1,0); run(500); CHECK(lens_info.raw_iso==88); wheel(1,0); run(500); CHECK(lens_info.raw_iso==96);
-        hud_field=XPAN_HUD_EV; for (int k=0;k<3;k++) { wheel(1,0); run(ms); } for (int k=0;k<4;k++) { wheel(-1,0); run(ms); } run(500); CHECK(lens_info.ae==(half_only ? -4:-3));
-        hud_field=XPAN_HUD_WB; lens_info.wb_mode=WB_SHADE; run(20); wheel(1,0); run(ms); wheel(-1,0); run(ms); wheel(-1,0); run(900); CHECK(lens_info.wb_mode==WB_SUNNY);
-        /* The camera's exposure did not move, and the MPU is back on it. */
-        CHECK(lens_info.raw_aperture==56 && lens_info.raw_shutter==112);
-        if (mpu_deaf<100) CHECK(mpu_av==56 && mpu_tv==112);
-        /* Shutter / aperture themselves, then ISO again. */
-        hud_field=av ? XPAN_HUD_APERTURE:XPAN_HUD_SHUTTER; int *v=av ? &lens_info.raw_aperture:&lens_info.raw_shutter,was=*v;
-        wheel(1,0); run(500); CHECK(*v>was); wheel(-1,0); run(500); CHECK(*v==was); wheel(-1,0); run(500); CHECK(*v<was);
-        hud_field=XPAN_HUD_ISO; lens_info.raw_iso=96; wheel(-1,0); run(500); CHECK(lens_info.raw_iso==88); wheel(1,0); run(500); CHECK(lens_info.raw_iso==96);
+    /* The dial stands on compensation (after RIGHT, Canon's Av+- key): every
+     * field works both ways, and neither compensation nor aperture moves. */
+    shooting_mode=SHOOTMODE_AV; wheel_target=0; lens_info.raw_shutter=mpu_tv=112;
+    for (int c=0;c<2*3*2*5;c++) {
+        static const int ae[]={0,-3,5},pause[]={10,30,70,120,400},steps[]={1,1,1,-1,-1,-1,-1,1,-1,1};
+        int a=c&1 ? 37:56,ms=pause[c/12],s=0; on_ae=c/2%2; lens_info.raw_aperture=mpu_av=a; lens_info.ae=mpu_ae=ae[c/4%3]; int e=lens_info.ae; leaked=0;
+        mpu_dial_id=0; hud_field=XPAN_HUD_LUT; looks=0;
+        for (unsigned i=0;i<COUNT(steps);i++) { wheel(steps[i],0); run(ms); s+=steps[i]; if (ms>=70) CHECK(looks==s); } run(200); CHECK(looks==s);
+        hud_field=XPAN_HUD_ISO; lens_info.raw_iso=96; wheel(1,0); run(ms); wheel(-1,0); run(ms); wheel(-1,0); run(500); CHECK(lens_info.raw_iso==88);
+        hud_field=XPAN_HUD_WB; lens_info.wb_mode=WB_SHADE; run(20); wheel(-1,0); run(900); CHECK(lens_info.wb_mode==WB_SUNNY);
+        CHECK(lens_info.ae==e && lens_info.raw_aperture==a && !leaked && mpu_ae==e && mpu_av==a);
+        hud_field=XPAN_HUD_APERTURE; lens_info.raw_aperture=mpu_av=56; run(20);
+        wheel(1,0); run(500); CHECK(lens_info.raw_aperture==59); wheel(-1,0); run(500); wheel(-1,0); run(500); CHECK(lens_info.raw_aperture==53);
+        CHECK(lens_info.ae==e && !leaked);
+        hud_field=XPAN_HUD_EV; lens_info.ae=mpu_ae=0; run(20); wheel(1,0); run(500); CHECK(lens_info.ae==3); wheel(-1,0); run(500); wheel(-1,0); run(500); CHECK(lens_info.ae==-3);
+        CHECK(lens_info.raw_aperture==53);
     }
-    half_only=half_stops=mpu_deaf=0;
-    /* A half-press right after a click: the MPU gets the camera's value now. */
-    shooting_mode=SHOOTMODE_AV; lens_info.raw_aperture=mpu_av=56; run(20); wheel(1,0); CHECK(mpu_av==59); half_shutter=1; run(10); CHECK(mpu_av==56); half_shutter=0; run(500);
+    on_ae=0; mpu_dial_id=0;
     /* Aperture itself: stays at its end. */
     shooting_mode=SHOOTMODE_AV; wheel_target=0; hud_field=XPAN_HUD_APERTURE; lens_info.raw_aperture=mpu_av=37;
     wheel(-1,0); run(300); CHECK(lens_info.raw_aperture==37); wheel(1,0); run(300); CHECK(lens_info.raw_aperture==40);
