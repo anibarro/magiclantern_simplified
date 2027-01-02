@@ -112,8 +112,11 @@ Recorded in plain photo Live View (hexadecimal, `class id data`):
 
 | Control | Messages from the MPU |
 | --- | --- |
-| Wheel | `06 26 01` (button 38: control used), then within 1 ms `01 05 Tv` (shutter) or `01 06 Av` (aperture): the value the MPU moved its dial target to, ±3 per click (clockwise = higher) |
-| Wheel, a little later | `0A 08 ...` status message carrying the same moved value (below) |
+| Wheel | `06 26 01` (button 38: control used), then within 4 ms `01 05 Tv`, `01 06 Av` or `01 08 Ev` (signed): the value the MPU moved its dial target to, one 1/3 or 1/2 stop per click (clockwise = higher). Turned fast, two values can follow one `06 26 01` |
+| Wheel at the end of the range (lens wide open) | `06 26 01` only, or with the same value again: no direction |
+| Wheel, seen once | `06 0D 01`, the click with its direction, then a `06 26 01` without a value |
+| Wheel, a little later | `0A 08 ...` status messages carrying the same moved value (below) |
+| A value sent to the MPU (`01 xx`) | the same `01 xx` back after 0 to 3 ms (155 of 155) |
 | LEFT | `06 26 01`, `09 0C 01`, `05 00` … release: `05 0B`, `09 0C 00` |
 | Real half-press | `06 26 01`, `09 18 E8`, **`09 06 00`**, `09 0C 01`, `05 00`, then focusing (`09 2E ...`) … release: `05 0B`, `09 0C 00`, `09 18 E9`, `09 07 00` |
 | RIGHT | `06 1A 00` (button 26 released); Canon turns it into GUI `0x27` |
@@ -133,12 +136,16 @@ button (the half-press switch); LEFT never sends them.
 | --- | --- | --- |
 | 0 | 2 bytes | `01 80` |
 | 1 | 6 bytes | `01 xx 98 10 00 Tv`: shutter at +5 |
-| 2 | 5 bytes | `01 03 50 18 Av`: aperture at +4 |
+| 2 | 5 bytes | `01 03 50 25 Av`: smallest and widest aperture, aperture at +4 |
+| 3 | 4 bytes | `01 01 00 ISO` |
+| 4 | 4 bytes | not decoded |
+| 5 | ? | never seen |
+| 6 | 7 bytes | `01 xx Ev ...`: exposure compensation at +2, signed |
 
-Every sample in the logs fits this layout (masks 1 to 6). Higher mask bits
-(e.g. `41 02` during focusing) carry fields that are not decoded. Canon and
-Magic Lantern's lens code take the exposure value from this message too, so
-dropping `01 05`/`01 06` alone is not enough.
+These sizes give the exact length of every `0A 08` in the key log of
+2027-01-02 (23 different masks). Canon and Magic Lantern's lens code take the
+exposure value from this message too, so dropping `01 05`/`01 06`/`01 08`
+alone is not enough.
 
 ## What XPan does
 
@@ -146,31 +153,27 @@ Only while the XPan HUD owns Live View (controls not blocked by a menu,
 playback, recording and so on), inside the receive hook, before Canon sees
 anything:
 
-* **Wheel.** The first `01 05`/`01 06` within 20 ms of a `06 26 01` is
-  compared with the camera's value: the sign is the direction. The message is
-  dropped, so Canon's exposure never changes. For 1.5 s afterwards the Tv/Av
-  bytes of `0A 08` messages are rewritten to the camera's values. Then, from
-  ML's shoot task, the camera's value is sent back to the MPU with the same
-  message Canon uses (`mpu_send(0x01, id, 2, {value, 0})`), so the next click
-  starts from the right place. The click becomes one value step on the
-  selected HUD field.
-* **Wheel at the end of the range** (2027-01-02, not confirmed on a camera).
-  With the aperture wide open in Av, or the shutter at 30 s or 1/4000, the
-  MPU's target cannot move further that way, so there is no new value to
-  compare. A `06 26 01` with no new value, no key message (`05`, `06`, `09 06`,
-  `09 0C`, `09 18`) and no key or touch event in the next 40 ms is taken as a
-  click towards that end. The MPU may stop before the end XPan knows (a zoom
-  whose widest aperture depends on the focal length, flash sync speed): then
-  the nearer end counts. In M the value standing at an end decides, else the
-  one the dial moved last.
-* **Dial on exposure compensation.** Canon's Av+- key is RIGHT. Seen on the
-  camera (2027-01-02): in Av, with XPan's aperture field selected, the wheel
-  changed compensation. XPan passed those clicks (`01 08 xx`, signed) on to
-  Canon; now they are dropped and decoded like the other two. Whether Canon or
-  the MPU itself switches the dial over on RIGHT is not known.
-* **Do not delay putting the value back.** Waiting 60 ms after the last click
-  (6b92ee48e) let Canon's aperture move with the wheel while ISO was selected:
-  by then the MPU has reported its moved value (`0A 08`, after about 20 ms).
+* **Following the MPU.** Every `01 05`, `01 06` and `01 08` is the MPU's own
+  value at that moment, so XPan always knows it. A value XPan or Canon has just
+  sent comes back once as confirmation; any other new value within 20 ms of a
+  `06 26 01` is a click.
+* **Direction:** new value against the MPU's *last* value. Not against the
+  camera's: several clicks can arrive before the MPU is put back, and one to
+  the left is then still above the camera's value (it was read as right before).
+* **Nothing reaches Canon.** All those messages are dropped, also the second
+  value of a fast turn, and for 1.5 s after a click the moved value is
+  rewritten to the camera's in every `0A 08` layout. (Before, only messages
+  with mask bits 0 to 2 were: the aperture followed a fast wheel.)
+* **Putting the MPU back.** From ML's shoot task, at its next pass, the
+  camera's value is sent with the message Canon uses (`mpu_send(0x01, id, 2,
+  {value, 0})`). Waiting for the wheel to rest was tried and is wrong: the MPU
+  exposes with its own value.
+* **Wheel at the end of the range.** A `06 26 01` without a new value, key
+  message (`05`, `06`, `09 06`, `09 0C`, `09 18`), key or touch event in the
+  next 40 ms is a click towards the end the MPU's value stands at. At no end:
+  ignored.
+* **Dial on compensation.** RIGHT is also Canon's Av+- key and moves the dial
+  over to compensation and back; XPan treats the three targets alike.
 * **LEFT.** `09 0C 01` within 20 ms of `06 26 01` with no `09 06` in the last
   30 ms is LEFT: that press and its release (`05 00`, `05 0B`, `09 0C 00`) are
   dropped, so Canon never sees a half-press, and the HUD selection moves back.
@@ -192,8 +195,8 @@ others:
    23844 MPU SEND class 01 id 05 len 2 data 60000000 00000000 00000000
 ```
 
-`CLICK n without a value` is a click at the end of the range: the direction
-taken, from the aperture (Av) or shutter (Tv), and the values it was based on.
+`CLICK n without a value` is a click at the end of the range (or another
+control): the direction taken and the MPU's value.
 `DROPPED`: not passed to Canon. `PINNED`: passed with Tv/Av rewritten. The
 log is written once a second and slows the camera down; leave it off in
 normal use.
@@ -204,9 +207,7 @@ normal use.
   is not installed if `0x4C5D0` does not hold `0x36A0`).
 * Shutter, aperture and exposure compensation are handled. An ISO dial target
   (`01 07`) has not been seen and would pass through to Canon.
-* That compensation comes as `01 08` follows from Canon's property number
-  (`PROP_AE`, `0x80000008`, like `01 05` and `01 06`), not from a log.
-* That the MPU sends `06 26 01` for a click at the end of its range is assumed,
-  not seen in a log yet.
+* If something else limits the dial (a flash's sync speed), clicks past that
+  limit are lost: XPan only knows the ends of the lens and the shutter.
 * The meaning of the other `0A 08` fields and of `09 0C`, `09 18` is not
   known; XPan relies only on the patterns above.

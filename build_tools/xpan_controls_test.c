@@ -6,6 +6,7 @@
  * xpan_controls_cut.inc is cut out of src/xpan-hud-controls.c. */
 #include <stdio.h>
 #include <stdint.h>
+#include <string.h>
 #include "xpan_sim_defs.inc"
 #include "xpan-mode.h"
 #include "xpan-hud-controls.h"
@@ -32,20 +33,9 @@ static int drive_mode,metering_mode=3,shooting_mode=SHOOTMODE_M,pic_quality=PICQ
 static int icu_uilock,sensor_cleaning,ml_shutdown_requested,dbg_used,hud_field;
 static volatile int wheel_clicks,value_request,wb_taps;
 static int expo_override_active(void) { return 0; }
-static volatile int select_request,hud_owns_lv=1,mpu_btn38_ms,mpu_sw1_ms,mpu_dial_armed,mpu_dial_drop_ms;
-static volatile int mpu_click_bare,mpu_blocked,left_swallow,left_swallow_ms,dial_resync_id,dial_resync_value;
-static volatile int mpu_dial_id;
-static void blocked_click_log(int clicks, int sign, int av) { (void)clicks; (void)sign; (void)av; }
-static int mpu_av_min,mpu_av_max;                /* 0 = as the lens says */
-static int mpu_ae,on_ae;                         /* dial on compensation */
-static int mpu_tv,mpu_av;                        /* the MPU's copies */
-static void dial_resync(void)
-{
-    if (dial_resync_id==5) mpu_tv=dial_resync_value;
-    if (dial_resync_id==6) mpu_av=dial_resync_value;
-    if (dial_resync_id==8) mpu_ae=dial_resync_value;
-    dial_resync_id=0;
-}
+static volatile int select_request,hud_owns_lv=1,mpu_btn38_ms,mpu_sw1_ms;
+static volatile int mpu_click_bare,mpu_blocked,left_swallow,left_swallow_ms;
+static void blocked_click_log(int clicks, int sign, int d, int v) { (void)clicks; (void)sign; (void)d; (void)v; }
 static void request_add(volatile int *c, int n) { *c+=n; }
 static unsigned wheel_target;
 unsigned xpan_photo_wheel_targets(void) { return wheel_target; }
@@ -61,13 +51,14 @@ static int takes(int p, int v)
     if (p==PROP_SHUTTER || p==PROP_APERTURE || p==PROP_AE) { int r=ABS(v)&7; return half_only ? r==0||r==4 : r==0||r==3||r==5; }
     return 1;
 }
+static void canon_tells(int id, int v);
 static void apply_property(int p, int v)
 {
     if (!takes(p,v)) return;
     if (p==PROP_ISO) lens_info.raw_iso=v;
-    if (p==PROP_SHUTTER) lens_info.raw_shutter=mpu_tv=v;   /* Canon tells the MPU */
-    if (p==PROP_APERTURE) lens_info.raw_aperture=mpu_av=v;
-    if (p==PROP_AE) lens_info.ae=mpu_ae=v;
+    if (p==PROP_SHUTTER) { lens_info.raw_shutter=v; canon_tells(5,v); }
+    if (p==PROP_APERTURE) { lens_info.raw_aperture=v; canon_tells(6,v); }
+    if (p==PROP_AE) { lens_info.ae=v; canon_tells(8,v); }
     if (p==PROP_WB_MODE_LV) lens_info.wb_mode=v;
     if (p==PROP_DRIVE) drive_mode=v;
     if (p==PROP_METERING_MODE) metering_mode=v;
@@ -89,37 +80,72 @@ static void xpan_photo_capture_format_set(int q) { pic_quality=q; }
 static void xpan_native_look_step_cube(int s) { looks+=s; }
 static void xpan_photo_hud_refresh(void);
 int xpan_hud_controls_field_enabled(int f) { return f!=XPAN_HUD_FOCUS; }
+static void mpu_send_value(int id, int value);
 #include "xpan_controls_cut.inc"
 static void xpan_photo_hud_refresh(void) { redraws++; shown=xpan_hud_controls_value(hud_field,field_current(hud_field)); }
 
-static int mpu_input(uint8_t *buf, int len, int now);
-static int leaked;                               /* dial values that reached Canon */
+/* The MPU as in the camera's key log of 2027-01-02: reports each value the
+ * dial moves, confirms each value sent to it (1 ms later), and repeats them
+ * in status messages. What XPan does not drop, Canon applies. */
+static int mpu_value[9]={0,0,0,0,0,112,59,0,0},on_ae,leaked,status_at[3],status_n;
+static void canon_gets(int id, int v)
+{
+    int *c=id==5 ? &lens_info.raw_shutter : id==6 ? &lens_info.raw_aperture : &lens_info.ae;
+    /* Values Canon has asked for itself are no leak. */
+    if (*c!=v && !(queue[id==5 ? PROP_SHUTTER : id==6 ? PROP_APERTURE:PROP_AE].at)) { leaked++; *c=v; }
+}
 static int message(int cls, int id, int v)
 {
-    uint8_t b[5]={5,cls,id,v,0}; int drop=mpu_input(b,5,now_ms);
-    /* What is not dropped, Canon applies. */
-    if (drop!=1 && cls==1) {
-        if (id==5) { leaked+=lens_info.raw_shutter!=v; lens_info.raw_shutter=v; }
-        if (id==6) { leaked+=lens_info.raw_aperture!=v; lens_info.raw_aperture=v; }
-        if (id==8) { leaked+=lens_info.ae!=(int8_t)v; lens_info.ae=(int8_t)v; }
-    }
+    uint8_t b[5]={5,cls,id,v,0};
+    int drop=mpu_input(b,5,now_ms);
+    if (drop!=1 && cls==1 && (id==5 || id==6 || id==8)) canon_gets(id,id==8 ? (int8_t)v:v);
     return drop;
 }
-/* One click of the wheel, as the MPU reports it. 'echo': at the end of the
- * range it repeats the value, instead of sending none (not known which). */
-static void wheel(int sign, int echo)
+static void status(int mask)
 {
-    if (on_ae) {
-        int was=mpu_ae,r=was+3*sign; r=COERCE(r,-24,24); mpu_ae=r;
-        message(0x06,0x26,1); if (r!=was || echo) message(0x01,8,r); return;
+    static const uint8_t size[7]={2,6,5,4,4,0,7};
+    uint8_t b[40]={0,0x0a,8,mask,0}; int n=5,av=0,tv=0,ae=0;
+    for (int i=0;i<7;i++) if (mask&(1<<i)) {
+        memset(b+n,0x11*i,size[i]);
+        if (i==1) { tv=n+5; b[tv]=mpu_value[5]; }
+        if (i==2) { av=n+4; b[av]=mpu_value[6]; }
+        if (i==6) { ae=n+2; b[ae]=mpu_value[8]; }
+        n+=size[i];
     }
-    int av=shooting_mode==SHOOTMODE_AV || wheel_target==XPAN_WHEEL_APERTURE;
-    int *v=av ? &mpu_av:&mpu_tv, was=*v;
-    *v=av ? COERCE(was+3*sign,mpu_av_min ? mpu_av_min:lens_info.raw_aperture_min,mpu_av_max ? mpu_av_max:lens_info.raw_aperture_max) : COERCE(was+3*sign,16,152);
-    message(0x06,0x26,1);
-    if (*v!=was || echo) message(0x01,av ? 6:5,*v);
+    b[0]=++n; uint8_t before[40]; memcpy(before,b,sizeof(b));
+    mpu_input(b,n,now_ms);
+    for (int i=0;i<40;i++) CHECK(b[i]==before[i] || i==tv || i==av || i==ae);
+    if (tv) canon_gets(5,b[tv]);
+    if (av) canon_gets(6,b[av]);
+    if (ae) canon_gets(8,(int8_t)b[ae]);
 }
-static void run(int ms) { for (int t=0;t<ms;t+=10) { canon(10); settle_pending(1); take_blocked_clicks(1); handle_values(1); xpan_photo_hud_refresh(); } }
+static void mpu_send_value(int id, int value) { mpu_value[id]=value; message(1,id,value); }
+static void canon_tells(int id, int v) { mpu_value[id]=v; now_ms+=5; message(1,id,v); }
+static void mpu_set(int tv, int av, int ae)
+{
+    lens_info.raw_shutter=mpu_value[5]=tv; lens_info.raw_aperture=mpu_value[6]=av; lens_info.ae=mpu_value[8]=ae;
+    memset((void *)mpu_dial,0,sizeof(mpu_dial)); wheel_clicks=0;
+}
+/* One click. 'quiet': "control used" not sent again (two clicks at once). */
+static int dial_id(void) { return on_ae ? 8 : shooting_mode==SHOOTMODE_AV || wheel_target==XPAN_WHEEL_APERTURE ? 6:5; }
+static void wheel_click(int sign, int echo, int quiet)
+{
+    int id=dial_id(),was=mpu_value[id],v=was;
+    int lo=id==6 ? lens_info.raw_aperture_min : id==5 ? 16:-24, hi=id==6 ? lens_info.raw_aperture_max : id==5 ? 152:24;
+    do v+=sign; while (v>lo && v<hi && !xpan_ev_valid(v,0));
+    v=COERCE(v,lo,hi); mpu_value[id]=v;
+    if (!quiet) message(0x06,0x26,1);
+    if (v!=was || echo) message(0x01,id,v);
+    status_at[status_n++%3]=now_ms+20;
+}
+static void wheel(int sign, int echo) { wheel_click(sign,echo,0); }
+static void mpu_statuses(void)
+{
+    /* All combinations of fields seen in the log. */
+    static const uint8_t masks[]={1,2,4,5,9,12,13,16,17,21,24,25,26,27,28,29,64,65,67,68,71,73,88,91}; static int m;
+    for (int i=0;i<3;i++) if (status_at[i] && now_ms>=status_at[i]) { status_at[i]=0; status(5); status(masks[m++%COUNT(masks)]); }
+}
+static void run(int ms) { for (int t=0;t<ms;t+=10) { canon(10); mpu_statuses(); settle_pending(1); take_blocked_clicks(1); handle_values(1); xpan_photo_hud_refresh(); } }
 
 int main(void)
 {
@@ -171,7 +197,7 @@ int main(void)
     for (int c=0;c<3*3*2;c++) {
         static const int av[]={37,56,72},tv[]={16,112,152};
         shooting_mode=c/6==0 ? SHOOTMODE_AV:SHOOTMODE_M; wheel_target=c/6==2 ? XPAN_WHEEL_APERTURE : c/6==1 ? XPAN_WHEEL_SHUTTER:0;
-        lens_info.raw_aperture=mpu_av=av[c/2%3]; lens_info.raw_shutter=mpu_tv=tv[c/2%3];
+        mpu_set(tv[c/2%3],av[c/2%3],0);
         int a=lens_info.raw_aperture,s=lens_info.raw_shutter;
         hud_field=XPAN_HUD_ISO; lens_info.raw_iso=96;
         wheel(-1,c&1); run(300); CHECK(lens_info.raw_iso==88); wheel(1,c&1); run(300); CHECK(lens_info.raw_iso==96);
@@ -189,41 +215,78 @@ int main(void)
         message(6,0x26,1); mpu_click_bare=0; run(300);   /* key_inner() on the GUI event */
         CHECK(lens_info.raw_iso==96 && !wheel_clicks);
     }
-    /* The MPU stops elsewhere than the lens data says: a zoom at 45 mm is
-     * f/6.3 wide open, the data says f/3.5. */
-    shooting_mode=SHOOTMODE_AV; wheel_target=0; hud_field=XPAN_HUD_ISO; mpu_av_min=lens_info.raw_aperture=mpu_av=53; lens_info.raw_iso=96;
-    wheel(-1,0); run(300); CHECK(lens_info.raw_iso==88); wheel(1,0); run(300); CHECK(lens_info.raw_iso==96);
-    hud_field=XPAN_HUD_EV; lens_info.ae=0; wheel(-1,0); run(300); CHECK(lens_info.ae==-3); mpu_av_min=0;
-    /* M, the dial moves the aperture, Canon's selection cannot be read. Live
-     * View messages in between (class 09, not a key) do not matter. */
-    shooting_mode=SHOOTMODE_M; hud_field=XPAN_HUD_ISO; lens_info.raw_aperture=mpu_av=37; lens_info.raw_shutter=mpu_tv=112;
-    for (int last=0;last<=6;last+=last ? 1:5) {
-        mpu_dial_id=last; lens_info.raw_iso=96; message(6,0x26,1); message(9,0x2e,1); run(300); CHECK(lens_info.raw_iso==88);
+    /* Every field, slow and fast, with the dial on shutter, aperture or
+     * compensation, XPan quick or busy: each click counts in its direction,
+     * and no value of the MPU's reaches Canon. */
+    lens_info.raw_aperture_min=37; lens_info.raw_aperture_max=80;
+    for (int c=0;c<3*5*3;c++) {
+        static const int steps[]={1,1,1,-1,-1,-1,-1,1,-1,1,1,-1},pause[]={10,30,70,120,400},busy[]={0,90,300};
+        int on=c%3,ms=pause[c/3%5],wait=busy[c/15],s=0;
+        shooting_mode=on==0 ? SHOOTMODE_TV:SHOOTMODE_AV; on_ae=on==2; wheel_target=on==0 ? XPAN_WHEEL_SHUTTER : on==1 ? XPAN_WHEEL_APERTURE:XPAN_WHEEL_COMPENSATION;
+        run(2000); mpu_set(112,56,0); leaked=0; hud_field=XPAN_HUD_LUT; looks=0;
+        for (unsigned i=0;i<COUNT(steps);i++) {
+            wheel_click(steps[i],0,0); s+=steps[i];
+            if (i%4==1) { now_ms+=1; wheel_click(steps[i],0,1); s+=steps[i]; }     /* two at once */
+            if (wait) for (int t=0;t<ms;t+=10) { canon(10); mpu_statuses(); if (i%(wait/30)==0) { settle_pending(1); take_blocked_clicks(1); handle_values(1); } }
+            else run(ms);
+        }
+        run(500); CHECK(looks==s);
+        hud_field=XPAN_HUD_ISO; lens_info.raw_iso=96;
+        for (int k=0;k<3;k++) { wheel(1,0); run(ms); } for (int k=0;k<4;k++) { wheel(-1,0); run(ms); } run(500); CHECK(lens_info.raw_iso==88);
+        hud_field=XPAN_HUD_WB; lens_info.wb_mode=WB_SHADE; run(20); wheel(1,0); run(ms); wheel(-1,0); run(ms); wheel(-1,0); run(900); CHECK(lens_info.wb_mode==WB_SUNNY);
+        CHECK(!leaked && lens_info.raw_shutter==112 && lens_info.raw_aperture==56 && lens_info.ae==0);
+        CHECK(mpu_value[5]==112 && mpu_value[6]==56 && mpu_value[8]==0);
+        /* The values themselves. */
+        static const int field[]={XPAN_HUD_SHUTTER,XPAN_HUD_APERTURE,XPAN_HUD_EV};
+        for (int k=0;k<3;k++) {
+            hud_field=field[k]; int was=field_current(hud_field);
+            for (int n=0;n<3;n++) { wheel(1,0); run(ms); } run(600); CHECK(field_current(hud_field)==was+8);
+            for (int n=0;n<6;n++) { wheel(-1,0); run(ms); } run(600); CHECK(field_current(hud_field)==was-8);
+            for (int n=0;n<3;n++) { wheel(1,0); run(ms); } run(600); CHECK(field_current(hud_field)==was);
+        }
+        CHECK(lens_info.raw_shutter==112 && lens_info.raw_aperture==56 && lens_info.ae==0 && !leaked);
     }
-    /* Both at an end: the one the dial moved last. */
-    lens_info.raw_shutter=mpu_tv=152; mpu_dial_id=6; message(6,0x26,1); run(300); CHECK(lens_info.raw_iso==80);
-    mpu_dial_id=5; message(6,0x26,1); run(300); CHECK(lens_info.raw_iso==88);
-    lens_info.raw_shutter=mpu_tv=112;
-    /* The dial stands on compensation (after RIGHT, Canon's Av+- key): every
-     * field works both ways, and neither compensation nor aperture moves. */
-    shooting_mode=SHOOTMODE_AV; wheel_target=0; lens_info.raw_shutter=mpu_tv=112;
-    for (int c=0;c<2*3*2*5;c++) {
-        static const int ae[]={0,-3,5},pause[]={10,30,70,120,400},steps[]={1,1,1,-1,-1,-1,-1,1,-1,1};
-        int a=c&1 ? 37:56,ms=pause[c/12],s=0; on_ae=c/2%2; lens_info.raw_aperture=mpu_av=a; lens_info.ae=mpu_ae=ae[c/4%3]; int e=lens_info.ae; leaked=0;
-        mpu_dial_id=0; hud_field=XPAN_HUD_LUT; looks=0;
-        for (unsigned i=0;i<COUNT(steps);i++) { wheel(steps[i],0); run(ms); s+=steps[i]; if (ms>=70) CHECK(looks==s); } run(200); CHECK(looks==s);
-        hud_field=XPAN_HUD_ISO; lens_info.raw_iso=96; wheel(1,0); run(ms); wheel(-1,0); run(ms); wheel(-1,0); run(500); CHECK(lens_info.raw_iso==88);
-        hud_field=XPAN_HUD_WB; lens_info.wb_mode=WB_SHADE; run(20); wheel(-1,0); run(900); CHECK(lens_info.wb_mode==WB_SUNNY);
-        CHECK(lens_info.ae==e && lens_info.raw_aperture==a && !leaked && mpu_ae==e && mpu_av==a);
-        hud_field=XPAN_HUD_APERTURE; lens_info.raw_aperture=mpu_av=56; run(20);
-        wheel(1,0); run(500); CHECK(lens_info.raw_aperture==59); wheel(-1,0); run(500); wheel(-1,0); run(500); CHECK(lens_info.raw_aperture==53);
-        CHECK(lens_info.ae==e && !leaked);
-        hud_field=XPAN_HUD_EV; lens_info.ae=mpu_ae=0; run(20); wheel(1,0); run(500); CHECK(lens_info.ae==3); wheel(-1,0); run(500); wheel(-1,0); run(500); CHECK(lens_info.ae==-3);
-        CHECK(lens_info.raw_aperture==53);
+    /* Lens wide open: left sends no value. Fast, from there and back. */
+    shooting_mode=SHOOTMODE_AV; on_ae=0; wheel_target=XPAN_WHEEL_APERTURE;
+    for (int c=0;c<4;c++) {
+        int ms=c&1 ? 30:200; run(2000); mpu_set(112,37,0); leaked=0; hud_field=XPAN_HUD_LUT; looks=0;
+        for (int k=0;k<5;k++) { wheel(-1,c/2); run(ms); } run(200); CHECK(looks==-5);
+        for (int k=0;k<7;k++) { wheel(1,c/2); run(ms); } run(200); CHECK(looks==2);
+        for (int k=0;k<4;k++) { wheel(-1,c/2); run(ms); } run(200); CHECK(looks==-2);
+        CHECK(!leaked && lens_info.raw_aperture==37 && mpu_value[6]==37);
     }
-    on_ae=0; mpu_dial_id=0;
+    /* Parts of that log, message by message: f/7.1 (51), f/4.5 (40) and
+     * f/6.3 (48) set, ISO selected, the wheel turned fast. {ms, class, id, value}. */
+    {
+        static const int log[][4]={
+            {0,6,0x26,1},{0,1,6,53},{17,0,6,51},{17,1,6,51},{20,10,0x1d,0},{156,6,0x26,1},{156,1,6,53},{218,0,6,51},{218,1,6,51},{219,10,0x15,0},{-1,51,2,0},
+            {0,6,0x26,1},{0,1,6,43},{29,0,6,40},{29,1,6,40},{35,6,0x26,1},{36,1,6,43},{37,1,6,45},{70,10,5,0},{-1,40,3,0},
+            {0,6,0x26,1},{1,1,6,64},{48,6,0x26,1},{48,1,6,67},{280,6,0x26,1},{280,1,6,64},{320,0,6,48},{321,1,6,48},{334,6,0x26,1},{334,1,6,45},
+            {372,10,5,0},{381,6,0x26,1},{381,1,6,43},{465,6,0x26,1},{465,1,6,40},{471,10,13,0},{571,6,0x26,1},{572,1,6,37},{637,6,0x26,1},{637,1,6,37},{-1,48,-4,0}};
+        static const int camera[]={51,40,48}; int n=0,start=now_ms+3000;
+        hud_field=XPAN_HUD_ISO; now_ms=start; mpu_set(112,camera[0],0); leaked=0;
+        for (unsigned i=0;i<COUNT(log);i++) {
+            const int *e=log[i];
+            if (e[0]<0) {
+                now_ms+=50; take_blocked_clicks(1);      /* the last one: wide open */
+                CHECK(wheel_clicks==e[2] && lens_info.raw_aperture==e[1] && !leaked);
+                start=now_ms=now_ms+3000; if (++n<3) mpu_set(112,camera[n],0);
+                if (n==2) { message(6,0x26,1); message(1,6,61); start=now_ms=now_ms+30; wheel_clicks=0; }   /* under way */
+                mpu_click_bare=mpu_blocked=0;
+                continue;
+            }
+            now_ms=start+e[0];
+            if (e[1]==0) { mpu_dial[1].ack=e[3]+1000; mpu_dial[1].ack_ms=now_ms; mpu_dial[1].moved=0; }     /* XPan's correction */
+            else if (e[1]==10) status(e[2]);
+            else { if (e[1]==1) mpu_value[6]=e[3]; message(e[1],e[2],e[3]); }
+        }
+    }
+    /* The click the MPU sent with its direction (06 0D) counts once. */
+    run(2000); mpu_set(112,37,0); wheel_clicks=0; message(6,0x0d,1); now_ms+=29; message(6,0x26,1); now_ms+=100; take_blocked_clicks(1); CHECK(!wheel_clicks);
+    /* Canon's own changes pass: another aperture after zooming. */
+    run(2000); message(1,6,53); CHECK(lens_info.raw_aperture==53 && !wheel_clicks); leaked=0;
     /* Aperture itself: stays at its end. */
-    shooting_mode=SHOOTMODE_AV; wheel_target=0; hud_field=XPAN_HUD_APERTURE; lens_info.raw_aperture=mpu_av=37;
+    shooting_mode=SHOOTMODE_AV; wheel_target=0; hud_field=XPAN_HUD_APERTURE; mpu_set(112,37,0);
     wheel(-1,0); run(300); CHECK(lens_info.raw_aperture==37); wheel(1,0); run(300); CHECK(lens_info.raw_aperture==40);
     wheel(-1,0); run(300); CHECK(lens_info.raw_aperture==37);
     /* Not ours any more: input is dropped, not kept for later. */

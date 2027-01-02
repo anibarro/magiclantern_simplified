@@ -61,9 +61,6 @@ static void test_values(void)
     CHECK(xpan_cycle(list,4,5,1)==3); CHECK(xpan_cycle(list,4,3,-1)==5);
     CHECK(xpan_cycle(list,4,3,-9)==5); CHECK(xpan_cycle(list,4,77,1)==3);
     /* dial direction, alone and while a request is on its way */
-    CHECK(xpan_dial_sign(115,112,112)==1); CHECK(xpan_dial_sign(109,112,112)==-1); CHECK(xpan_dial_sign(112,112,112)==0);
-    CHECK(xpan_dial_sign(117,112,115)==1); CHECK(xpan_dial_sign(115,112,115)==1); CHECK(xpan_dial_sign(112,112,115)==-1);
-    CHECK(xpan_dial_sign(107,112,109)==-1); CHECK(xpan_dial_sign(112,112,109)==1);
     /* f-numbers as on Canon's screen */
     static const struct { int raw,f; } n[]={{32,28},{37,35},{40,40},{43,45},{45,50},{48,56},{51,63},{53,71},
         {56,80},{59,90},{61,100},{64,110},{67,130},{69,140},{72,160},{75,180},{77,200},{80,220}};
