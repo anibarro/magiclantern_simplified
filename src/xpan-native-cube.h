@@ -40,6 +40,8 @@ const struct xpan_lut *xpan_native_cube_table(void);
 int xpan_native_cube_identity(void);
 int xpan_native_cube_kelvin(void);
 int xpan_native_cube_iso(void);
+/* The loaded Cube is black and white. */
+int xpan_native_cube_mono(void);
 unsigned xpan_native_cube_revision(void);
 int xpan_native_cube_save(struct card_info *card,unsigned number,
     const struct xpan_native_cube_stats *stats,unsigned strength,

@@ -22,7 +22,7 @@ static void compare(const char *name,const char *d,size_t n)
     for (unsigned c=0;c<4;c++) {
         int ok2=read_cube(&b,out,d,n,chunks[c]);
         if (ok!=ok2 || a.error!=b.error || a.line_number!=b.line_number || a.size!=b.size ||
-            a.components!=b.components || a.identity!=b.identity || a.kelvin!=b.kelvin || a.iso!=b.iso || memcmp(ref,out,sizeof(ref))) {
+            a.components!=b.components || a.identity!=b.identity || a.kelvin!=b.kelvin || a.iso!=b.iso || a.colour!=b.colour || memcmp(ref,out,sizeof(ref))) {
             if (bad++<10) printf("FAIL %s, chunk %u: result %d/%d error %u/%u line %u/%u\n",name,(unsigned)chunks[c],
                 ok,ok2,a.error,b.error,a.line_number,b.line_number);
         }
@@ -40,7 +40,17 @@ int main(int argc,char **argv)
         int tungsten=strstr(argv[i],"/V500T") || strstr(argv[i],"/E320T") || strstr(argv[i],"/T64");
         if (strstr(argv[i],"LUT_tools/film/") && (p.kelvin!=(tungsten ? 3200u:5500u) || p.iso<50 || p.iso>3200))
         { bad++; printf("FAIL: %s has no white balance or ISO\n",argv[i]); }
+        int grey=strstr(argv[i],"/TRIX") || strstr(argv[i],"/P3200") || strstr(argv[i],"/MONO");
+        if ((p.colour==0)!=grey) { bad++; printf("FAIL: %s taken for %s\n",argv[i],grey ? "colour":"black and white"); }
         free(d);
+    }
+    /* Black and white: one entry with a colour is enough, 1 % is rounding */
+    for (int t=0;t<8;t++) for (int order=0;order<3;order++) {
+        static const char *const last[2]={"0.5 0.505 0.5\n","0.5 0.52 0.5\n"};
+        char d[300]; size_t n=sprintf(d,"LUT_3D_SIZE 2\n");
+        for (int r=0;r<8;r++) n+=sprintf(d+n,"%s",r==t ? (order==2 ? "0.48 0.5 0.5\n":last[order]):"0.5 0.5 0.5\n");
+        struct xpan_cube_parser p; compare("grey",d,n);
+        if (!read_cube(&p,out,d,n,4096) || (p.colour==0)!=(order==0)) { bad++; printf("FAIL: black and white, entry %d, case %d\n",t,order); }
     }
     /* The scaling, against 64-bit division: random values and every rounding border */
     srand(1);

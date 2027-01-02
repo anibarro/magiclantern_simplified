@@ -88,6 +88,10 @@ static void store(struct xpan_cube_parser *p,const uint16_t rgb[3])
             if (rgb[c]!=expected) p->identity=0;
         }
     }
+    if (!p->colour) {
+        int rg=rgb[0]-rgb[1],gb=rgb[1]-rgb[2],rb=rgb[0]-rgb[2];
+        p->colour=rg>655 || rg<-655 || gb>655 || gb<-655 || rb>655 || rb<-655;
+    }
     for (unsigned c=0; c<3; c++) p->rgb[p->components++]=rgb[c];
 }
 

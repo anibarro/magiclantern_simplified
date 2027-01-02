@@ -134,7 +134,7 @@ static void ideal(const struct hal_job *j, uint32_t w, unsigned x, unsigned y, d
     o[3]=fmax(-128,fmin(127,v+(0.5*s[0]-0.418688*s[1]-0.081312*s[2])/2));
 }
 #ifdef __arm__
-void plain_run(uint32_t *img, unsigned width, unsigned rows, int pct);     /* xpan_pixels_plain.c */
+void plain_run(uint32_t *img, unsigned width, unsigned rows, int pct, int mono);     /* xpan_pixels_plain.c */
 #endif
 static int differences;
 /* Distance from the formula, over all runs: [0] the reference, [1] this code */
@@ -177,7 +177,7 @@ static int quality(void)
     printf(bad ? "FAIL: further from the formula than the first version\n" : "ok: no further from the formula than the first version (%.0f words)\n",off_words);
     return bad;
 }
-static unsigned run(uint32_t *img, uint32_t *out, unsigned width, unsigned rows, int pct, unsigned *white)
+static unsigned run(uint32_t *img, uint32_t *out, unsigned width, unsigned rows, int pct, int mono, unsigned *white)
 {
     static struct hal_tables t;
     static uint32_t acc[HAL_STRIDE*HAL_MH/2], tail[HAL_TSTRIDE*HAL_TH/2];
@@ -185,7 +185,7 @@ static unsigned run(uint32_t *img, uint32_t *out, unsigned width, unsigned rows,
     static struct hal_job j;
     j.acc=(uint16_t *)acc; j.tail=(uint16_t *)tail; j.t=&t;
     hal_tables_init(&t);
-    hal_set_strength(&j,pct);
+    hal_set_strength(&j,pct,mono);
     if (!hal_fits(width,rows)) { fprintf(stderr,"size does not fit\n"); exit(2); }
     size_t bytes=(size_t)width*rows*2;
     uint32_t *ref=malloc(bytes); memcpy(ref,img,bytes); ref_run(&j,ref,width,rows);
@@ -193,7 +193,7 @@ static unsigned run(uint32_t *img, uint32_t *out, unsigned width, unsigned rows,
     unsigned changed=hal_run(&j,out,width,rows,r);
     check_quality(&j,img,ref,out,width/2,rows);
 #ifdef __arm__
-    memcpy(ref,img,bytes); plain_run(ref,width,rows,pct);
+    memcpy(ref,img,bytes); plain_run(ref,width,rows,pct,mono);
     if (memcmp(ref,out,bytes)) differences++;
 #endif
     free(ref);
@@ -227,7 +227,7 @@ static unsigned against_reference(uint32_t *img, uint32_t *out, const unsigned s
             for (int y=cy-rad;y<=cy+rad;y++) for (int x=cx-rad;x<=cx+rad;x++)
                 if (x>=0 && y>=0 && x<(int)p && y<(int)h && (x-cx)*(x-cx)+(y-cy)*(y-cy)<=rad*rad) img[y*p+x]=word(yy,yy,uu,vv);
         }
-        run(img,out,w,h,pct,&white); images++;
+        run(img,out,w,h,pct,k%5==3 ? 100:k%5==4 ? 50:0,&white); images++;
     }
     return images;
 }
@@ -258,7 +258,7 @@ static int selftest(void)
     /* 1. dark scene with a mid-grey card, nothing near white: untouched */
     for (unsigned i=0;i<P*H;i++) img[i]=word(28,28,0,0);
     for (unsigned y=1500;y<2500;y++) for (unsigned x=1500/2;x<2500/2;x++) img[y*P+x]=word(150,150,0,0);
-    unsigned white, ch=run(img,out,W,H,100,&white);
+    unsigned white, ch=run(img,out,W,H,100,0,&white);
     if (ch || memcmp(img,out,W*H*2)) { printf("FAIL: no highlights, %u words changed\n",ch); fails++; }
     else printf("ok: no highlights: image unchanged (white %u)\n",white);
     /* 2. a lamp (radius 40 px, Y 222) */
@@ -267,7 +267,7 @@ static int selftest(void)
         int dx=2*x+1-3000, dy=y-1000;
         if (dx*dx+dy*dy<40*40) img[y*P+x]=word(222,222,0,0);
     }
-    ch=run(img,out,W,H,100,&white);
+    ch=run(img,out,W,H,100,0,&white);
     int r,g,b,r0,g0,b0;
     rgb_of(img[1000*P+3060/2],0,&r0,&g0,&b0);
     rgb_of(out[1000*P+3060/2],0,&r,&g,&b);          /* 60 px right of the centre: 20 px outside */
@@ -280,7 +280,23 @@ static int selftest(void)
     if (out[3000*P+500/2]!=img[3000*P+500/2]) { printf("FAIL: far pixel changed\n"); fails++; }
     else printf("ok: far pixel unchanged\n");
     if (white!=222) { printf("FAIL: white %u, expected 222 (lamp)\n",white); fails++; }
-    /* 3. against the reference */
+    /* 3. the same with a black and white LUT: as bright, without colour */
+    {
+        double glow=0;
+        for (unsigned i=0;i<P*H;i++) glow+=(double)((out[i]>>8)&255u)-((img[i]>>8)&255u);
+        unsigned tinted=0; int most=0; double grey=0;
+        run(img,out,W,H,100,100,&white);
+        for (unsigned i=0;i<P*H;i++) {
+            int u=abs((int8_t)out[i]), v=abs((int8_t)(out[i]>>16)), m=u>v ? u:v;
+            if (m) tinted++;
+            if (m>most) most=m;
+            grey+=(double)((out[i]>>8)&255u)-((img[i]>>8)&255u);
+        }
+        printf("black and white: most colour %d (%u words), brightness of the glow %.2f x colour film's\n",most,tinted,grey/glow);
+        if (most>1 || grey<=0) { printf("FAIL: glow not grey\n"); fails++; }
+        else printf("ok: grey glow with a black and white LUT\n");
+    }
+    /* 4. against the reference */
     static const unsigned size[][2]={{5184,1920},{1040,333},{64,16},{80,17},{5184,3456}};
     const unsigned images=against_reference(img,out,size,5,20);
     if (differences) fails++; else printf("ok: highlights as the reference, bit for bit (%u images)\n",images+2);
@@ -293,17 +309,17 @@ static int selftest(void)
 int main(int argc, char **argv)
 {
     if (argc==2 && !strcmp(argv[1],"selftest")) return selftest();
-    if (argc==7 && !strcmp(argv[1],"file")) {
+    if ((argc==7 || argc==8) && !strcmp(argv[1],"file")) {
         unsigned W=(unsigned)atoi(argv[4]), H=(unsigned)atoi(argv[5]);
         uint32_t *img=malloc((size_t)W*H*2), *out=malloc((size_t)W*H*2);
         FILE *f=fopen(argv[2],"rb");
         if (!f || fread(img,2,(size_t)W*H,f)!=(size_t)W*H) { fprintf(stderr,"read %s\n",argv[2]); return 2; }
         fclose(f);
-        unsigned white, ch=run(img,out,W,H,atoi(argv[6]),&white);
+        unsigned white, ch=run(img,out,W,H,atoi(argv[6]),argc==8 ? atoi(argv[7]):0,&white);
         f=fopen(argv[3],"wb"); fwrite(out,2,(size_t)W*H,f); fclose(f);
         printf("white %u, %u of %u words changed (%.1f%%)\n",white,ch,W*H/2,100.0*ch/(W*H/2));
         return 0;
     }
-    fprintf(stderr,"usage: %s selftest | file IN OUT WIDTH ROWS STRENGTH\n",argv[0]);
+    fprintf(stderr,"usage: %s selftest | file IN OUT WIDTH ROWS STRENGTH [BLACK_AND_WHITE]\n",argv[0]);
     return 2;
 }

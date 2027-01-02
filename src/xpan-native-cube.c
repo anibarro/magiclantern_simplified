@@ -21,7 +21,7 @@ static unsigned cube_name_hash(const char *s)
 }
 static uint16_t *cube_rgb;
 static struct xpan_lut cube;
-static int cube_valid,cube_identity,cube_kelvin,cube_iso;
+static int cube_valid,cube_identity,cube_kelvin,cube_iso,cube_mono;
 static unsigned cube_revision;
 static struct card_info *cached_card;
 static char cached_name[CUBE_NAME_BYTES];
@@ -85,6 +85,7 @@ const char *xpan_native_cube_name(unsigned i) { return i<cube_count ? cube_names
 int xpan_native_cube_kelvin(void) { return cube_valid ? cube_kelvin:0; }
 /* Speed of the film the loaded Cube is made for (ISO), 0: not defined. */
 int xpan_native_cube_iso(void) { return cube_valid ? cube_iso:0; }
+int xpan_native_cube_mono(void) { return cube_valid && cube_mono; }
 /* Name of the Cube whose table is loaded (empty when none). */
 const char *xpan_native_cube_loaded_name(void) { return cube_valid ? cached_name:""; }
 unsigned xpan_native_cube_file_count(void) { return cube_count; }
@@ -333,7 +334,7 @@ int xpan_native_cube_load(struct card_info *card,volatile int *cancel)
     if (!xpan_lut_init(&cube,cube_rgb,parser.size,parser.components)) {
         snprintf(cube_status,sizeof(cube_status),"Invalid Cube buffer"); return 0;
     }
-    cube_identity=parser.identity; cube_kelvin=parser.kelvin; cube_iso=parser.iso; cube_valid=1; cached_card=card;
+    cube_identity=parser.identity; cube_kelvin=parser.kelvin; cube_iso=parser.iso; cube_mono=!parser.colour; cube_valid=1; cached_card=card;
     /* Identifies loaded RGB contents even when the same buffer/name is reused. */
     if (!++cube_revision) cube_revision=1;
     snprintf(cached_name,sizeof(cached_name),"%s",name);

@@ -120,7 +120,8 @@ static uint32_t frame_sample(const volatile uint32_t *p,unsigned words)
 }
 /* ---------------------------------------------------------------------------
  * Halation (README-XPAN.md "Halation"): a red-orange glow around strong
- * highlights, as on film without an anti-halation layer. The pixel code is
+ * highlights, as on film without an anti-halation layer; grey with a black and
+ * white LUT. The pixel code is
  * src/xpan-halation.inc: the M50's look in faster loops (host
  * test build_tools/xpan_halation_test.c). Here it runs in Canon's capture hook on
  * the finished YUV image (the same descriptor checks as the Film grain),
@@ -137,7 +138,7 @@ int xpan_halation_enabled(void) { return halation_on && halation_strength>0; }
 static struct hal_job hal_job;
 static void *hal_raw[3];
 static struct hal_node *hal_nodes_buf;
-static int hal_ready, hal_pct=-1;
+static int hal_ready;
 static unsigned hal_applied, hal_skipped, hal_again, hal_us, hal_white, hal_permille;
 static struct card_info *hal_last_card;
 static unsigned hal_last_file=0xffffffffu, hal_last_folder=0xffffffffu;
@@ -152,9 +153,9 @@ static void *hal_align(void *p) { return (void *)(((uintptr_t)p+31u)&~(uintptr_t
  * the hook runs (busy). */
 static void hal_poll(void)
 {
-    int want=xpan_halation_enabled() && xpan_photo_enabled() && !is_movie_mode(), pct=COERCE(halation_strength,1,100);
-    if (!want) { if (hal_raw[0]) hal_free(); hal_pct=-1; hal_status="OFF"; return; }
-    if (hal_ready && pct==hal_pct) return;
+    int want=xpan_halation_enabled() && xpan_photo_enabled() && !is_movie_mode();
+    if (!want) { if (hal_raw[0]) hal_free(); hal_status="OFF"; return; }
+    if (hal_ready) return;
     if (!hal_raw[0]) {
         const unsigned sizes[3]={HAL_STRIDE*HAL_MH*2u,HAL_TSTRIDE*HAL_TH*2u,(unsigned)sizeof(struct hal_tables)+HAL_NODES*(unsigned)sizeof(struct hal_node)+32u};
         for (int i=0;i<3;i++) hal_raw[i]=malloc(sizes[i]+32u);
@@ -164,7 +165,6 @@ static void hal_poll(void)
         hal_nodes_buf=hal_align((uint8_t *)hal_job.t+sizeof(struct hal_tables));
         hal_tables_init(hal_job.t);
     }
-    hal_set_strength(&hal_job,pct); hal_pct=pct;
     hal_ready=1; hal_status="Ready; halation on saved JPEG";
 }
 /* Capture hook: the image's rows [top, top+rows) at address, in place.
@@ -212,6 +212,8 @@ static void hal_capture_hook(uint32_t *regs,uint32_t pc)
         !ram_span(address,WIDTH*3456*2)) { hal_skipped++; hal_status="Halation skipped"; return; }
     unsigned started=(uint32_t)get_us_clock(); busy=1;
     unsigned panoramic=!!xpan_photo_is_panoramic();
+    /* Here, as the glow's colour is that of this photo's LUT. */
+    hal_set_strength(&hal_job,COERCE(halation_strength,1,100),xpan_native_look_photo_mono());
     hal_apply(address,panoramic ? PANORAMIC_CROP_TOP:0,panoramic ? PANORAMIC_CROP_ROWS:FULL_ROWS);
     hal_us=(uint32_t)get_us_clock()-started; busy=0;
     hal_last_card=card; hal_last_file=card->file_number; hal_last_folder=card->folder_number;

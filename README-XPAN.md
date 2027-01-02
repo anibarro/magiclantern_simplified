@@ -315,10 +315,11 @@ behind `CONFIG_XPAN`. Other cameras are unaffected (`CONFIG_EOSM`).
 
 ## Halation (2026-11-13, works on the EOS M; faster loops 2026-12-24 and 2026-12-31)
 
-XPan > **Halation** (right below Film grain), SET: ON/OFF, PLAY: **Strength** 1-100 % (default 50; 70 % = the prototype's strength 1.0). A red-orange glow around strong highlights, as on film without an anti-halation layer; the highlight itself stays white, nothing under the threshold changes. Saved JPEG only, with XPan on, in photo mode.
+XPan > **Halation** (right below Film grain), SET: ON/OFF, PLAY: **Strength** 1-100 % (default 50; 70 % = the prototype's strength 1.0). A red-orange glow around strong highlights, as on film without an anti-halation layer; with a black and white LUT the glow is grey (below); the highlight itself stays white, nothing under the threshold changes. Saved JPEG only, with XPan on, in photo mode.
 
 * The look of the M50's pixel code (camera-tested there), in faster loops (`src/xpan-halation.inc`); `build_tools/xpan_halation_test.c` runs it on the host at every build (`build_xpan.sh`), `build_tools/xpan_halation_proto.py` is the offline prototype.
 * EOS M: in Canon's capture hook on the finished YUV image, the same descriptor checks as the Film grain, before the grain and the watermark (both go over the glow), only on the rows the JPEG keeps (65:24: the 1920-row crop). One task, in place on the uncached buffer, like `film_apply`: histogram of every 8th row -> white, 1/16 key map, blur, then the glow.
+* Black and white: the red comes from colour film's layers; film with one layer shows the glow grey. XPan takes a LUT for black and white when none of its entries has a colour (to within 1 %), nothing needs to be set. The grey glow is as bright as the red-orange one. With *Cube strength* under 100 % the picture keeps some of its colour, and so does the glow.
 * Memory: heap only while Halation is ON (about 280 KB in three blocks).
 * The second help line shows the last photo's time, white and share of pixels changed. The user reports several seconds per photo with the first version.
 * Speed: see "Faster grain and halation" below.

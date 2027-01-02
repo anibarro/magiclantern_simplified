@@ -42,5 +42,8 @@ void xpan_native_look_hud_label(char *name, unsigned name_size, char *state, uns
 /* Name (without extension) of the LUT Canon applied to the photo being
  * saved; 0 when no LUT was applied. Safe in the JPEG capture hook. */
 int xpan_native_look_photo_lut(char *name, unsigned size);
+/* How black and white the LUT made this photo, 0..100 %: the strength of a LUT
+ * without colour, else 0 */
+int xpan_native_look_photo_mono(void);
 #endif
 #endif

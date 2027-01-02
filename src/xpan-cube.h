@@ -11,6 +11,7 @@ struct xpan_cube_parser {
     uint16_t *rgb;
     unsigned capacity,size,components,line_number,line_used,error,headers;
     unsigned identity,discard_comment;
+    unsigned colour;       /* 0: every entry is grey, to within 1 % */
     /* What the LUT is made for, from comment lines before the data; 0: none */
     unsigned kelvin;       /* "# WB: 5500 K" */
     unsigned iso;          /* "# ISO: 400" */

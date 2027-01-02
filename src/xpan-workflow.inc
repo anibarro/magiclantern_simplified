@@ -239,6 +239,10 @@ int xpan_native_look_photo_lut(char *name, unsigned size)
     xpan_cube_display_name(name,size);
     return name[0]!=0;
 }
+int xpan_native_look_photo_mono(void)
+{
+    return matched && armed_look==3 && xpan_native_cube_mono() ? (int)(armed_cube_strength*100u/65535u):0;
+}
 /* Video LUT selector (xpan-photo-hud.inc): Custom LUT on, two or more files
  * to choose from. */
 int xpan_native_look_movie_lut_shown(void) { return selected_look==3 && xpan_native_cube_live_reach()>1; }

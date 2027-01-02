@@ -148,13 +148,16 @@ static void hal_tables_init(struct hal_tables *t)
 /* Strength 0..100 % (XPan's task). Tints in linear light: inner orange-red
  * (1, 0.30, 0.10) 65 %, tail deeper red (1, 0.12, 0.03) 35 % (prototype).
  * 70 % = the prototype's strength 1.0 (user, 2026-11-13: stronger; 100 %
- * = 1.43). */
-static void hal_set_strength(struct hal_job *j, int pct)
+ * = 1.43).
+ * mono 0..100 %: how black and white the picture is. Film with one layer has
+ * no colour to give the glow: all three get its luminance (Rec. 709 of the
+ * tints), so that the glow stays as bright. Red stays the largest. */
+static void hal_set_strength(struct hal_job *j, int pct, int mono)
 {
-    static const int in[3]={1000,300,100}, out[3]={1000,120,30};
+    static const int in[3]={1000,300,100}, out[3]={1000,120,30}, grey[2]={434,300};
     for (int c=0;c<3;c++) {
-        j->ai[c]=4096*pct*65/70*in[c]/100000;      /* 100 %: 3803, 1141, 380 */
-        j->at[c]=4096*pct*35/70*out[c]/100000;     /* 100 %: 2048, 245, 61 */
+        j->ai[c]=4096*pct*65/70*(in[c]+(grey[0]-in[c])*mono/100)/100000;      /* 100 %: 3803, 1141, 380 */
+        j->at[c]=4096*pct*35/70*(out[c]+(grey[1]-out[c])*mono/100)/100000;     /* 100 %: 2048, 245, 61 */
     }
 }
 
