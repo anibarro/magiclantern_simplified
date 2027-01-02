@@ -136,6 +136,12 @@ or any other grading tool that exports `.cube` LUTs.
 Copy the files to `ML/XPAN/LUTS/` and use *Refresh Cube list*, or restart the
 camera.
 
+Ready-made looks of 11 photo films (Portra, Ektar, Gold, Superia, Pro 400H,
+Velvia, Provia, Ektachrome, Kodachrome, Tri-X), calculated from the
+manufacturers' datasheets, are in
+[extras/LUT_tools/film](extras/LUT_tools/film/README.md). They are not in the
+zip. With the five LUTs that are, they fill the camera's list of 16.
+
 ## Card layout
 
 The XPan build puts everything in `magiclantern.zip`. Each file comes from

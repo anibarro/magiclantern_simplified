@@ -36,7 +36,7 @@ ui() {
 # LUT file reader: the fast path against the general one
 cube() {
   gcc -std=gnu99 -O2 -Wall -Werror -o "$T/cube" build_tools/xpan_cube_test.c
-  "$T/cube" data/XPAN/*.cube data/XPAN/LUTS/*.cube
+  "$T/cube" data/XPAN/*.cube data/XPAN/LUTS/*.cube extras/LUT_tools/film/*.cube
 }
 # HUD controls against a simulated Canon
 controls() {
