@@ -59,9 +59,10 @@ holds 64 LUTs instead of 16.
 
 ## Please note
 
-The new options were tested with a simulated camera. If something does not work
-on yours, please open an issue. The film looks are calculated and have not been
-compared with real film.
+- The new options were tested with a simulated camera only.
+- The film looks are calculated and have not been compared with real film.
+- XPan's halation has the reddish glow of colour film. On black and white film
+  the glow is grey, so leave it OFF with Tri-X and T-Max P3200.
 
 ## Known issue
 
