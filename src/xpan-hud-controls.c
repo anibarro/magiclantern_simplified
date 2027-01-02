@@ -84,6 +84,7 @@ static volatile int hud_owns_lv;              /* HUD controls active (shoot_task
 static volatile int mpu_btn38_ms,mpu_sw1_ms;  /* "control used" / half-press switch */
 static volatile int mpu_dial_armed;           /* one dial message per "control used" */
 static volatile int mpu_dial_drop_ms;         /* last dropped dial message */
+static volatile int mpu_dial_id;              /* what the dial moved last: 5 shutter, 6 aperture */
 /* "control used" and nothing else since: no new value and no key. After
  * MPU_BARE_MS it is a dial click at the end of the MPU's range. */
 #define MPU_BARE_MS 40
@@ -212,8 +213,11 @@ static int target_value(unsigned target);
 static int key_inner(struct event *event)
 {
     if (event->param==GMT_OLC_INFO_CHANGED) return 1;   /* Canon status refresh */
-    /* Any key or touch after "control used": that was its prefix, not the dial. */
-    if (event->param!=GMT_GUICMD_PRESS_BUTTON_SOMETHING && !IS_FAKE(event)) mpu_click_bare=0;
+    /* Any key or touch after "control used": that was its prefix, not the dial.
+     * Canon's own GUI events (timers, status) say nothing about the dial. */
+    if (!IS_FAKE(event) && ((event->param>=0 && event->param<=BGMT_UNPRESS_DOWN) ||
+        event->param==BGMT_PRESS_HALFSHUTTER || event->param==BGMT_UNPRESS_HALFSHUTTER ||
+        (event->param>=BGMT_TOUCH_1_FINGER && event->param<=BGMT_TOUCH_PINCH_STOP))) mpu_click_bare=0;
     /* Key log for XPan > Debug info only; slot 8 is a scratch slot otherwise. */
     int slot=8;
     if (xpan_photo_debug_enabled()) {
@@ -749,7 +753,8 @@ static int mpu_input(uint8_t *buf, int len, int now)
     if (cls==0x06 && id==0x26) {
         if (mpu_click_bare) mpu_blocked++;   /* fast clicks */
         mpu_btn38_ms=now; mpu_dial_armed=1; mpu_click_bare=hud_owns_lv;
-    } else if (cls==0x05 || cls==0x06 || cls==0x09) mpu_click_bare=0;   /* a key or the shutter button */
+    } else if (cls==0x05 || cls==0x06 || (cls==0x09 && (id==0x06 || id==0x0c || id==0x18)))
+        mpu_click_bare=0;                    /* a key or the shutter button */
     if (cls==0x09 && id==0x06) mpu_sw1_ms=now;
     if (left_swallow && now-left_swallow_ms>3000) left_swallow=0;   /* safety */
     if (left_swallow) {
@@ -767,7 +772,7 @@ static int mpu_input(uint8_t *buf, int len, int now)
         int target=xpan_hud_controls_value(id==0x05 ? XPAN_HUD_SHUTTER:XPAN_HUD_APERTURE,cur);
         int sign=cur ? xpan_dial_sign(v,cur,target):0;
         if (!sign) return 0;                 /* an echo: the click may still follow */
-        mpu_dial_armed=0; mpu_click_bare=0;
+        mpu_dial_armed=0; mpu_click_bare=0; mpu_dial_id=id;
         uint32_t old=cli();
         wheel_clicks=COERCE(wheel_clicks+sign,-24,24);
         dial_resync_id=id; dial_resync_value=target; mpu_dial_drop_ms=now;
@@ -908,6 +913,9 @@ static void key_log_flush(void)
         int n=e->type==10
             ? snprintf(line,sizeof(line),"%8d MPU RECV len %d: %08x %08x %08x%s\n",
                 (int)e->ms,e->arg,e->obj0,e->obj1,e->obj2,e->param==1 ? " DROPPED":e->param==2 ? " PINNED":"")
+            : e->type==12
+            ? snprintf(line,sizeof(line),"%8d CLICK %d without a value: %d by %s (Tv,Av %04x lens %04x last %d) field %d\n",
+                (int)e->ms,e->param,e->arg,e->obj ? "Av":"Tv",e->obj0,e->obj1,e->obj2,e->field)
             : e->type==2
             ? snprintf(line,sizeof(line),"%8d HUDWATCH px %06x af %d (1 rect,2 MF,4 lens) rect %d,%d %dx%d guimode %d\n",
                 (int)e->ms,e->param,e->arg,e->obj,e->obj0,e->obj1,e->obj2,e->field)
@@ -938,6 +946,16 @@ static void key_log_flush(void)
     FIO_CloseFile(f);
 }
 
+static void blocked_click_log(int clicks, int sign, int av)
+{
+    if (!xpan_photo_debug_enabled()) return;
+    struct key_log_entry entry;
+    key_log_begin(&entry,12);
+    entry.param=clicks; entry.arg=sign; entry.obj=av;
+    entry.obj0=(lens_info.raw_shutter<<8)|lens_info.raw_aperture;
+    entry.obj1=(lens_info.raw_aperture_min<<8)|lens_info.raw_aperture_max; entry.obj2=mpu_dial_id;
+    key_log_put(&entry);
+}
 /* Dial clicks without a new value (README-XPAN-MPU.md): with the lens wide
  * open in Av, the MPU cannot go lower, so a click to the left would be lost
  * for every HUD field. The end it stands at gives the direction. */
@@ -948,14 +966,20 @@ static void take_blocked_clicks(int active)
     int clicks=mpu_blocked; mpu_blocked=0;
     sei(old);
     if (!clicks || !active) return;
-    /* What the dial moves: shutter in Tv and M, aperture in Av, or in M
-     * when it is Canon's selected value. */
-    int av=shooting_mode==SHOOTMODE_AV ||
-        (shooting_mode==SHOOTMODE_M && xpan_photo_wheel_targets()==XPAN_WHEEL_APERTURE);
-    int cur=av ? lens_info.raw_aperture:lens_info.raw_shutter;
-    int target=xpan_hud_controls_value(av ? XPAN_HUD_APERTURE:XPAN_HUD_SHUTTER,cur);
-    int sign=av ? xpan_dial_blocked_sign(cur,target,lens_info.raw_aperture_min,lens_info.raw_aperture_max)
-                : xpan_dial_blocked_sign(cur,target,16,FASTEST_SHUTTER_SPEED_RAW);
+    int tv=lens_info.raw_shutter,av=lens_info.raw_aperture;
+    int tv_end=xpan_dial_blocked_sign(tv,xpan_hud_controls_value(XPAN_HUD_SHUTTER,tv),16,FASTEST_SHUTTER_SPEED_RAW);
+    int av_end=xpan_dial_blocked_sign(av,xpan_hud_controls_value(XPAN_HUD_APERTURE,av),
+        lens_info.raw_aperture_min,lens_info.raw_aperture_max);
+    /* What the dial moves: shutter in Tv, aperture in Av. In M one of them,
+     * whichever stands at an end; if that doesn't tell, what it moved last,
+     * or Canon's selected value. */
+    int use_av=shooting_mode==SHOOTMODE_AV;
+    if (shooting_mode==SHOOTMODE_M) {
+        int tv_at=ABS(tv_end)==2,av_at=ABS(av_end)==2;
+        use_av=tv_at!=av_at ? av_at : mpu_dial_id ? mpu_dial_id==6 : xpan_photo_wheel_targets()==XPAN_WHEEL_APERTURE;
+    }
+    int end=use_av ? av_end:tv_end,sign=end<0 ? -1:end>0 ? 1:0;
+    blocked_click_log(clicks,sign,use_av);
     old=cli(); wheel_clicks=COERCE(wheel_clicks+sign*clicks,-24,24); sei(old);
 }
 /* UP/DOWN presses and dial clicks (decoded from raw MPU input, or forwarded

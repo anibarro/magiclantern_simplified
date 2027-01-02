@@ -84,12 +84,16 @@ static int xpan_dial_sign(int v, int cur, int target)
     return v>cur ? 1:v<cur ? -1:0;
 }
 /* Direction of a click that moved nothing: the MPU's copy is at the end of
- * its range and the click went further that way. 0 = not at an end. */
+ * its range and the click went further that way. +-2 = cur is at that end;
+ * +-1 = only the nearer end. The MPU may stop before the ends known here (a
+ * zoom lens whose widest aperture depends on the focal length, flash sync
+ * speed). 0 = the value or its range is not known. */
 static int xpan_dial_blocked_sign(int cur, int target, int lo, int hi)
 {
     if (!cur || lo>=hi) return 0;
-    if (cur<=lo || target<=lo) return -1;
-    return cur>=hi || target>=hi ? 1:0;
+    if (cur<=lo || target<=lo) return -2;
+    if (cur>=hi || target>=hi) return 2;
+    return 2*cur<=lo+hi ? -1:1;
 }
 /* The f-number Canon prints (x10); 0 = not a Canon step. */
 static int xpan_nominal_aperture(int raw)

@@ -34,6 +34,9 @@ static volatile int wheel_clicks,value_request,wb_taps;
 static int expo_override_active(void) { return 0; }
 static volatile int select_request,hud_owns_lv=1,mpu_btn38_ms,mpu_sw1_ms,mpu_dial_armed,mpu_dial_drop_ms;
 static volatile int mpu_click_bare,mpu_blocked,left_swallow,left_swallow_ms,dial_resync_id,dial_resync_value;
+static volatile int mpu_dial_id;
+static void blocked_click_log(int clicks, int sign, int av) { (void)clicks; (void)sign; (void)av; }
+static int mpu_av_min,mpu_av_max;                /* 0 = as the lens says */
 static int mpu_tv,mpu_av;                        /* the MPU's copies */
 static void dial_resync(void)
 {
@@ -95,7 +98,7 @@ static void wheel(int sign, int echo)
 {
     int av=shooting_mode==SHOOTMODE_AV || wheel_target==XPAN_WHEEL_APERTURE;
     int *v=av ? &mpu_av:&mpu_tv, was=*v;
-    *v=av ? COERCE(was+3*sign,lens_info.raw_aperture_min,lens_info.raw_aperture_max) : COERCE(was+3*sign,16,152);
+    *v=av ? COERCE(was+3*sign,mpu_av_min ? mpu_av_min:lens_info.raw_aperture_min,mpu_av_max ? mpu_av_max:lens_info.raw_aperture_max) : COERCE(was+3*sign,16,152);
     message(0x06,0x26,1);
     if (*v!=was || echo) message(0x01,av ? 6:5,*v);
 }
@@ -169,6 +172,21 @@ int main(void)
         message(6,0x26,1); mpu_click_bare=0; run(300);   /* key_inner() on the GUI event */
         CHECK(lens_info.raw_iso==96 && !wheel_clicks);
     }
+    /* The MPU stops elsewhere than the lens data says: a zoom at 45 mm is
+     * f/6.3 wide open, the data says f/3.5. */
+    shooting_mode=SHOOTMODE_AV; wheel_target=0; hud_field=XPAN_HUD_ISO; mpu_av_min=lens_info.raw_aperture=mpu_av=53; lens_info.raw_iso=96;
+    wheel(-1,0); run(300); CHECK(lens_info.raw_iso==88); wheel(1,0); run(300); CHECK(lens_info.raw_iso==96);
+    hud_field=XPAN_HUD_EV; lens_info.ae=0; wheel(-1,0); run(300); CHECK(lens_info.ae==-3); mpu_av_min=0;
+    /* M, the dial moves the aperture, Canon's selection cannot be read. Live
+     * View messages in between (class 09, not a key) do not matter. */
+    shooting_mode=SHOOTMODE_M; hud_field=XPAN_HUD_ISO; lens_info.raw_aperture=mpu_av=37; lens_info.raw_shutter=mpu_tv=112;
+    for (int last=0;last<=6;last+=last ? 1:5) {
+        mpu_dial_id=last; lens_info.raw_iso=96; message(6,0x26,1); message(9,0x2e,1); run(300); CHECK(lens_info.raw_iso==88);
+    }
+    /* Both at an end: the one the dial moved last. */
+    lens_info.raw_shutter=mpu_tv=152; mpu_dial_id=6; message(6,0x26,1); run(300); CHECK(lens_info.raw_iso==80);
+    mpu_dial_id=5; message(6,0x26,1); run(300); CHECK(lens_info.raw_iso==88);
+    lens_info.raw_shutter=mpu_tv=112;
     /* Aperture itself: stays at its end. */
     shooting_mode=SHOOTMODE_AV; wheel_target=0; hud_field=XPAN_HUD_APERTURE; lens_info.raw_aperture=mpu_av=37;
     wheel(-1,0); run(300); CHECK(lens_info.raw_aperture==37); wheel(1,0); run(300); CHECK(lens_info.raw_aperture==40);

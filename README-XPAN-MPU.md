@@ -154,11 +154,15 @@ anything:
   message Canon uses (`mpu_send(0x01, id, 2, {value, 0})`), so the next click
   starts from the right place. The click becomes one value step on the
   selected HUD field.
-* **Wheel at the end of the range** (2027-01-02, not camera-tested yet). With
-  the aperture wide open in Av, or the shutter at 30 s or 1/4000, the MPU's
-  target cannot move further that way, so there is no new value to compare.
-  A `06 26 01` followed by nothing else for 40 ms (no new value, no `05`, `06`
-  or `09` message, no key or touch event) is taken as a click towards that end.
+* **Wheel at the end of the range** (2027-01-02, not confirmed on a camera).
+  With the aperture wide open in Av, or the shutter at 30 s or 1/4000, the
+  MPU's target cannot move further that way, so there is no new value to
+  compare. A `06 26 01` with no new value, no key message (`05`, `06`, `09 06`,
+  `09 0C`, `09 18`) and no key or touch event in the next 40 ms is taken as a
+  click towards that end. The MPU may stop before the end XPan knows (a zoom
+  whose widest aperture depends on the focal length, flash sync speed): then
+  the nearer end counts. In M the value standing at an end decides, else the
+  one the dial moved last.
 * **LEFT.** `09 0C 01` within 20 ms of `06 26 01` with no `09 06` in the last
   30 ms is LEFT: that press and its release (`05 00`, `05 0B`, `09 0C 00`) are
   dropped, so Canon never sees a half-press, and the HUD selection moves back.
@@ -180,6 +184,8 @@ others:
    23844 MPU SEND class 01 id 05 len 2 data 60000000 00000000 00000000
 ```
 
+`CLICK n without a value` is a click at the end of the range: the direction
+taken, from the aperture (Av) or shutter (Tv), and the values it was based on.
 `DROPPED`: not passed to Canon. `PINNED`: passed with Tv/Av rewritten. The
 log is written once a second and slows the camera down; leave it off in
 normal use.
@@ -193,7 +199,5 @@ normal use.
   through to Canon as before.
 * That the MPU sends `06 26 01` for a click at the end of its range is assumed,
   not seen in a log yet.
-* If something else limits the dial (a flash's sync speed), clicks past that
-  limit are still lost: XPan only knows the ends of the lens and the shutter.
 * The meaning of the other `0A 08` fields and of `09 0C`, `09 18` is not
   known; XPan relies only on the patterns above.
