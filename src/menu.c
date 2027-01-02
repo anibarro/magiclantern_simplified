@@ -2531,6 +2531,8 @@ entry_default_display_info(
     info->rinfo = rinfo;
     info->custom_drawing = 0;
     info->can_custom_draw = 1;
+    info->for_renderer = 0;
+    info->page = NULL;
     info->icon = 0;
     info->icon_arg = 0;
 
@@ -2674,6 +2676,67 @@ static void display_customize_marker(struct menu_entry * entry, int x, int y)
     // hidden marker
     else if (HAS_CURRENT_HIDDEN_FLAG(entry))
         batsu(x+4, y, junkie_mode ? COLOR_ORANGE : COLOR_RED);
+}
+
+// Picks the two help lines shown for the selected entry.  Shared by
+// the classic menu and menu_get_entry_help(), so all renderers show
+// the same help.  info must be fresh from the entry's update().
+//
+// help1 / help2 are set to NULL, or point into entry, info, or
+// buf1 / buf2 (MENU_MAX_HELP_LEN each).
+// Returns non-zero if help2 is the default list of choices.
+static int entry_help_lines(struct menu_entry *entry,
+                            struct menu_display_info *info,
+                            char *buf1, char *buf2,
+                            char **help1, char **help2)
+{
+    int help2_is_choices = 0;
+
+    /* overriden help will go in first free slot */
+    if (entry->help)
+    {
+        /* if there are multiple help lines, pick the one that matches current choice */
+        *help1 = menu_help_get_line(entry->help, SELECTED_INDEX(entry), buf1);
+    }
+    else
+    {
+        /* no help1? put overriden help (via MENU_SET_HELP) here */
+        *help1 = info->help;
+    }
+
+    *help2 = NULL;
+    if (info->help != NULL
+        && info->help[0] != '\0'
+        && *help1 != info->help)
+    {
+        /* help1 already used for something else?
+         * put overriden help (via MENU_SET_HELP) here */
+        *help2 = info->help;
+    }
+    else if (entry->help2)
+    {
+        /* pick help line according to selected choice */
+        *help2 = menu_help_get_line(entry->help2, SELECTED_INDEX(entry), buf2);
+    }
+
+    if (!*help2 || !(*help2)[0]) // default help just list the choices
+    {
+        int num = NUM_CHOICES(entry);
+        if (num > 2 && num < 10)
+        {
+            buf2[0] = 0;
+            for (int i = entry->min; i <= entry->max; i++)
+            {
+                int len = bmp_string_width(FONT_MED, buf2);
+                if (len > 700) break;
+                snprintf(buf2 + strlen(buf2), MENU_MAX_HELP_LEN - strlen(buf2), "%s%s",
+                         pickbox_string(entry, i), i < entry->max ? " / " : ".");
+            }
+            help2_is_choices = 1;
+            *help2 = buf2;
+        }
+    }
+    return help2_is_choices;
 }
 
 static void print_help_line(int color, int x, int y, char* msg)
@@ -2943,57 +3006,19 @@ skip_name:
     {
         char help1_buf[MENU_MAX_HELP_LEN];
         char help2_buf[MENU_MAX_HELP_LEN];
+        char *help1;
+        char *help2;
         int help_color = 70;
-        
-        /* overriden help will go in first free slot */
-        char* help1 = (char*)entry->help;
-        if (entry->help)
-        {
-            /* if there are multiple help lines, pick the one that matches current choice */
-            help1 = menu_help_get_line(entry->help, SELECTED_INDEX(entry), help1_buf);
-        }
-        else
-        {
-            /* no help1? put overriden help (via MENU_SET_HELP) here */
-            help1 = info->help;
-        }
+        int help2_is_choices = entry_help_lines(entry, info, help1_buf, help2_buf,
+                                                &help1, &help2);
 
         if (help1)
         {
             print_help_line(help_color, 10, MENU_HELP_Y_POS, help1);
         }
 
-        char* help2 = NULL;
-        if (info->help != NULL
-            && info->help[0] != '\0'
-            && help1 != info->help)
-        {
-            /* help1 already used for something else?
-             * put overriden help (via MENU_SET_HELP) here */
-            help2 = info->help;
-        }
-        else if (entry->help2)
-        {
-            /* pick help line according to selected choice */
-            help2 = menu_help_get_line(entry->help2, SELECTED_INDEX(entry), help2_buf);
-        }
-        
-        if (!help2 || !help2[0]) // default help just list the choices
-        {
-            int num = NUM_CHOICES(entry);
-            if (num > 2 && num < 10)
-            {
-                help2_buf[0] = 0;
-                for (int i = entry->min; i <= entry->max; i++)
-                {
-                    int len = bmp_string_width(FONT_MED, help2_buf);
-                    if (len > 700) break;
-                    STR_APPEND(help2_buf, "%s%s", pickbox_string(entry, i), i < entry->max ? " / " : ".");
-                }
-                help_color = 50;
-                help2 = help2_buf;
-            }
-        }
+        if (help2_is_choices)
+            help_color = 50;
 
         /* only show the second help line if there are no audio meters */
         if (help2 && !audio_meters_are_drawn())
@@ -4014,15 +4039,13 @@ show_vscroll(struct menu * parent){
     }
 }
 
+// Menu state to settle before a frame is drawn, by classic or by a
+// renderer: rebuilt My Menu / Modified, the selected tab, never an empty
+// menu, the submenu still there, advanced entries shown or not.
+// Returns the open submenu, or NULL.
 static EXCLUDES(menu_sem)
-void menus_display(
-    struct menu *       menu,
-    int         orig_x,
-    int         y
-)
+struct menu * menu_prepare_view()
 {
-    g_submenu_width = 720;
-
     if (duplicate_check_dirty)
         check_duplicate_entries();
 
@@ -4051,8 +4074,21 @@ void menus_display(
             edit_mode = 1;
         }
     }
-    
+
     advanced_mode = submenu ? submenu->advanced : 1;
+    return submenu;
+}
+
+static EXCLUDES(menu_sem)
+void menus_display(
+    struct menu *       menu,
+    int         orig_x,
+    int         y
+)
+{
+    g_submenu_width = 720;
+
+    struct menu * submenu = menu_prepare_view();
 
     if (junkie_mode) junkie_sync_selection();
     
@@ -4729,11 +4765,234 @@ static void menu_make_sure_selection_is_valid()
 
 CONFIG_INT("menu.upside.down", menu_upside_down, 0);
 
+// Alternative renderer support, see struct menu_renderer in menu.h
+static struct menu_renderer *menu_renderer = NULL;
+static int menu_renderer_refused = 0; // open() failed, use classic until next open
+static int menu_renderer_drew_last = 0; // did the renderer draw the previous frame?
+static int menu_renderer_next_ms = 0; // > 0: renderer wants an animation frame then
+
+// Animation frames are capped to this rate, to leave CPU for Canon.
+#define MENU_RENDERER_MIN_FRAME_MS 20
+
+int menu_renderer_register(struct menu_renderer *renderer)
+{
+#ifdef CONFIG_VXWORKS
+    // The bitmap buffer is 4 bits per pixel here (see
+    // bmp_putpixel_fast()), renderers assume 8.  Classic only.
+    return -1;
+#endif
+    if (renderer == NULL || renderer->redraw == NULL)
+        return -1;
+    if (menu_renderer != NULL)
+        return -1; // only one at a time; we don't expect more than one to exist
+    menu_renderer_refused = 0;
+    menu_renderer = renderer;
+    return 0;
+}
+
+void menu_renderer_unregister(struct menu_renderer *renderer)
+{
+    if (menu_renderer == renderer)
+        menu_renderer = NULL;
+}
+
+static void menu_renderer_open()
+{
+    menu_renderer_refused = 0;
+    menu_renderer_drew_last = 0;
+    menu_renderer_next_ms = 0;
+    if (menu_renderer == NULL || menu_renderer->open == NULL)
+        return;
+    if (menu_renderer->open() != 0)
+        menu_renderer_refused = 1;
+}
+
+static void menu_renderer_close()
+{
+    if (menu_renderer == NULL || menu_renderer->close == NULL)
+        return;
+    if (!menu_renderer_refused)
+        menu_renderer->close();
+}
+
+// LiveView behind the menu (menu_lv_transparent_mode): the histogram,
+// slow, so not right after a key press (hist_countdown)
+static void menu_lv_draw_histogram()
+{
+    if (hist_countdown == 0 && !should_draw_zoom_overlay())
+        draw_histogram_and_waveform(0);
+    else
+        hist_countdown--;
+}
+
+// ... and ML's info bars, with the Q (back) icon
+static void menu_lv_draw_bars()
+{
+    draw_ml_topbar();
+    draw_ml_bottombar();
+    bfnt_draw_char(ICON_ML_Q_BACK, 680, -5, COLOR_WHITE, NO_BG_ERASE);
+}
+
+// Returns 1 if an alternative renderer drew this frame.
+// drew_last: did it draw the previous frame?  If not, the screen holds
+// something else and the renderer must redraw everything.
+//
+// Transparent mode (LV behind the menu, used for ISO, WB etc): the
+// renderer draws the selected entry, or passes; core draws ML's
+// overlays under and over it, as for classic.  Other tasks draw too
+// (zebras, focus peaking: menu_active_but_hidden()).
+//
+// Customize mode stays classic for now.
+//
+// Upside down and external monitors are handled by the classic
+// DOUBLE_BUFFERING copy (bmp_flip(), bmp_zoom()), which renderers skip.
+//
+// The first-run warning: the renderer shows it as a page over the
+// whole screen (struct menu_view_state), none of ML's overlays.
+static int menu_renderer_draws_frame(int drew_last)
+{
+    int drew = 0;
+    if (menu_renderer == NULL || menu_renderer_refused)
+        goto out;
+    if (customize_mode)
+        goto out;
+    if (menu_upside_down || EXT_MONITOR_CONNECTED)
+        goto out;
+    // what menus_display() settles for classic, e.g. never showing an
+    // empty menu (EOS M opened on Audio, all hidden in photo mode)
+    menu_prepare_view();
+    // LiveView behind the menu: the histogram goes under the menu, as
+    // for classic.  If the renderer passes, classic draws it again.
+    int transparent = menu_lv_transparent_mode && !beta_should_warn();
+    if (transparent)
+        menu_lv_draw_histogram();
+    drew = menu_renderer->redraw(!drew_last) == 0;
+    // ML's bars, on top; the renderer keeps out of them (it only owns
+    // the selected entry in this mode, see struct menu_view_state)
+    if (drew && transparent)
+        menu_lv_draw_bars();
+out:
+    menu_renderer_drew_last = drew;
+    menu_renderer_next_ms = 0;
+    if (drew && menu_renderer->frame_delay != NULL)
+        menu_renderer_next_ms = menu_renderer->frame_delay();
+    return drew;
+}
+
+// How long menu_redraw_task waits for a redraw request: as before
+// (500 ms), or until the renderer's next animation frame.
+static int menu_redraw_wait_ms()
+{
+    if (menu_renderer_next_ms <= 0 || !menu_renderer_drew_last)
+        return 500;
+    return COERCE(menu_renderer_next_ms, MENU_RENDERER_MIN_FRAME_MS, 500);
+}
+
+// menu_redraw_task, when the wait above ran out with no redraw request.
+// Only while the renderer owns the screen (it drew the last frame).
+static void menu_renderer_animate()
+{
+    int can_animate = menu_renderer != NULL &&
+                      menu_renderer->animate != NULL &&
+                      menu_renderer_drew_last &&
+                      gui_menu_shown() &&
+                      !menu_redraw_blocked &&
+                      DISPLAY_IS_ON;
+    menu_renderer_next_ms = can_animate ? menu_renderer->animate() : 0;
+#ifdef FEATURE_VRAM_RGBA
+    // As after a redraw (menu_redraw_do()): the frame is in ML's indexed
+    // buffer, refresh_yuv_from_rgb_task() shows it
+    if (can_animate)
+        ml_refresh_display_needed = 1;
+#endif
+}
+
+void menu_get_view_state(struct menu_view_state *state)
+{
+    if (state == NULL)
+        return;
+    state->root = menus;
+    state->selected_menu = get_selected_toplevel_menu();
+    state->submenu = submenu_level ? get_current_submenu() : NULL;
+    state->submenu_level = submenu_level;
+    state->edit_mode = edit_mode;
+    state->lv_transparent_mode = menu_lv_transparent_mode;
+    state->junkie = junkie_mode;
+    state->help_active = menu_help_active;
+    state->customize_mode = customize_mode;
+    state->audio_meters = audio_meters_are_drawn();
+    state->double_buffered = DOUBLE_BUFFERING;
+#ifdef CONFIG_LOW_RESOLUTION_DISPLAY
+    state->low_res_display = 1;
+#else
+    state->low_res_display = 0;
+#endif
+    state->page = NULL;
+    if (beta_should_warn())
+    {
+        state->page = beta_warning_page();
+        state->lv_transparent_mode = 0;
+    }
+}
+
+// Note entry_default_display_info() uses static storage for strings;
+// this is safe because renderers are only called from menu_redraw_task,
+// same as the classic menu drawing code.
+void menu_get_entry_display_info(struct menu_entry *entry,
+                                 struct menu_display_info *info)
+{
+    entry_default_display_info(entry, info);
+    info->x = 0;
+    info->y = 0;
+    info->x_val = 0;
+    info->can_custom_draw = 0; // renderers can't use bmp custom drawing
+    info->for_renderer = 1;
+    if (entry->update)
+        entry->update(entry, info);
+}
+
+void menu_get_entry_help(struct menu_entry *entry,
+                         struct menu_display_info *info,
+                         char *help1, char *help2)
+{
+    char buf1[MENU_MAX_HELP_LEN];
+    char buf2[MENU_MAX_HELP_LEN];
+    char *h1;
+    char *h2;
+    entry_help_lines(entry, info, buf1, buf2, &h1, &h2);
+    snprintf(help1, MENU_MAX_HELP_LEN, "%s", h1 ? h1 : "");
+    snprintf(help2, MENU_MAX_HELP_LEN, "%s", h2 ? h2 : "");
+}
+
+int menu_get_entry_choices(struct menu_entry *entry, int *selected)
+{
+    if (!CAN_HAVE_PICKBOX(entry))
+        return 0;
+    if (selected != NULL)
+        *selected = SELECTED_INDEX(entry);
+    return NUM_CHOICES(entry);
+}
+
+void menu_get_choice_string(struct menu_entry *entry, int index, char *buf, int len)
+{
+    snprintf(buf, len, "%s", pickbox_string(entry, entry->min + index));
+}
+
+int menu_entry_is_visible(struct menu_entry *entry)
+{
+    return is_visible(entry);
+}
+
 static void
 menu_redraw_do()
 {
     menu_damage = 0;
     //~ g_submenu_width = 720;
+
+    // Whenever we don't let the renderer draw, the screen may change
+    // under it, so it must redraw everything next time.
+    int renderer_drew_last = menu_renderer_drew_last;
+    menu_renderer_drew_last = 0;
 
     if (!DISPLAY_IS_ON)
         return;
@@ -4753,6 +5012,12 @@ menu_redraw_do()
             menu_lv_transparent_mode = 0;
         if (menu_lv_transparent_mode && edit_mode)
             edit_mode = 0;
+
+        // Renderers draw directly to the front buffer: they don't
+        // clear-then-draw, so they don't need DOUBLE_BUFFERING
+        // to avoid flicker.
+        if (menu_renderer_draws_frame(renderer_drew_last))
+            goto renderer_done;
 
         if (DOUBLE_BUFFERING)
         {
@@ -4785,10 +5050,7 @@ menu_redraw_do()
             }
             */
             
-            if (hist_countdown == 0 && !should_draw_zoom_overlay())
-                draw_histogram_and_waveform(0); // too slow
-            else
-                hist_countdown--;
+            menu_lv_draw_histogram();
         }
         else
         {
@@ -4804,12 +5066,8 @@ menu_redraw_do()
                 menu_show_version();
         }
         
-        if (menu_lv_transparent_mode) 
-        {
-            draw_ml_topbar();
-            draw_ml_bottombar();
-            bfnt_draw_char(ICON_ML_Q_BACK, 680, -5, COLOR_WHITE, NO_BG_ERASE);
-        }
+        if (menu_lv_transparent_mode)
+            menu_lv_draw_bars();
 
         if (beta_should_warn())
             draw_beta_warning();
@@ -4861,6 +5119,7 @@ menu_redraw_do()
         lens_display_set_dirty();
     }
     
+renderer_done:
     bmp_on();
 
 #ifdef FEATURE_COLOR_SCHEME  
@@ -4942,8 +5201,12 @@ menu_redraw_task()
     {
         /* this loop will only receive redraw messages */
         int msg;
-        int err = msg_queue_receive(menu_redraw_queue, (struct event**)&msg, 500);
+        int err = msg_queue_receive(menu_redraw_queue, (struct event**)&msg,
+                                    menu_redraw_wait_ms());
         if (err) {
+            // timeout, or error, see below; animation frame if wanted
+            if (menu_renderer_next_ms > 0)
+                menu_renderer_animate();
             //DryosDebugMsg(0, 15, "err from queue, continuing anyway: 0x%x", err);
             //SJE FIXME - we see 0x9 errors.
             // There looks to be only one path where msg_queue_receive() returns 9,
@@ -5689,6 +5952,10 @@ static void menu_open()
     customize_mode = 0;
     menu_help_active = 0;
     keyrepeat = 0;
+    // Before menu_shown: from then on menu_redraw_task may draw, and
+    // piggyback_canon_menu() below floods redraws for 200 ms.  Opening
+    // the renderer later meant those frames were drawn by classic.
+    menu_renderer_open();
     menu_shown = 1;
     //~ menu_hidden_should_display_help = 0;
     if (lv)
@@ -5716,6 +5983,7 @@ static void menu_close()
 
     lens_focus_stop();
     menu_lv_transparent_mode = 0;
+    menu_renderer_close();
     
     close_canon_menu();
     canon_gui_enable_front_buffer(0);

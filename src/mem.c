@@ -1370,7 +1370,13 @@ static MENU_UPDATE_FUNC(meminfo_display)
             MENU_SET_VALUE("%s", format_memory_size(max_shoot_malloc_frag_mem));
             MENU_SET_WARNING(MENU_WARN_INFO, shoot_malloc_frag_desc);
             guess_needed = 1;
-            
+
+            /* a menu renderer can't show bmp drawing: the map would land
+             * on the screen outside its frame and flash (struct
+             * menu_display_info, for_renderer) */
+            if (info->for_renderer)
+                break;
+
             /* paint memory map */
             for (int i = 0; i < 720; i++)
                 if (memory_map[i])
@@ -1529,7 +1535,12 @@ static int total_ram_detailed = 0;
 
 static MENU_UPDATE_FUNC(mem_total_display)
 {
-    if (total_ram_detailed && info->can_custom_draw && entry->selected)
+    if (total_ram_detailed && info->for_renderer && entry->selected)
+    {
+        /* alternative renderer: have classic draw this page */
+        info->custom_drawing = CUSTOM_DRAW_THIS_MENU;
+    }
+    else if (total_ram_detailed && info->can_custom_draw && entry->selected)
     {
         info->custom_drawing = CUSTOM_DRAW_THIS_MENU;
         bmp_fill(COLOR_BLACK, 0, 0, 720, 480);

@@ -69,7 +69,24 @@ struct menu_display_info
     int y; // for custom drawing
     int x_val;
     int can_custom_draw; //do not custom draw in junkie or MyMenu
+    // Non-zero: the info is for an alternative renderer (struct
+    // menu_renderer), which can't show bmp drawing; can_custom_draw is
+    // 0.  Entries that draw a whole page should still set
+    // custom_drawing = CUSTOM_DRAW_THIS_MENU, so the page is drawn by
+    // the classic menu instead of showing up empty.
+    int for_renderer;
+    // A page of text a renderer can show instead of custom drawing
+    // (for_renderer only, with CUSTOM_DRAW_THIS_MENU), e.g. a module's
+    // About page.  NULL: none, the classic menu draws the page.
+    const struct menu_text_page *page;
     // etc
+};
+
+struct menu_text_page
+{
+    const char *title;
+    const char *body;   // any length; scrolled if it doesn't fit
+    const char *footer; // short lines, '\n' separated; may be NULL
 };
 
 #define MENU_MAX_NAME_LEN 35
@@ -418,5 +435,109 @@ int menu_set_str_value_from_script(const char* name, const char* entry_name, cha
 
 extern void gui_stop_menu( void );
 extern void gui_open_menu( void );
+
+/* Alternative menu renderers.
+ *
+ * menu.c always owns the menu model and navigation: the menu tree,
+ * which entry is selected, submenu / edit mode, and all key handling
+ * (which is cam specific, see gui.h for each cam).  A renderer only
+ * draws that state.  This means a renderer works with every cam and
+ * every existing menu definition, including those from modules,
+ * without knowing about buttons.
+ *
+ * The intended user is the lvgl_ui module, see doc/lvgl_ui/DESIGN.md,
+ * but nothing here is LVGL specific.
+ *
+ * open() and close() are called from menu_task, redraw() from
+ * menu_redraw_task.  Keep open() / close() cheap (set flags) and do
+ * real work in redraw(), so the renderer has a single owning task.
+ *
+ * If redraw() returns non-zero, the classic renderer draws that frame
+ * instead; use this for anything the renderer can't handle yet
+ * (e.g. entries that request custom drawing).
+ */
+struct menu_renderer
+{
+    const char *name;
+    int  (*open)(void);   // called when ML menu is shown; non-zero = refuse, classic is used
+    void (*close)(void);  // called when ML menu is hidden
+    // non-zero = not handled, classic draws this frame.
+    // full_redraw is set when the screen content is not what the
+    // renderer last drew (first frame, or classic drew in between).
+    int  (*redraw)(int full_redraw);
+
+    // Optional, for animations.  menu.c normally redraws only on
+    // key presses and every 500 ms.  After each redraw() it asks
+    // frame_delay(): ms until the renderer wants another frame, or
+    // <= 0 for none.  When that time passes with no redraw pending,
+    // menu_redraw_task calls animate(), which advances and draws the
+    // animations only (no menu updates, so it's cheap), and returns
+    // the next delay the same way.  Both run in menu_redraw_task,
+    // like redraw().
+    int  (*frame_delay)(void);
+    int  (*animate)(void);
+};
+
+// Only one renderer can be registered.  Returns 0 on success.
+int menu_renderer_register(struct menu_renderer *renderer);
+void menu_renderer_unregister(struct menu_renderer *renderer);
+
+// Read-only snapshot of navigation state, for renderers
+struct menu_view_state
+{
+    struct menu *root;          // first top level menu, follow ->next
+    struct menu *selected_menu; // the top level menu (tab) that is selected
+    struct menu *submenu;       // NULL if no submenu is open
+    int submenu_level;
+    int edit_mode;
+    // LiveView behind the menu (ISO, WB etc): show only the selected
+    // entry, leave the rest of the screen transparent (palette index 0)
+    // and don't treat others' drawing there as damage: ML's overlay
+    // tasks draw on the screen too (zebras, peaking...), and core
+    // draws the histogram and ML's info bars around the renderer.
+    int lv_transparent_mode;
+    int junkie;              // junkie menu mode
+    int help_active;
+    int customize_mode;
+    int audio_meters;        // ML audio meters cover the bottom ~25 px
+    int double_buffered;     // classic draws into Canon's idle BMP buffer,
+                             // then copies (Digic 4 / 5); a renderer may too
+    int low_res_display;     // the LCD is ~320x240 (CONFIG_LOW_RESOLUTION_DISPLAY):
+                             // the 720x480 frame is scaled down, so text
+                             // must be larger; classic uses a bolder font
+    // A page to show instead of the menu, over the whole screen (the
+    // first-run warning; any key dismisses it).  NULL: none.  When set,
+    // lv_transparent_mode is 0: the page covers LiveView too.
+    const struct menu_text_page *page;
+};
+void menu_get_view_state(struct menu_view_state *state);
+
+// Fills info as the classic renderer would see it, including
+// calling entry->update().  info must point to caller storage,
+// but the strings it points to are static inside menu.c and are
+// overwritten by the next call: copy what you need.
+// Only valid from within menu_renderer redraw().
+void menu_get_entry_display_info(struct menu_entry *entry,
+                                 struct menu_display_info *info);
+
+// Is the entry visible in the current mode (hidden, advanced, etc)?
+int menu_entry_is_visible(struct menu_entry *entry);
+
+// The two help lines for an entry, as classic shows them: picks the
+// line for the current choice, falls back to MENU_SET_HELP() text,
+// or lists the choices.  Call right after menu_get_entry_display_info()
+// with the same entry and info.  help1 / help2 must have room for
+// MENU_MAX_HELP_LEN chars.  Either may be set to "".
+void menu_get_entry_help(struct menu_entry *entry,
+                         struct menu_display_info *info,
+                         char *help1, char *help2);
+
+// Choices for a pick list in edit mode, under the same rules as
+// classic's pickbox.  Returns how many (0: no pick list for this
+// entry, e.g. free numeric values) and sets *selected to the index
+// of the current one.  menu_get_choice_string() copies choice
+// index (0 .. count - 1) into buf.
+int menu_get_entry_choices(struct menu_entry *entry, int *selected);
+void menu_get_choice_string(struct menu_entry *entry, int index, char *buf, int len);
 
 #endif

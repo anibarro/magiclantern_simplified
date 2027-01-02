@@ -11,7 +11,6 @@ extern uint32_t ml_refresh_display_needed;
 #define BG_COLOR(f) FONT_BG(f)
 #define MAKE_COLOR(fg,bg) FONT(0,fg,bg)
 
-#define FONT_CONDENSED 0x00100000 /* this bit is not (yet) used, so we use it as internal flag */
 
 #define draw_char(x,y,c,h) do{}while(0)
 
@@ -352,9 +351,18 @@ static void FAST font_draw_char_shadow(font *rbf_font, int x, int y, char *cdata
 
 //-------------------------------------------------------------------
 static int FAST rbf_draw_char(font *rbf_font, int x, int y, int ch, int fontspec) {
+    const struct font_glyph_backend *backend = rbf_font->glyph_backend;
+    if (backend)
+    {
+        backend->draw_glyph(rbf_font->glyph_backend_data, x, y, ch & 0xFF,
+                            rbf_font->wTable[ch & 0xFF], rbf_font->hdr.height, fontspec);
+        ml_refresh_display_needed = 1;
+        return rbf_font->wTable[ch & 0xFF];
+    }
+
     // Get char data pointer
     char* cdata = rbf_font_char(rbf_font, ch);
-    
+
     if (!rbf_font->cTable)
         bfnt_draw_char(ch, x, y, FG_COLOR(fontspec), BG_COLOR(fontspec));
     else if (fontspec & SHADOW_MASK)
@@ -712,4 +720,62 @@ void _load_fonts()
     font_med = *fontspec_font(FONT_MED);
     font_med_large = *fontspec_font(FONT_MED_LARGE);
     font_large = *fontspec_font(FONT_LARGE);
+}
+
+static void update_font_copies(font *f)
+{
+    /* fontspec_width() is the width of '0'; slots without their own
+     * font (Canon font missing) share another slot's font */
+    for (int i = 0; i <= MAX_DYN_FONTS; i++)
+    {
+        if (font_dynamic[i].bitmap == (void *)f)
+            font_dynamic[i].width = rbf_char_width(f, '0');
+    }
+
+    font_small = *fontspec_font(FONT_SMALL);
+    font_med = *fontspec_font(FONT_MED);
+    font_med_large = *fontspec_font(FONT_MED_LARGE);
+    font_large = *fontspec_font(FONT_LARGE);
+}
+
+int font_set_glyph_backend(uint32_t fontspec, const struct font_glyph_backend *backend,
+                           void *data, const uint8_t *widths)
+{
+    int id = FONT_ID(fontspec);
+    if (id >= (int)dyn_fonts)
+        return -1; /* Canon font, or not loaded */
+
+    font *f = (font *)font_dynamic[id].bitmap;
+
+    if (backend != NULL)
+    {
+        if (widths == NULL || data == NULL)
+            return -1;
+
+        for (int c = 0; c < 256; c++)
+            f->wTable[c] = widths[c];
+        f->glyph_backend_data = data;
+        f->glyph_backend = backend; /* new glyphs are drawn by the backend from here */
+
+        /* A glyph started before may still read the RBF data: it takes
+         * microseconds, so a short wait is plenty before freeing it. */
+        msleep(50);
+        free(f->cTable);
+        f->cTable = NULL;
+        f->cTableSize = 0;
+        f->cTableSizeMax = 0;
+    }
+    else if (f->glyph_backend != NULL)
+    {
+        /* reload the RBF glyphs; the backend keeps drawing until they're in */
+        char filename[128];
+        snprintf(filename, sizeof(filename), "ML/FONTS/%s.RBF", dyn_font_name[id]);
+        if (!rbf_font_load(filename, f, 0))
+            return -1;
+        f->glyph_backend = NULL;
+        f->glyph_backend_data = NULL;
+    }
+
+    update_font_copies(f);
+    return 0;
 }

@@ -149,7 +149,12 @@ MENU_SELECT_FUNC(tasks_toggle_flags)
 MENU_UPDATE_FUNC(tasks_print)
 {
     if (!info->can_custom_draw)
+    {
+        /* alternative renderer: have classic draw this page */
+        if (info->for_renderer)
+            info->custom_drawing = CUSTOM_DRAW_THIS_MENU;
         return;
+    }
 
     info->custom_drawing = CUSTOM_DRAW_THIS_MENU;
     

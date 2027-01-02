@@ -30,4 +30,9 @@ extern const char build_id[];
 extern const char build_date[];
 extern const char build_user[];
 
+// Absolute symbol, not a real object: its address is the build time,
+// a value that changes with every build (see version.c in
+// platform/Makefile).  Only compare its address, never dereference.
+extern const char ml_build_stamp[];
+
 #endif

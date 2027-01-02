@@ -1,0 +1,5 @@
+# host test outputs: ./build/host_test <dir> writes frames and LVGL_UI.LOG there
+build*/
+out*/
+out*.txt
+r/

@@ -144,7 +144,13 @@ void mrc_dump_process()
 
 static MENU_UPDATE_FUNC(mrc_dump_update_all)
 {
-    if (!info->can_custom_draw) return;
+    if (!info->can_custom_draw)
+    {
+        /* alternative renderer: have classic draw this page */
+        if (info->for_renderer)
+            info->custom_drawing = CUSTOM_DRAW_THIS_MENU;
+        return;
+    }
     info->custom_drawing = CUSTOM_DRAW_THIS_MENU;
     bmp_fill(COLOR_BLACK, 0, 0, 720, 480);
 

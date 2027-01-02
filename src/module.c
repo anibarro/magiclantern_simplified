@@ -11,6 +11,7 @@
 #include "bmp.h"
 #include "lens.h"
 #include "ml-cbr.h"
+#include "version.h"
 
 #ifndef CONFIG_MODULES_MODEL_SYM
 #error Not defined file name with symbols
@@ -47,9 +48,15 @@ static struct msg_queue * module_mq = 0;
 #define MSG_MODULE_LOAD_OFFLINE_STRINGS 3 /* argument: module index in high half (FFFF0000) */
 #define MSG_MODULE_UNLOAD_OFFLINE_STRINGS 4 /* same argument */
 
+// Returns 0 on success, -1 if the symbol file can't be read, -2 if it
+// is from another build than this autoexec.bin.  Module calls into
+// core use these addresses; a stale file makes them jump into the
+// wrong code (seen on EOS M: crashes in Live View, hangs in the menu,
+// after only autoexec.bin was updated).
 static int module_load_symbols(TCCState *s, char *filename)
 {
     uint32_t size = 0;
+    int stamp_ok = 0;
     FILE* file = NULL;
     char *buf = NULL;
     uint32_t count = 0;
@@ -121,12 +128,29 @@ static int module_load_symbols(TCCState *s, char *filename)
         //~ sscanf(address_buf, "%x", &address);
         address = strtoul(address_buf, NULL, 16);
 
+        if (strcmp(symbol_buf, "ml_build_stamp") == 0)
+            stamp_ok = (address == (uint32_t)ml_build_stamp);
+
         tcc_add_symbol(s, symbol_buf, (void*)address);
         count++;
     }
     
     fio_free(buf);
+    if (!stamp_ok)
+    {
+        printf("Error: '%s' is not from this build\n", filename);
+        return -2;
+    }
     return 0;
+}
+
+static void module_symbols_error(int err)
+{
+    if (err == -2)
+        NotifyBox(5000, "Modules not loaded: copy " MAGIC_SYMBOLS "\n"
+                        "from the same build as autoexec.bin");
+    else
+        NotifyBox(2000, "Missing symbol file: " MAGIC_SYMBOLS );
 }
 
 // Modules are invisible if they have a .hid file of their name,
@@ -538,9 +562,10 @@ static void _module_load_all(uint32_t list_only)
     /* initialize linker */
     state = tcc_new();
     tcc_set_options(state, "-nostdlib");
-    if(module_load_symbols(state, MAGIC_SYMBOLS) < 0)
+    int sym_err = module_load_symbols(state, MAGIC_SYMBOLS);
+    if (sym_err < 0)
     {
-        NotifyBox(2000, "Missing symbol file: " MAGIC_SYMBOLS );
+        module_symbols_error(sym_err);
         tcc_delete(state); console_show();
         return;
     }
@@ -945,9 +970,10 @@ void* module_load(char *filename)
     state = tcc_new();
     tcc_set_options(state, "-nostdlib");
 
-    if(module_load_symbols(state, MAGIC_SYMBOLS) < 0)
+    int sym_err = module_load_symbols(state, MAGIC_SYMBOLS);
+    if (sym_err < 0)
     {
-        NotifyBox(2000, "Missing symbol file: " MAGIC_SYMBOLS );
+        module_symbols_error(sym_err);
         tcc_delete(state);
         return NULL;
     }
@@ -1580,12 +1606,18 @@ static MENU_UPDATE_FUNC(module_menu_update_entry)
         if (module_list[mod_number].valid == module_list[mod_number].enabled)
         {
             const char* name = module_get_string(mod_number, "Name");
-            if (name)
+            if (name && info->can_custom_draw)
             {
                 int fg = COLOR_GRAY(40);
                 int bg = COLOR_BLACK;
                 int fnt = SHADOW_FONT(FONT(FONT_MED_LARGE, fg, bg));
                 bmp_printf(fnt | FONT_ALIGN_RIGHT | FONT_TEXT_WIDTH(340), 680, info->y+2, "%s", name);
+            }
+            else if (name)
+            {
+                /* e.g. alternative menu renderers: info->y is not a
+                 * screen position there, don't draw, give it as text */
+                MENU_SET_RINFO("%s", name);
             }
         }
     }
@@ -1814,15 +1846,120 @@ static int module_show_about_page(int mod_number)
     return 0;
 }
 
+/* The pages above as text, for a menu renderer (struct menu_text_page).
+ * One buffer for the About page footer or the info page body; the
+ * renderer uses it before the next update. */
+static char module_page_buf[1024];
+static struct menu_text_page module_page;
+
+#define PAGE_APPEND(fmt, ...) \
+    snprintf(module_page_buf + strlen(module_page_buf), \
+             sizeof(module_page_buf) - strlen(module_page_buf), fmt, ## __VA_ARGS__)
+
+static void module_page_end(void)
+{
+    /* no empty line at the end */
+    int len = strlen(module_page_buf);
+    if (len > 0 && module_page_buf[len - 1] == '\n')
+        module_page_buf[len - 1] = '\0';
+}
+
+static int module_about_page_text(int mod_number)
+{
+    const char* desc = module_get_string(mod_number, "Description");
+    const char* name = module_get_string(mod_number, "Name");
+    if (!name || !desc)
+        return 0;
+
+    const char* module_build_user = module_get_string(mod_number, "Build user");
+    const char* module_build_date = module_get_string(mod_number, "Build date");
+    const char* module_last_update = module_get_string(mod_number, "Last update");
+
+    module_page_buf[0] = '\0';
+    for (module_strpair_t *strings = module_list[mod_number].strings; strings->name != NULL; strings++)
+    {
+        if (!module_is_special_string(strings->name))
+            PAGE_APPEND("%s: %s\n", strings->name, strings->value);
+    }
+    if (module_last_update)
+        PAGE_APPEND("Last update: %s\n", module_last_update);
+    if (module_build_date && module_build_user)
+        PAGE_APPEND("Built on %s by %s.", module_build_date, module_build_user);
+    module_page_end();
+
+    module_page.title = name;
+    module_page.body = desc;
+    module_page.footer = module_page_buf;
+    return 1;
+}
+
+static void module_info_page_text(int mod_number)
+{
+    module_page_buf[0] = '\0';
+    if (!module_list[mod_number].valid || module_list[mod_number].error)
+    {
+        PAGE_APPEND("More info after you load this module.");
+    }
+    else
+    {
+        module_strpair_t *strings = module_list[mod_number].strings;
+        module_prophandler_t **props = module_list[mod_number].prop_handlers;
+        module_cbr_t *cbr = module_list[mod_number].cbr;
+        if (strings)
+        {
+            PAGE_APPEND("Information:\n");
+            for ( ; strings->name != NULL; strings++)
+            {
+                /* multi-line strings are on the About page */
+                if (strings->value && !strchr(strings->value, '\n'))
+                    PAGE_APPEND("    %s: %s\n", strings->name, strings->value);
+            }
+        }
+        if (props && *props)
+        {
+            #if defined(CONFIG_UNREGISTER_PROP)
+            PAGE_APPEND("Properties:\n");
+            #else
+            PAGE_APPEND("Properties (no support):\n");
+            #endif
+            for (; *props != NULL; props++)
+                PAGE_APPEND("    %s\n", (*props)->name);
+        }
+        if (cbr)
+        {
+            PAGE_APPEND("Callbacks:\n");
+            for ( ; cbr->name != NULL; cbr++)
+                PAGE_APPEND("    %s: %s\n", cbr->name, cbr->symbol);
+        }
+    }
+    module_page_end();
+    module_page.title = module_list[mod_number].long_filename;
+    module_page.body = module_page_buf;
+    module_page.footer = NULL;
+}
+
 static MENU_UPDATE_FUNC(module_menu_info_update)
 {
     int mod_number = (int) module_submenu[0].priv;
-    
+
     int x = info->x;
     int y = info->y;
     int x_val = info->x_val;
     if (!x || !y)
+    {
+        /* alternative renderer: give it the page as text */
+        if (info->for_renderer)
+        {
+            info->custom_drawing = CUSTOM_DRAW_THIS_MENU;
+            if (!(module_info_type == 0 && strlen(module_list[mod_number].long_filename)
+                  && module_about_page_text(mod_number)))
+            {
+                module_info_page_text(mod_number);
+            }
+            info->page = &module_page;
+        }
         return;
+    }
 
     info->custom_drawing = CUSTOM_DRAW_THIS_MENU;
 

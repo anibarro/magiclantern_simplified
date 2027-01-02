@@ -36,24 +36,19 @@ extern int menu_help_active;
 static int current_page = 1;
 static int help_pages = 100; // dummy value, will be updated on the fly
 
-void 
-draw_beta_warning()
+// The first-run warning, drawn by classic below or by a menu renderer
+// as a text page (beta_warning_page())
+static const char *beta_warning_lines[] = {
+    "This is a development snapshot for testing purposes.",
+    "Please report all bugs at www.magiclantern.fm.",
+    "Be careful using it for production work.      ", // (as before: centred with these)
+    "Enjoy!",
+    "(Press any camera button to enter ML settings)",
+};
+
+static void format_build_info(char *buf, int size)
 {
-    bmp_fill(COLOR_BLACK, 0, 0, 720, 480);
-
-    bmp_printf(FONT_CANON, 242, 53, "Magic Lantern");
-
-    bmp_printf(FONT_MED | FONT_ALIGN_CENTER, 360, 150, "This is a development snapshot for testing purposes.");
-
-    bmp_printf(FONT_MED | FONT_ALIGN_CENTER, 360, 200, "Please report all bugs at www.magiclantern.fm.");
-
-    bmp_printf(FONT_MED | FONT_ALIGN_CENTER, 360, 250, "Be careful using it for production work.      ");
-
-    bmp_printf(FONT_MED | FONT_ALIGN_CENTER, 360, 300, "Enjoy!");
-    
-    bmp_printf(FONT_MED | FONT_ALIGN_CENTER, 360, 350, "(Press any camera button to enter ML settings)");
-
-    big_bmp_printf(FONT_MED,  10,  410,
+    snprintf(buf, size,
         "Magic Lantern version: %s\n"
         "Git commit: %s\n"
         "Built on %s by %s.",
@@ -61,6 +56,42 @@ draw_beta_warning()
         build_id,
         build_date,
         build_user);
+}
+
+void
+draw_beta_warning()
+{
+    bmp_fill(COLOR_BLACK, 0, 0, 720, 480);
+
+    bmp_printf(FONT_CANON, 242, 53, "Magic Lantern");
+
+    for (int i = 0; i < COUNT(beta_warning_lines); i++)
+    {
+        bmp_printf(FONT_MED | FONT_ALIGN_CENTER, 360, 150 + 50 * i,
+                   "%s", beta_warning_lines[i]);
+    }
+
+    char info[200];
+    format_build_info(info, sizeof(info));
+    big_bmp_printf(FONT_MED, 10, 410, "%s", info);
+}
+
+const struct menu_text_page *beta_warning_page()
+{
+    static char body[300];
+    static char footer[200];
+    static struct menu_text_page page = { "Magic Lantern", body, footer };
+    if (body[0] == '\0')
+    {
+        int len = 0;
+        for (int i = 0; i < COUNT(beta_warning_lines) && len < (int)sizeof(body); i++)
+        {
+            len += snprintf(body + len, sizeof(body) - len, "%s%s",
+                            i ? "\n\n" : "", beta_warning_lines[i]);
+        }
+        format_build_info(footer, sizeof(footer));
+    }
+    return &page;
 }
 
 void 
