@@ -244,7 +244,7 @@ XPan > **Halation** (right below Film grain), SET: ON/OFF, PLAY: **Strength** 1-
 * Speed: see "Faster grain and halation" below.
 * Tests: `xpan_halation_test.c` keeps the first version as the reference. Highlight pixels must be equal; the rest may not be further from the exact formula than the first version (mean 0.32 against 0.36 levels, most 2.9 against 5.1). `build_tools/xpan_halation_arm_test.py` runs the camera's build of the halation and grain loops, with its assembly, in an emulator (skipped without the Python package `unicorn`).
 
-## Faster grain and halation (2026-12-31, not camera-tested yet)
+## Faster grain and halation (2026-12-31, times on the camera not reported yet)
 
 Grain type *Film* and Halation are per-pixel work for the CPU: 5 million words in 65:24, 10 million in 3:2. Both are computed after Canon has developed the picture and before it encodes the JPEG.
 
@@ -255,7 +255,7 @@ Grain type *Film* and Halation are per-pixel work for the CPU: 5 million words i
 * Estimates, from the camera's code in an ARM emulator with memory costs based on measurements on the EOS M (livecomp LCB1-3), 65:24: grain 2.5 -> 0.9 s; halation 3.0 -> 1.5 s with a fifth of the picture glowing, 5.4 -> 2.7 s with half. 3:2 takes 1.8 times as long. The real times are in the second help line of *Film grain*, *Grain type* and *Halation* ("Last photo: 1.52 s").
 * **Dedicated hardware.** Grain type *Canon* already runs on Canon's image engine: it subtracts a noise plane from the luma and applies a tone table. It cannot make the *Film* grain, whose strength follows each pixel's brightness, nor the glow, which changes the colour depending on the picture's own colour. Canon's other known engine (`research/livecomp-hwx`, commit `23c2c5354`) takes the maximum of two RAW pictures. The DMA channels only copy.
 
-## LVGL menu (2027-01-02, not camera-tested in the XPan build yet)
+## LVGL menu (2027-01-02, works on the user's EOS M)
 
 The menu of the `lvgl_ui` branch, as a module in the XPan zip, switched on by `ML/SETTINGS/LVGL_UI.EN`. It also draws ML's texts, so the values on the XPan HUD are in its font (Montserrat).
 

@@ -153,6 +153,8 @@ Only while the XPan HUD owns Live View (controls not blocked by a menu,
 playback, recording and so on), inside the receive hook, before Canon sees
 anything:
 
+Works on the user's EOS M, slow and fast (2027-01-02, commit `1ea32c3ed`).
+
 * **Following the MPU.** Every `01 05`, `01 06` and `01 08` is the MPU's own
   value at that moment, so XPan always knows it. A value XPan or Canon has just
   sent comes back once as confirmation; any other new value within 20 ms of a
