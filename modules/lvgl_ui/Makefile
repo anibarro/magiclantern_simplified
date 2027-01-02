@@ -59,6 +59,10 @@ LVGL_UI_WRAPS = $(patsubst %,--wrap=%,$(LVGL_UI_UNUSED_DRAWS))
 # labels in one pass, lvgl_font.c
 LVGL_UI_WRAPS += --wrap=lv_draw_sw_label
 
+# Stats log: one line of frame timing per menu session, appended to
+# ML/LOGS/LVGL_UI.LOG when the menu closes.  Off by default.
+LVGL_UI_STATS ?= n
+
 # Profiling build: where the render time goes, in the stats log (see
 # lvgl_prof.c).  Off by default: it times every draw call.
 LVGL_UI_PROFILE ?= n
@@ -66,6 +70,9 @@ LVGL_UI_PROFILED = lv_draw_sw_fill lv_draw_sw_border \
                    lv_draw_sw_blend lvgl_port_l8_blend \
                    lv_obj_update_layout \
                    lv_text_get_next_line
+ifneq ($(filter y,$(LVGL_UI_STATS) $(LVGL_UI_PROFILE)),)
+    MODULE_CFLAGS += -DLVGL_UI_STATS
+endif
 ifeq ($(LVGL_UI_PROFILE),y)
     MODULE_CFLAGS += -DLVGL_UI_PROFILE
     LVGL_UI_OBJS += $(BUILD_DIR)/lvgl_prof.o

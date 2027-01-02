@@ -37,6 +37,9 @@ UNUSED_DRAWS = lv_draw_sw_box_shadow lv_draw_sw_image lv_draw_sw_arc \
                lv_fs_init lv_image_decoder_init lv_bin_decoder_init
 WRAPS = $(patsubst %,-Wl$(comma)--wrap=%,$(UNUSED_DRAWS)) -Wl,--wrap=lv_inv_area -Wl,--wrap=lv_draw_sw_label
 
+# the test reads the stats log
+CFLAGS += -DLVGL_UI_STATS
+
 # PROFILE=y: as LVGL_UI_PROFILE=y in ../Makefile (lvgl_prof.c)
 ifeq ($(PROFILE),y)
     CFLAGS += -DLVGL_UI_PROFILE
