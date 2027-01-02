@@ -42,7 +42,7 @@ cube() {
 controls() {
   { sed -n '/^static volatile int pending_field/,/^}/p; /^static void set_wb_mode/,/^\/\* While the XPan HUD owns/p' src/xpan-hud-controls.c | sed '$d'
     sed -n '/^static int mpu_status_pin/,/^static int mpu_recv_hook/p' src/xpan-hud-controls.c | sed '$d'
-    sed -n '/^static void take_blocked_clicks/,/^}/p; /^static void handle_values/,/^}/p' src/xpan-hud-controls.c; } > "$T/xpan_controls_cut.inc"
+    sed -n '/^#define DIAL_REST_MS/,/^}/p; /^static void take_blocked_clicks/,/^}/p; /^static void handle_values/,/^}/p' src/xpan-hud-controls.c; } > "$T/xpan_controls_cut.inc"
   $C -Werror -I"$T" -Isrc -o "$T/controls" build_tools/xpan_controls_test.c
   "$T/controls"
 }

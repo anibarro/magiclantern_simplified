@@ -146,23 +146,26 @@ Only while the XPan HUD owns Live View (controls not blocked by a menu,
 playback, recording and so on), inside the receive hook, before Canon sees
 anything:
 
-* **Wheel.** The first `01 05`/`01 06` within 20 ms of a `06 26 01` is
-  compared with the camera's value: the sign is the direction. The message is
-  dropped, so Canon's exposure never changes. For 1.5 s afterwards the Tv/Av
-  bytes of `0A 08` messages are rewritten to the camera's values. Then, from
-  ML's shoot task, the camera's value is sent back to the MPU with the same
-  message Canon uses (`mpu_send(0x01, id, 2, {value, 0})`), so the next click
-  starts from the right place. The click becomes one value step on the
-  selected HUD field.
-* **Wheel at the end of the range** (2027-01-02, not confirmed on a camera).
-  With the aperture wide open in Av, or the shutter at 30 s or 1/4000, the
-  MPU's target cannot move further that way, so there is no new value to
-  compare. A `06 26 01` with no new value, no key message (`05`, `06`, `09 06`,
-  `09 0C`, `09 18`) and no key or touch event in the next 40 ms is taken as a
-  click towards that end. The MPU may stop before the end XPan knows (a zoom
-  whose widest aperture depends on the focal length, flash sync speed): then
-  the nearer end counts. In M the value standing at an end decides, else the
-  one the dial moved last.
+* **Wheel.** The first `01 05`/`01 06` within 20 ms of a `06 26 01` is a
+  click. The message is dropped, so Canon's exposure never changes. For 1.5 s
+  afterwards the Tv/Av bytes of `0A 08` messages are rewritten to the camera's
+  values. The click becomes one value step on the selected HUD field.
+* **Putting the MPU's copy back.** From ML's shoot task, 60 ms after the last
+  click (at once on a half-press), the camera's value is sent to the MPU with
+  the same message Canon uses (`mpu_send(0x01, id, 2, {value, 0})`).
+  v1.15 sent it within 10 ms of the click. From then on turning back did
+  nothing for ISO, exposure compensation and WB, while shutter and aperture,
+  which get a new value from Canon, worked. A simulated MPU that ignores a
+  value sent that early shows the same. The MPU doing so is an inference: in
+  the key log it took a value sent 60 ms after the click.
+* **Direction** (`xpan_dial_click()`): how the MPU's own copy moved since its
+  last message, not only how it compares with the camera's value. So it is
+  right while the copy has not been put back, and if the MPU ignored that.
+* **Wheel at the end of the range.** Not seen in a log: whether the MPU still
+  sends a value with the aperture wide open in Av, or the shutter at 30 s or
+  1/4000. If it does, the above applies. If only `06 26 01` comes, with no key
+  message (`05`, `06`, `09 06`, `09 0C`, `09 18`) and no key or touch event in
+  the next 40 ms, that is taken as a click towards that end.
 * **LEFT.** `09 0C 01` within 20 ms of `06 26 01` with no `09 06` in the last
   30 ms is LEFT: that press and its release (`05 00`, `05 0B`, `09 0C 00`) are
   dropped, so Canon never sees a half-press, and the HUD selection moves back.
