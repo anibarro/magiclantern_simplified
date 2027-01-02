@@ -7,6 +7,8 @@ static struct {
     uint8_t alo[3];
     int htp,contrast,saturation,tone;
 } previous_base;
+/* White balance, while a LUT sets its own (xpan-lut-wb.inc) */
+static struct { int saved,mode,kelvin,gm,ba; } previous_wb;
 static int aspect_saved;
 static uint32_t previous_aspect;
 /* The user's own Canon settings while XPan has its base applied, kept in ML's
@@ -15,10 +17,13 @@ static uint32_t previous_aspect;
  * XPan OFF could not bring the real ones back.
  * canon.a: bit 0 saved, 1 Neutral sliders saved, 2 aspect saved, 3 HTP,
  * 8-15 style, 16-17 colour space, 20-23 chromatic aberration, 24-29 aspect.
- * canon.b: ALO bytes. canon.c: Neutral contrast, saturation, tone + 16. */
+ * canon.b: ALO bytes. canon.c: Neutral contrast, saturation, tone + 16.
+ * canon.d: bit 0 white balance saved, 1-4 mode, 5-18 Kelvin, 19-23 shift
+ * green/magenta + 9, 24-28 shift amber/blue + 9. */
 static CONFIG_INT("xpan.canon.a",canon_kept_a,0);
 static CONFIG_INT("xpan.canon.b",canon_kept_b,0);
 static CONFIG_INT("xpan.canon.c",canon_kept_c,0);
+static CONFIG_INT("xpan.canon.d",canon_kept_d,0);
 static int workflow_slider(int v) { return COERCE(v,-15,15)+16; }
 static void workflow_keep_canon(void)
 {
@@ -35,12 +40,18 @@ static void workflow_keep_canon(void)
     }
     if (aspect_saved) a|=4|((previous_aspect&63)<<24);
     canon_kept_a=a; canon_kept_b=b; canon_kept_c=c;
+    canon_kept_d=!previous_wb.saved ? 0:1|((previous_wb.mode&15)<<1)|(COERCE(previous_wb.kelvin,2500,10000)<<5)|
+        ((COERCE(previous_wb.gm,-9,9)+9)<<19)|((COERCE(previous_wb.ba,-9,9)+9)<<24);
 }
 /* Once, before the first check of the Canon settings. Values that cannot
  * have been written by workflow_keep_canon are ignored. */
 static void workflow_recall_canon(void)
 {
     int a=canon_kept_a,b=canon_kept_b,c=canon_kept_c,style=(a>>8)&0xff,colour=(a>>16)&3;
+    int d=canon_kept_d,mode=(d>>1)&15,kelvin=(d>>5)&0x3fff,gm=((d>>19)&31)-9,ba=((d>>24)&31)-9;
+    if (d>0 && (d&1) && !previous_wb.saved && mode!=7 && mode<=9 && kelvin>=2500 && kelvin<=10000 && gm<=9 && ba<=9) {
+        previous_wb.mode=mode; previous_wb.kelvin=kelvin; previous_wb.gm=gm; previous_wb.ba=ba; previous_wb.saved=1;
+    }
     if (a<0) return;
     if ((a&1) && !previous_base.saved && style>=0x21 && (style<=0x23 || (style>=0x81 && style<=0x87)) && colour) {
         previous_base.style=style; previous_base.colour=colour; previous_base.htp=(a>>3)&1;

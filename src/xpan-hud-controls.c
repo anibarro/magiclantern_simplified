@@ -60,6 +60,7 @@ extern int expo_override_active();
 /* Provided by XPan (cropmarks.c / xpan-workflow.inc). */
 void xpan_photo_capture_format_set(int quality);
 void xpan_native_look_step_cube(int delta);
+int xpan_native_look_wb_held(void);
 
 /* Left-to-right order of the HUD (the mode box sits top-left of the values). */
 /* FOCUS is display-only: the EOS M ignores ML's PROP_AF_MODE requests (v20). */
@@ -190,6 +191,7 @@ int xpan_hud_controls_field_enabled(int field)
         case XPAN_HUD_APERTURE:                             /* no electronic aperture, or auto */
             return lens_info.lens_exists && (mode==SHOOTMODE_M || mode==SHOOTMODE_AV);
         case XPAN_HUD_SHUTTER: return mode==SHOOTMODE_M || mode==SHOOTMODE_TV;
+        case XPAN_HUD_WB: return !xpan_native_look_wb_held();   /* Use LUT WB */
         case XPAN_HUD_EV: return mode!=SHOOTMODE_M || !lens_info.raw_iso; /* M: Auto ISO only */
     }
     return 1;
@@ -517,7 +519,7 @@ static void settle_pending(int active)
     /* The increments Canon uses, from the values it has taken itself. */
     int m=shooting_mode,tv=m==SHOOTMODE_M || m==SHOOTMODE_TV ? lens_info.raw_shutter&7:0;
     if (tv==4) half_stops=1; else if (tv==3 || tv==5) half_stops=0;
-    if (lens_info.wb_mode==WB_KELVIN && lens_info.kelvin>=XPAN_KELVIN_LO) last_kelvin=lens_info.kelvin;
+    if (lens_info.wb_mode==WB_KELVIN && lens_info.kelvin>=XPAN_KELVIN_LO && !xpan_native_look_wb_held()) last_kelvin=lens_info.kelvin;
     int field=pending_field,target=pending_target,now=get_ms_clock();
     if (field<0) return;
     int current=field_current(field);

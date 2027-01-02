@@ -10,7 +10,10 @@ adding files to the card, use *Refresh Cube list*.
 
 Limits (src/xpan-native-cube.c and src/xpan-cube.c):
 
-* at most 16 files; the list is sorted by name
+* at most 64 files; the list is sorted by name. *LUTs in Live View* picks the
+  ones to step through in Live View
+* a line `# WB: 5500 K` before the numbers gives the white balance that
+  *Use LUT WB* sets
 * file name shorter than 48 characters, printable ASCII only
 * on FAT32 cards the camera lists only 8.3 names (`KODAK~1.CUB` for
   `KODAK.cube`), which XPan accepts; names of at most 6 characters before

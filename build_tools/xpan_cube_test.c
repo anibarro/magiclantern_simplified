@@ -22,7 +22,7 @@ static void compare(const char *name,const char *d,size_t n)
     for (unsigned c=0;c<4;c++) {
         int ok2=read_cube(&b,out,d,n,chunks[c]);
         if (ok!=ok2 || a.error!=b.error || a.line_number!=b.line_number || a.size!=b.size ||
-            a.components!=b.components || a.identity!=b.identity || memcmp(ref,out,sizeof(ref))) {
+            a.components!=b.components || a.identity!=b.identity || a.kelvin!=b.kelvin || memcmp(ref,out,sizeof(ref))) {
             if (bad++<10) printf("FAIL %s, chunk %u: result %d/%d error %u/%u line %u/%u\n",name,(unsigned)chunks[c],
                 ok,ok2,a.error,b.error,a.line_number,b.line_number);
         }
@@ -35,7 +35,10 @@ int main(int argc,char **argv)
         FILE *f=fopen(argv[i],"rb"); if (!f) { printf("FAIL: no %s\n",argv[i]); return 1; }
         fseek(f,0,SEEK_END); size_t n=ftell(f); rewind(f);
         char *d=malloc(n); if (fread(d,1,n,f)!=n) return 1; fclose(f);
-        compare(argv[i],d,n); free(d);
+        compare(argv[i],d,n);
+        struct xpan_cube_parser p; read_cube(&p,out,d,n,65536);
+        if (strstr(argv[i],"LUT_tools/film/") && p.kelvin!=5500) { bad++; printf("FAIL: %s has no white balance\n",argv[i]); }
+        free(d);
     }
     /* The scaling, against 64-bit division: random values and every rounding border */
     srand(1);
@@ -46,6 +49,18 @@ int main(int argc,char **argv)
     for (uint64_t v=0;v<65535;v++) for (int d=-2;d<=2;d++) {
         int64_t m=(int64_t)(((2*v+1)*1000000000u)/131070)+d;
         if (m>=0 && m<1000000000 && scale_billion((uint32_t)m)!=((uint64_t)m*65535+500000000u)/1000000000u) bad++;
+    }
+    /* White balance of a LUT: which comments give one, and where */
+    static const struct { const char *head,*tail; unsigned kelvin; } wb[]={
+        {"# WB: 5500 K\n","",5500},{"#WB 3200\n","",3200},{"  # wb = 5549k  \r\n","",5500},{"# WB: 2500 K\n","",2500},
+        {"# XPan\n# WB: 5500 K\n# WB of film\n","",5500},{"# WB: 5500 K tungsten\n","",0},{"# WB: 1000 K\n","",0},
+        {"# WB: 99999999999 K\n","",0},{"# WB:\n","",0},{"# WBC 5500\n","",0},{"# W\n#\n","",0},{"TITLE \"a\" # WB: 5500\n","",0},
+        {"","# WB: 5500 K\n",0},{"","",0}};
+    for (unsigned i=0;i<sizeof(wb)/sizeof(*wb);i++) for (int order=0;order<2;order++) {
+        char d[900]; size_t n=sprintf(d,"%s%s%s0 0 0\n%s",order ? "LUT_3D_SIZE 2\n":"",wb[i].head,order ? "":"LUT_3D_SIZE 2\n",wb[i].tail);
+        for (int r=1;r<8;r++) n+=sprintf(d+n,"0.5 0.5 0.5\n");
+        struct xpan_cube_parser p; compare("white balance",d,n);
+        if (!read_cube(&p,out,d,n,4096) || p.kelvin!=wb[i].kelvin) { bad++; printf("FAIL: \"%s\" gives %u K\n",wb[i].head,p.kelvin); }
     }
     /* Odd files: every kind of number, separator, comment, error, line end */
     static const char *const nums[]={"0","1","0.5","0.123456","0.123456789","0.1234567891","1.0","1.000000","1.000001",

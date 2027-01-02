@@ -79,7 +79,9 @@ static void set_shooting_mode(int m) { shooting_mode=m; }
 static void xpan_photo_capture_format_set(int q) { pic_quality=q; }
 static void xpan_native_look_step_cube(int s) { looks+=s; }
 static void xpan_photo_hud_refresh(void);
-int xpan_hud_controls_field_enabled(int f) { return f!=XPAN_HUD_FOCUS; }
+static int wb_held;
+int xpan_native_look_wb_held(void) { return wb_held; }
+int xpan_hud_controls_field_enabled(int f) { return f!=XPAN_HUD_FOCUS && !(f==XPAN_HUD_WB && wb_held); }
 static void mpu_send_value(int id, int value);
 #include "xpan_controls_cut.inc"
 static void xpan_photo_hud_refresh(void) { redraws++; shown=xpan_hud_controls_value(hud_field,field_current(hud_field)); }
@@ -185,6 +187,11 @@ int main(void)
     CHECK(lens_info.wb_mode!=WB_KELVIN); lens_info.wb_mode=WB_FLASH; wb_taps=1; run(900); CHECK(lens_info.wb_mode==WB_KELVIN);
     wb_taps=1; run(900); CHECK(lens_info.wb_mode==WB_AUTO);
     lens_info.wb_mode=WB_CUSTOM; wheel_clicks=1; run(900); CHECK(lens_info.wb_mode==WB_AUTO);
+    /* The LUT's white balance: the dial leaves it alone, and it does not become the last Kelvin value. */
+    lens_info.wb_mode=WB_KELVIN; lens_info.kelvin=4300; run(100);
+    wb_held=1; lens_info.kelvin=5500; wheel_clicks=1; run(300); CHECK(lens_info.kelvin==5500);
+    wb_held=0; lens_info.wb_mode=WB_FLASH; wheel_clicks=1; run(300); CHECK(lens_info.wb_mode==WB_KELVIN && lens_info.kelvin==4300);
+    lens_info.wb_mode=WB_AUTO; lens_info.kelvin=5200; run(100);
     /* The rest. */
     hud_field=XPAN_HUD_DRIVE; wheel_clicks=1; run(300); CHECK(drive_mode==DRIVE_CONTINUOUS);
     hud_field=XPAN_HUD_FORMAT; wheel_clicks=1; run(300); CHECK(pic_quality==PICQ_RAW_JPG_LARGE_FINE); wheel_clicks=1; run(300); CHECK(pic_quality==PICQ_LARGE_FINE);

@@ -1,5 +1,6 @@
 TITLE "Kodak Tri-X 400, D-76"
 # XPan, Tone base = Cineon log; curves: Kodak Alaris F-4017 (2016)
+# WB: 5500 K
 LUT_3D_SIZE 17
 DOMAIN_MIN 0 0 0
 DOMAIN_MAX 1 1 1

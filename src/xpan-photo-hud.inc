@@ -79,6 +79,7 @@ static void __attribute__((unused)) xpan_hud_dotted_line(int x, int y, int width
 /* Disabled (no effect in this setup): drawn in grey and not selectable. */
 #define XPAN_HUD_ENABLED(field) xpan_hud_controls_field_enabled(field)
 int xpan_native_look_loading(void);
+int xpan_native_look_wb_held(void);
 const char *xpan_native_look_blocked(void);
 #else
 #define XPAN_HUD_SELECTED(field) 0
@@ -818,6 +819,7 @@ static void xpan_photo_render_hud(info_elem_t *config)
         XPAN_HUD_SIG(XPAN_HUD_VALUE(XPAN_HUD_METER,metering_mode));
         XPAN_HUD_SIG(XPAN_HUD_VALUE(XPAN_HUD_FORMAT,pic_quality)); XPAN_HUD_SIG(xpan_pic_quality_valid);
 #ifdef CONFIG_XPAN
+        XPAN_HUD_SIG(xpan_native_look_wb_held());
         XPAN_HUD_SIG(xpan_hud_controls_field()); XPAN_HUD_SIG(xpan_native_look_loading());
         XPAN_HUD_SIG((uintptr_t)xpan_native_look_blocked());
         XPAN_HUD_SIG(xpan_photo_debug_enabled());
@@ -924,11 +926,18 @@ static void xpan_photo_render_hud(info_elem_t *config)
     /* Equal-width bounded cells keep25600ISO,1/4000 and10000K readable. */
     const char *labels[]={"ISO","APERTURE","SHUTTER","WB",lv_dispsize==1 ? "FOCUS":"ZOOM"};
     /* Cell i is HUD field i (ISO, APERTURE, SHUTTER, WB, FOCUS). */
+#ifdef CONFIG_XPAN
+    int lut_wb=xpan_native_look_wb_held();
+    if (lut_wb) labels[XPAN_HUD_WB]="LUT WB";
+#else
+    const int lut_wb=0;
+#endif
     for (int i=0;i<(int)COUNT(labels);i++) {
         int x=10+i*144;
         int enabled=XPAN_HUD_ENABLED(i);
         xpan_hud_text(x,y+68,125,20,FONT_MONO_20,enabled ? theme:COLOR_GRAY(45),labels[i]);
-        enabled|=i==XPAN_HUD_FOCUS;      /* not adjustable, but good to know */
+        /* not adjustable, but good to know */
+        enabled|=i==XPAN_HUD_FOCUS || (i==XPAN_HUD_WB && lut_wb);
         xpan_hud_cell_text(i,text,sizeof(text));
         int value_width=xpan_hud_text(x,y+90,125,44,FONT_LARGE,enabled ? COLOR_WHITE:COLOR_GRAY(45),text);
         if (XPAN_HUD_SELECTED(i)) xpan_hud_select_line(x,y+130,value_width,theme);

@@ -8,7 +8,7 @@ T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 C="gcc -std=gnu99 -O1 -g -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare -Wno-format-extra-args"
 # Values used by the tests below
-{ grep -hE '^#define (SHOOTMODE_(P|TV|AV|M)|WB_[A-Z]+|PICQ_RAW_JPG_LARGE_FINE|DRIVE_SINGLE|DRIVE_SELFTIMER_(REMOTE|CONTINUOUS)) ' src/property.h
+{ grep -hE '^#define (SHOOTMODE_(P|TV|AV|M|BULB)|WB_[A-Z]+|PICQ_RAW_JPG_LARGE_FINE|DRIVE_SINGLE|DRIVE_SELFTIMER_(REMOTE|CONTINUOUS)) ' src/property.h
   echo '#define DRIVE_SELFTIMER_2SEC 0x11'; echo '#define DRIVE_CONTINUOUS 1'; } > "$T/xpan_sim_defs.inc"
 # Halation pixel code (src/xpan-halation.inc)
 halation() {
@@ -30,7 +30,7 @@ pixels_arm() {
 }
 # Setting steps, AF box, kept Canon settings
 ui() {
-  $C -Werror -o "$T/ui" build_tools/xpan_ui_test.c
+  $C -Werror -I"$T" -o "$T/ui" build_tools/xpan_ui_test.c
   "$T/ui"
 }
 # LUT file reader: the fast path against the general one

@@ -19,7 +19,12 @@ datasheets, not graded by eye. Not compared with real film yet.
 | `TRIX` | Kodak Tri-X 400, D-76 | print | Kodak Alaris F-4017 |
 
 Copy them to `ML/XPAN/LUTS/`. Names have at most 6 characters so that FAT32
-cards show them in full. The camera lists at most 16 LUTs.
+cards show them in full.
+
+Turn **Use LUT WB** ON (*XPan > Custom LUT*): each file has the line
+`# WB: 5500 K`, the daylight all eleven films are made for, and XPan sets the
+camera to it. Warm or cold light then looks as on the film. With your own
+white balance, the camera corrects that light before the film sees it.
 
 ![Colour chart](chart.png)
 
@@ -69,8 +74,7 @@ cards show them in full. The camera lists at most 16 LUTs.
 * Tri-X is printed on the same paper curve, stretched to the range of grade 2
   black and white paper.
 * A lab's own colour correction, scanner or paper gives other results from the
-  same roll. Films are made for daylight; set the camera's white balance to it
-  for their reaction to other light.
+  same roll.
 
 ## Rebuilding
 

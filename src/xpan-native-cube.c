@@ -8,11 +8,8 @@
 #include "picstyle.h"
 #include "config.h"
 
-#define MAX_CUBES 16
-#define CUBE_NAME_BYTES 48
 #define MAX_CUBE_FILE_BYTES (4u*1024u*1024u)
-static char cube_names[MAX_CUBES][CUBE_NAME_BYTES];
-static unsigned cube_count,cube_index;
+#include "xpan-lut-list.inc"
 static enum xpan_cube_list_state list_state=XPAN_CUBE_LIST_UNSCANNED;
 /* Persist name identity, so directory ordering changes do not select a different look. */
 static CONFIG_INT("xpan.cube.name",cube_saved_name,0);
@@ -24,7 +21,7 @@ static unsigned cube_name_hash(const char *s)
 }
 static uint16_t *cube_rgb;
 static struct xpan_lut cube;
-static int cube_valid,cube_identity;
+static int cube_valid,cube_identity,cube_kelvin;
 static unsigned cube_revision;
 static struct card_info *cached_card;
 static char cached_name[CUBE_NAME_BYTES];
@@ -74,12 +71,18 @@ const char *xpan_native_cube_filename(void)
 }
 /* Name the queued wheel/menu steps will select, from the RAM catalogue only:
  * the HUD shows it before the worker has picked the request up. */
-const char *xpan_native_cube_filename_after(int delta)
+const char *xpan_native_cube_filename_after(int delta,int live_delta)
 {
     if (list_state!=XPAN_CUBE_LIST_READY || !cube_count) return xpan_native_cube_filename();
-    int n=(int)cube_count;
-    return cube_names[(((int)cube_index+delta%n)%n+n)%n];
+    return cube_names[cube_step(cube_step(cube_index,delta,0),live_delta,1)];
 }
+/* The Live View choice (menu): one int per file, 1 = picked. */
+int *xpan_native_cube_live(void) { return cube_live; }
+unsigned xpan_native_cube_live_picked(void) { return cube_live_picked(); }
+unsigned xpan_native_cube_live_reach(void) { return cube_count ? cube_live_reach():0; }
+const char *xpan_native_cube_name(unsigned i) { return i<cube_count ? cube_names[i]:""; }
+/* White balance the loaded Cube is made for (Kelvin), 0: not defined. */
+int xpan_native_cube_kelvin(void) { return cube_valid ? cube_kelvin:0; }
 /* Name of the Cube whose table is loaded (empty when none). */
 const char *xpan_native_cube_loaded_name(void) { return cube_valid ? cached_name:""; }
 unsigned xpan_native_cube_file_count(void) { return cube_count; }
@@ -137,7 +140,47 @@ static uint32_t cube_resolve(char *path, unsigned size, const char *dir, const c
     return found;
 }
 
-int xpan_native_cube_select(struct card_info *card,int delta,int refresh)
+/* ML/SETTINGS/XPANLUTS.TXT, on the card because it is about its files. No
+ * file: nothing picked. An 8.3 name, FAT32 cards open no other. */
+static void cube_live_path(char *path,unsigned size,struct card_info *card)
+{
+    snprintf(path,size,"%s:/ML/SETTINGS/XPANLUTS.TXT",card->drive_letter);
+}
+static void cube_live_load(struct card_info *card)
+{
+    char path[FIO_MAX_PATH_LENGTH];
+    int bytes=0;
+    cube_live_path(path,sizeof(path),card);
+    char *text=(char *)read_entire_file(path,&bytes);
+    cube_live_parse(text ? text:"",text ? bytes:0);
+    if (text) fio_free(text);
+}
+void xpan_native_cube_live_save(struct card_info *card)
+{
+    /* While the folder can't be read there is no list: keep the file. */
+    if (!card || list_state!=XPAN_CUBE_LIST_READY) return;
+    char path[FIO_MAX_PATH_LENGTH];
+    cube_live_path(path,sizeof(path),card);
+    unsigned size=MAX_CUBES*CUBE_NAME_BYTES,ok=0;
+    if (!cube_live_picked()) {
+        uint32_t bytes=0;
+        if (!FIO_GetFileSize(path,&bytes)) FIO_RemoveFile(path);
+        return;
+    }
+    char *text=fio_malloc(size);
+    FILE *file=text ? FIO_CreateFile(path):NULL;
+    if (file) {
+        unsigned bytes=cube_live_text(text,size);
+        ok=FIO_WriteFile(file,text,bytes)==(int)bytes;
+        FIO_CloseFile(file);
+    }
+    if (text) fio_free(text);
+    if (!ok) snprintf(cube_status,sizeof(cube_status),"Live View LUTs not saved");
+}
+
+/* delta: through all files (menu); live_delta: through those Live View
+ * offers. Both at once only if the two were used within one worker pass. */
+int xpan_native_cube_select(struct card_info *card,int delta,int live_delta,int refresh)
 {
     if (!card) {
         list_state=XPAN_CUBE_LIST_UNAVAILABLE;
@@ -184,6 +227,7 @@ int xpan_native_cube_select(struct card_info *card,int delta,int refresh)
                 memcpy(cube_names[i],cube_names[j],sizeof(temp));
                 memcpy(cube_names[j],temp,sizeof(temp));
             }
+        cube_live_load(card);
         for (unsigned i=0; i<cube_count; i++) {
             char shown[CUBE_NAME_BYTES];
             snprintf(shown,sizeof(shown),"%s",cube_names[i]);
@@ -191,12 +235,10 @@ int xpan_native_cube_select(struct card_info *card,int delta,int refresh)
             if ((cube_saved_name && cube_name_hash(cube_names[i])==(unsigned)cube_saved_name) ||
                 (!cube_saved_name && !strcasecmp(previous,shown))) cube_index=i;
         }
-    } else if (delta) {
-        cube_index=(cube_index+cube_count+(delta>0 ? 1:-1))%cube_count;
-    }
+    } else cube_index=cube_step(cube_step(cube_index,delta,0),live_delta,1);
     list_state=cube_count ? XPAN_CUBE_LIST_READY:XPAN_CUBE_LIST_EMPTY;
     if (cube_count) cube_saved_name=cube_name_hash(cube_names[cube_index]);
-    snprintf(cube_status,sizeof(cube_status),cube_count ? "Cube: %s":"No .cube files (max16)",
+    snprintf(cube_status,sizeof(cube_status),cube_count ? "Cube: %s":"No .cube files in ML/XPAN/LUTS",
         cube_count ? cube_names[cube_index]:"");
     return cube_count!=0;
 }
@@ -233,7 +275,7 @@ static const char *cube_read(FILE *file,uint32_t bytes,struct xpan_cube_parser *
 
 int xpan_native_cube_load(struct card_info *card,volatile int *cancel)
 {
-    if (!cube_count && !xpan_native_cube_select(card,0,1)) return 0;
+    if (!cube_count && !xpan_native_cube_select(card,0,0,1)) return 0;
     const char *name=cube_names[cube_index];
     if (cube_valid && cached_card==card && !strcmp(cached_name,name)) { cube_reused=1; return 1; }
     cube_valid=cube_reused=cube_identity=0;
@@ -262,7 +304,7 @@ int xpan_native_cube_load(struct card_info *card,volatile int *cancel)
     if (!xpan_lut_init(&cube,cube_rgb,parser.size,parser.components)) {
         snprintf(cube_status,sizeof(cube_status),"Invalid Cube buffer"); return 0;
     }
-    cube_identity=parser.identity; cube_valid=1; cached_card=card;
+    cube_identity=parser.identity; cube_kelvin=parser.kelvin; cube_valid=1; cached_card=card;
     /* Identifies loaded RGB contents even when the same buffer/name is reused. */
     if (!++cube_revision) cube_revision=1;
     snprintf(cached_name,sizeof(cached_name),"%s",name);

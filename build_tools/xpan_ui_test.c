@@ -2,6 +2,8 @@
  *   src/xpan-hud-values.inc   what clicks and key presses do to each setting
  *   src/xpan-af-box.inc       finding, moving and erasing Canon's AF box
  *   src/xpan-canon-keep.inc   the saved copy of the user's Canon settings
+ *   src/xpan-lut-list.inc     the LUT list and the choice for Live View
+ *   src/xpan-lut-wb.inc       the LUT's white balance, and the user's after it
  * and a simulated 65:24 screen for the box. No camera is needed. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +17,21 @@
 #include "../src/xpan-hud-values.inc"
 #include "../src/xpan-af-box.inc"
 #include "../src/xpan-canon-keep.inc"
+#define XPAN_MAX_CUBES 64
+#include "../src/xpan-lut-list.inc"
+/* The camera for xpan-lut-wb.inc: takes a request when the clock moves on */
+#include "xpan_sim_defs.inc"
+enum { PROP_WB_MODE_LV,PROP_WB_MODE_PH };
+static struct { unsigned wb_mode,kelvin,raw_picstyle; int8_t wbs_gm,wbs_ba; } lens_info,asked;
+static int shooting_mode=SHOOTMODE_M,movie,clock_ms=1000,refuse_custom,asks;
+static int is_movie_mode(void) { return movie; }
+static int get_ms_clock(void) { return clock_ms; }
+static void prop_request_change(int p,const int *v,int n) { (void)n; if (p==PROP_WB_MODE_LV) { asks++; if (!refuse_custom || *v!=WB_CUSTOM) asked.wb_mode=*v; } }
+static void lens_set_kelvin_value_only(int k) { asked.kelvin=k; }
+static void lens_set_kelvin(int k) { asks++; asked.wb_mode=WB_KELVIN; asked.kelvin=k; }
+static void lens_set_wbs_gm(int v) { asked.wbs_gm=v; }
+static void lens_set_wbs_ba(int v) { asked.wbs_ba=v; }
+#include "../src/xpan-lut-wb.inc"
 
 static int failed;
 #define CHECK(c) do { if (!(c)) { failed++; printf("FAILED line %d: %s\n",__LINE__,#c); } } while (0)
@@ -91,6 +108,66 @@ static void test_keep(void)
     canon_kept_a=-1; workflow_recall_canon(); CHECK(!previous_base.saved && !aspect_saved);
 }
 
+static void wb_camera(int mode,int kelvin,int gm,int ba)
+{
+    lens_info.wb_mode=mode; lens_info.kelvin=kelvin; lens_info.wbs_gm=gm; lens_info.wbs_ba=ba; lens_info.raw_picstyle=0x84; asked=lens_info;
+}
+static int wb_is(unsigned mode,unsigned kelvin,int gm,int ba)
+{
+    return lens_info.wb_mode==mode && lens_info.kelvin==kelvin && lens_info.wbs_gm==gm && lens_info.wbs_ba==ba;
+}
+static void wb_worker(int kelvin,int passes)
+{
+    while (passes--) { workflow_white_balance(kelvin); clock_ms+=100; lens_info=asked; }
+}
+static void test_white_balance(void)
+{
+    static const int modes[]={WB_AUTO,WB_SUNNY,WB_SHADE,WB_TUNGSTEN,WB_CUSTOM,WB_KELVIN};
+    for (unsigned i=0;i<sizeof(modes)/sizeof(*modes);i++) {
+        wb_camera(modes[i],4300,-9,3); wb_worker(0,3); CHECK(wb_is(modes[i],4300,-9,3) && !canon_kept_d);
+        asks=0; wb_worker(5500,20); CHECK(wb_is(WB_KELVIN,5500,0,0) && asks==1 && xpan_native_look_wb_held());
+        /* changed in Canon's menu: set again */
+        asked.wb_mode=WB_SUNNY; lens_info=asked; wb_worker(5500,8); CHECK(wb_is(WB_KELVIN,5500,0,0));
+        wb_worker(3200,8); CHECK(wb_is(WB_KELVIN,3200,0,0));
+        /* switched off and on again in between: the user's setting is not forgotten */
+        CHECK(canon_kept_d>0); memset(&previous_wb,0,sizeof(previous_wb)); lut_wb=0; workflow_recall_canon();
+        wb_worker(3200,3);
+        /* A+ shows its own Auto: neither saved nor put right */
+        shooting_mode=SHOOTMODE_M+20; unsigned was=lens_info.wb_mode; lens_info.wb_mode=asked.wb_mode=WB_AUTO; wb_worker(0,9);
+        CHECK(previous_wb.saved && lens_info.wb_mode==WB_AUTO); shooting_mode=SHOOTMODE_M; lens_info.wb_mode=asked.wb_mode=was;
+        asks=0; wb_worker(0,9); CHECK(wb_is(modes[i],4300,-9,3) && asks==1 && !canon_kept_d && !xpan_native_look_wb_held());
+        /* from then on it is the user's again */
+        asked.wb_mode=WB_CLOUDY; lens_info=asked; wb_worker(0,9); CHECK(lens_info.wb_mode==WB_CLOUDY);
+    }
+    /* Canon refuses the old setting: given up, the user can choose again */
+    wb_camera(WB_CUSTOM,5200,0,0); wb_worker(5500,5); refuse_custom=1; wb_worker(0,60); CHECK(!previous_wb.saved && !canon_kept_d);
+    refuse_custom=0;
+    /* a damaged config file is ignored */
+    canon_kept_d=1|(7<<1)|(5200<<5)|(9<<19)|(9<<24); workflow_recall_canon(); CHECK(!previous_wb.saved);
+    canon_kept_d=1|(0<<1)|(900<<5); workflow_recall_canon(); CHECK(!previous_wb.saved);
+    canon_kept_d=-1; workflow_recall_canon(); CHECK(!previous_wb.saved); canon_kept_d=0;
+}
+static void test_lut_list(void)
+{
+    CHECK(cube_step(0,3,1)==0 && !cube_live_reach());
+    cube_count=7; for (int i=0;i<7;i++) sprintf(cube_names[i],"L%d~1.CUB",i);
+    /* nothing picked: all of them, round both ends */
+    CHECK(cube_step(6,1,1)==0 && cube_step(0,-1,1)==6 && cube_step(2,-10,0)==6 && cube_live_reach()==7);
+    cube_live[1]=cube_live[4]=1;
+    CHECK(cube_step(1,1,1)==4 && cube_step(4,1,1)==1 && cube_step(1,-1,1)==4 && cube_step(1,1,0)==2);
+    CHECK(cube_step(2,1,1)==4 && cube_step(2,-1,1)==1 && cube_step(5,1,1)==1 && cube_step(1,2,1)==1 && cube_step(0,64,1)==4);
+    cube_index=1; CHECK(cube_live_reach()==2); cube_index=0; CHECK(cube_live_reach()==3);
+    /* saved and read back; other files on the card, other line ends, a file that is gone */
+    char text[256]; unsigned n=cube_live_text(text,sizeof(text)); CHECK(n==18 && !memcmp(text,"L1~1.CUB\nL4~1.CUB\n",18));
+    strcpy(cube_names[1],"NEW.cube"); cube_live_parse(text,n); CHECK(cube_live_picked()==1 && cube_live[4]);
+    cube_live_parse("gone.cube\r\nNEW.cube\r\n\r\nL4",25); CHECK(cube_live_picked()==1 && cube_live[1]);
+    cube_index=1; CHECK(cube_live_reach()==1 && cube_step(1,1,1)==1);
+    cube_live_parse("",0); CHECK(!cube_live_picked() && cube_live_reach()==7);
+    /* a full list fits the buffer */
+    static char full[MAX_CUBES*CUBE_NAME_BYTES]; cube_count=MAX_CUBES;
+    for (int i=0;i<MAX_CUBES;i++) { memset(cube_names[i],'a'+i%26,47); cube_names[i][47]=0; cube_live[i]=1; }
+    CHECK(cube_live_text(full,sizeof(full))==sizeof(full));
+}
 #define PITCH 960
 static uint8_t canon[480*PITCH],screen[480*PITCH],before[480*PITCH];
 static void rect(uint8_t *b, int x, int y, int w, int h, int c)
@@ -184,7 +261,7 @@ static void test_box(void)
 
 int main(void)
 {
-    test_values(); test_keep(); test_box();
+    test_values(); test_keep(); test_white_balance(); test_lut_list(); test_box();
     printf(failed ? "XPan controls and AF box: %d FAILED\n":"XPan controls and AF box: all checks passed\n",failed);
     return failed!=0;
 }

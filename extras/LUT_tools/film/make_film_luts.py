@@ -44,6 +44,8 @@ if __name__ == '__main__':
     out = sys.argv[1] if len(sys.argv) > 1 else '.'; os.makedirs(out, exist_ok=True)
     for n, (x, look) in build()[1].items():
         v = cube(look); t, f = NAMES[n][:2]
-        open('%s/%s.cube' % (out, n), 'w').write('\n'.join(['TITLE "%s"' % t, '# XPan, Tone base = Cineon log; curves: %s' % C[f]['source'],
+        # WB: XPan sets the camera to it (Use LUT WB).  All are daylight films, and
+        # the exposures are calculated for D55.
+        open('%s/%s.cube' % (out, n), 'w').write('\n'.join(['TITLE "%s"' % t, '# XPan, Tone base = Cineon log; curves: %s' % C[f]['source'], '# WB: 5500 K',
             'LUT_3D_SIZE 17', 'DOMAIN_MIN 0 0 0', 'DOMAIN_MAX 1 1 1']+['%.5f %.5f %.5f' % tuple(r) for r in v])+'\n')
         print(n, t)

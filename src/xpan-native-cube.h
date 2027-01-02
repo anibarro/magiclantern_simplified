@@ -15,12 +15,19 @@ enum xpan_cube_list_state {
     XPAN_CUBE_LIST_UNSCANNED, XPAN_CUBE_LIST_SCANNING,
     XPAN_CUBE_LIST_READY, XPAN_CUBE_LIST_EMPTY, XPAN_CUBE_LIST_UNAVAILABLE
 };
-int xpan_native_cube_select(struct card_info *card,int delta,int refresh);
+int xpan_native_cube_select(struct card_info *card,int delta,int live_delta,int refresh);
+/* Files picked for the Live View steps (none picked: all of them). */
+#define XPAN_MAX_CUBES 64
+int *xpan_native_cube_live(void);
+unsigned xpan_native_cube_live_picked(void);
+unsigned xpan_native_cube_live_reach(void);
+void xpan_native_cube_live_save(struct card_info *card);
+const char *xpan_native_cube_name(unsigned i);
 unsigned xpan_native_cube_file_count(void);
 enum xpan_cube_list_state xpan_native_cube_list_state(void);
 void xpan_native_cube_invalidate(void);
 const char *xpan_native_cube_filename(void);
-const char *xpan_native_cube_filename_after(int delta);
+const char *xpan_native_cube_filename_after(int delta,int live_delta);
 /* Display form of a Cube file name: no .cube/.CUB, no FAT32 "~1" suffix. */
 void xpan_cube_display_name(char *name);
 const char *xpan_native_cube_loaded_name(void);
@@ -28,6 +35,7 @@ const char *xpan_native_cube_status(void);
 int xpan_native_cube_load(struct card_info *card,volatile int *cancel);
 const struct xpan_lut *xpan_native_cube_table(void);
 int xpan_native_cube_identity(void);
+int xpan_native_cube_kelvin(void);
 unsigned xpan_native_cube_revision(void);
 int xpan_native_cube_save(struct card_info *card,unsigned number,
     const struct xpan_native_cube_stats *stats,unsigned strength,

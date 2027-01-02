@@ -11,6 +11,7 @@ struct xpan_cube_parser {
     uint16_t *rgb;
     unsigned capacity,size,components,line_number,line_used,error,headers;
     unsigned identity,discard_comment;
+    unsigned kelvin;       /* from a "# WB: 5500 K" line before the data, 0: none */
     char line[192];
 };
 void xpan_cube_init(struct xpan_cube_parser *p, uint16_t *rgb, unsigned capacity);

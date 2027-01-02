@@ -36,6 +36,7 @@
 /* Session settings are saved by the normal ML configuration mechanism. */
 static CONFIG_INT("xpan.look",selected_look,0);
 static CONFIG_INT("xpan.cube.strength",cube_strength,100);
+static CONFIG_INT("xpan.lut.wb",use_lut_wb,0);
 static CONFIG_INT("xpan.lut.lcd",live_preview_enabled,1);
 /* Custom .cube only: lower Canon's JPEG_OBWB gains by 0/1/2 stops so RAW
  * highlights are not clipped inside Canon's render (Test68), and compose the

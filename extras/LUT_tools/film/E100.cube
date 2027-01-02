@@ -1,5 +1,6 @@
 TITLE "Kodak Ektachrome E100"
 # XPan, Tone base = Cineon log; curves: Kodak Alaris E-4000 (8-18)
+# WB: 5500 K
 LUT_3D_SIZE 17
 DOMAIN_MIN 0 0 0
 DOMAIN_MAX 1 1 1

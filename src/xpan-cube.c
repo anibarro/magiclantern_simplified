@@ -91,6 +91,25 @@ static void store(struct xpan_cube_parser *p,const uint16_t rgb[3])
     for (unsigned c=0; c<3; c++) p->rgb[p->components++]=rgb[c];
 }
 
+/* The white balance a LUT is made for: a comment line "# WB: 5500 K" before
+ * the data, which every other program ignores. ':' and 'K' may be missing.
+ * Canon's range and 100 K steps; any other comment means nothing. */
+static void comment(struct xpan_cube_parser *p)
+{
+    const char *s=p->line;
+    p->line[p->line_used]=0;
+    if (p->components) return;
+    while (space(*s)) s++;
+    if (lower(s[0])!='w' || lower(s[1])!='b') return;
+    s+=2;
+    while (space(*s) || *s==':' || *s=='=') s++;
+    unsigned kelvin=0;
+    while (*s>='0' && *s<='9' && kelvin<100000) kelvin=kelvin*10+(*s++-'0');
+    while (space(*s)) s++;
+    if (lower(*s)=='k') s++;
+    while (space(*s)) s++;
+    if (!*s && kelvin>=2500 && kelvin<=10000) p->kelvin=(kelvin+50)/100*100;
+}
 static int line(struct xpan_cube_parser *p)
 {
     p->line_number++;
@@ -200,14 +219,16 @@ int xpan_cube_feed(struct xpan_cube_parser *p,const char *data,size_t bytes)
         if (!c) return fail(p,5);
         if (c=='\n') {
             if (!p->discard_comment && !line(p)) return 0;
-            if (p->discard_comment) p->line_number++;
+            if (p->discard_comment) { p->line_number++; comment(p); }
             p->line_used=p->discard_comment=0;
-        } else if (!p->discard_comment) {
-            /* A full-line comment may be arbitrarily long without occupying
-             * line storage; data/header lines remain strictly bounded. */
+        } else if (p->discard_comment) {
+            /* A full-line comment may be arbitrarily long: only its start is
+             * stored. Data/header lines remain strictly bounded. */
+            if (p->line_used<sizeof(p->line)-1) p->line[p->line_used++]=c;
+        } else {
             if (c=='#') {
                 unsigned k=0; while (k<p->line_used && space(p->line[k])) k++;
-                if (k==p->line_used) { p->discard_comment=1; continue; }
+                if (k==p->line_used) { p->discard_comment=1; p->line_used=0; continue; }
             }
             if (p->line_used>=sizeof(p->line)-1) return fail(p,1);
             p->line[p->line_used++]=c;
