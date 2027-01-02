@@ -83,6 +83,14 @@ static int xpan_dial_sign(int v, int cur, int target)
     if (target<cur) return v<cur ? -1:1;
     return v>cur ? 1:v<cur ? -1:0;
 }
+/* Direction of a click that moved nothing: the MPU's copy is at the end of
+ * its range and the click went further that way. 0 = not at an end. */
+static int xpan_dial_blocked_sign(int cur, int target, int lo, int hi)
+{
+    if (!cur || lo>=hi) return 0;
+    if (cur<=lo || target<=lo) return -1;
+    return cur>=hi || target>=hi ? 1:0;
+}
 /* The f-number Canon prints (x10); 0 = not a Canon step. */
 static int xpan_nominal_aperture(int raw)
 {

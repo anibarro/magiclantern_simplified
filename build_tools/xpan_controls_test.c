@@ -1,10 +1,13 @@
 /* The XPan HUD controls against a simulated Canon (run by
  * xpan_host_tests.sh): it applies a requested setting after a delay, refuses
  * values its custom functions do not have, and can be busy with a photo.
+ * The wheel is tested from the messages of a simulated button controller
+ * (MPU) that stops at the ends of the shutter and aperture ranges.
  * xpan_controls_cut.inc is cut out of src/xpan-hud-controls.c. */
 #include <stdio.h>
 #include <stdint.h>
 #include "xpan_sim_defs.inc"
+#include "xpan-mode.h"
 #include "xpan-hud-controls.h"
 #define MIN(a,b) ((a)<(b) ? (a):(b))
 #define MAX(a,b) ((a)>(b) ? (a):(b))
@@ -14,6 +17,7 @@
 #define MAX_ISO 128
 #define FASTEST_SHUTTER_SPEED_RAW 152
 #define PICQ_LARGE_FINE 0x3010000
+#define MPU_BARE_MS 40
 #include "xpan-hud-values.inc"
 static int failed;
 #define CHECK(c) do { if (!(c)) { failed++; printf("FAILED line %d: %s\n",__LINE__,#c); } } while (0)
@@ -28,7 +32,18 @@ static int drive_mode,metering_mode=3,shooting_mode=SHOOTMODE_M,pic_quality=PICQ
 static int icu_uilock,sensor_cleaning,ml_shutdown_requested,dbg_used,hud_field;
 static volatile int wheel_clicks,value_request,wb_taps;
 static int expo_override_active(void) { return 0; }
-static void dial_resync(void) {}
+static volatile int select_request,hud_owns_lv=1,mpu_btn38_ms,mpu_sw1_ms,mpu_dial_armed,mpu_dial_drop_ms;
+static volatile int mpu_click_bare,mpu_blocked,left_swallow,left_swallow_ms,dial_resync_id,dial_resync_value;
+static int mpu_tv,mpu_av;                        /* the MPU's copies */
+static void dial_resync(void)
+{
+    if (dial_resync_id==5) mpu_tv=dial_resync_value;
+    if (dial_resync_id==6) mpu_av=dial_resync_value;
+    dial_resync_id=0;
+}
+static void request_add(volatile int *c, int n) { *c+=n; }
+static unsigned wheel_target;
+unsigned xpan_photo_wheel_targets(void) { return wheel_target; }
 static int shown,redraws,looks,requests,waited;
 enum { PROP_ISO=1,PROP_SHUTTER,PROP_APERTURE,PROP_AE,PROP_WB_MODE_LV,PROP_WB_MODE_PH,PROP_DRIVE,PROP_METERING_MODE };
 
@@ -45,8 +60,8 @@ static void apply_property(int p, int v)
 {
     if (!takes(p,v)) return;
     if (p==PROP_ISO) lens_info.raw_iso=v;
-    if (p==PROP_SHUTTER) lens_info.raw_shutter=v;
-    if (p==PROP_APERTURE) lens_info.raw_aperture=v;
+    if (p==PROP_SHUTTER) lens_info.raw_shutter=mpu_tv=v;   /* Canon tells the MPU */
+    if (p==PROP_APERTURE) lens_info.raw_aperture=mpu_av=v;
     if (p==PROP_AE) lens_info.ae=v;
     if (p==PROP_WB_MODE_LV) lens_info.wb_mode=v;
     if (p==PROP_DRIVE) drive_mode=v;
@@ -72,7 +87,19 @@ int xpan_hud_controls_field_enabled(int f) { return f!=XPAN_HUD_FOCUS; }
 #include "xpan_controls_cut.inc"
 static void xpan_photo_hud_refresh(void) { redraws++; shown=xpan_hud_controls_value(hud_field,field_current(hud_field)); }
 
-static void run(int ms) { for (int t=0;t<ms;t+=10) { canon(10); settle_pending(1); handle_values(1); xpan_photo_hud_refresh(); } }
+static int mpu_input(uint8_t *buf, int len, int now);
+static void message(int cls, int id, int v) { uint8_t b[5]={5,cls,id,v,0}; mpu_input(b,5,now_ms); }
+/* One click of the wheel, as the MPU reports it. 'echo': at the end of the
+ * range it repeats the value, instead of sending none (not known which). */
+static void wheel(int sign, int echo)
+{
+    int av=shooting_mode==SHOOTMODE_AV || wheel_target==XPAN_WHEEL_APERTURE;
+    int *v=av ? &mpu_av:&mpu_tv, was=*v;
+    *v=av ? COERCE(was+3*sign,lens_info.raw_aperture_min,lens_info.raw_aperture_max) : COERCE(was+3*sign,16,152);
+    message(0x06,0x26,1);
+    if (*v!=was || echo) message(0x01,av ? 6:5,*v);
+}
+static void run(int ms) { for (int t=0;t<ms;t+=10) { canon(10); settle_pending(1); take_blocked_clicks(1); handle_values(1); xpan_photo_hud_refresh(); } }
 
 int main(void)
 {
@@ -118,6 +145,34 @@ int main(void)
     hud_field=XPAN_HUD_MODE; wheel_clicks=1; run(300); CHECK(shooting_mode==SHOOTMODE_TV);
     hud_field=XPAN_HUD_LUT; wheel_clicks=3; run(20); CHECK(looks==3);
     hud_field=XPAN_HUD_ISO; wheel_clicks=-24; run(900); CHECK(lens_info.raw_iso==0); wheel_clicks=24; run(900); CHECK(lens_info.raw_iso==128);
+    /* The wheel: every field in both directions, also with the shutter or
+     * aperture the MPU moves at the end of its range. */
+    wb_taps=0; lens_info.raw_aperture_min=37; lens_info.raw_aperture_max=72;
+    for (int c=0;c<3*3*2;c++) {
+        static const int av[]={37,56,72},tv[]={16,112,152};
+        shooting_mode=c/6==0 ? SHOOTMODE_AV:SHOOTMODE_M; wheel_target=c/6==2 ? XPAN_WHEEL_APERTURE : c/6==1 ? XPAN_WHEEL_SHUTTER:0;
+        lens_info.raw_aperture=mpu_av=av[c/2%3]; lens_info.raw_shutter=mpu_tv=tv[c/2%3];
+        int a=lens_info.raw_aperture,s=lens_info.raw_shutter;
+        hud_field=XPAN_HUD_ISO; lens_info.raw_iso=96;
+        wheel(-1,c&1); run(300); CHECK(lens_info.raw_iso==88); wheel(1,c&1); run(300); CHECK(lens_info.raw_iso==96);
+        for (int i=0;i<4;i++) { wheel(-1,c&1); run(30); } run(400); CHECK(lens_info.raw_iso==0);
+        for (int i=0;i<4;i++) { wheel(1,c&1); run(30); } run(400); CHECK(lens_info.raw_iso==96);
+        hud_field=XPAN_HUD_WB; lens_info.wb_mode=WB_SUNNY; wheel(-1,c&1); run(300); CHECK(lens_info.wb_mode==WB_AUTO);
+        wheel(1,c&1); run(300); CHECK(lens_info.wb_mode==WB_SUNNY);
+        hud_field=XPAN_HUD_LUT; looks=0; wheel(-1,c&1); run(300); CHECK(looks==-1); wheel(1,c&1); run(300); CHECK(looks==0);
+        CHECK(lens_info.raw_aperture==a && lens_info.raw_shutter==s);
+        /* Other controls say "control used" too: LEFT, half-press, a button, a tap. */
+        lens_info.raw_iso=96; hud_field=XPAN_HUD_ISO; select_request=0;
+        message(6,0x26,1); message(9,0x0c,1); run(300); message(5,0x0b,0); message(9,0x0c,0); CHECK(select_request==-1);
+        message(6,0x26,1); message(9,0x18,0xe8); message(9,6,0); message(9,0x0c,1); run(300); CHECK(select_request==-1);
+        message(6,0x26,1); message(6,0x1a,0); run(300);
+        message(6,0x26,1); mpu_click_bare=0; run(300);   /* key_inner() on the GUI event */
+        CHECK(lens_info.raw_iso==96 && !wheel_clicks);
+    }
+    /* Aperture itself: stays at its end. */
+    shooting_mode=SHOOTMODE_AV; wheel_target=0; hud_field=XPAN_HUD_APERTURE; lens_info.raw_aperture=mpu_av=37;
+    wheel(-1,0); run(300); CHECK(lens_info.raw_aperture==37); wheel(1,0); run(300); CHECK(lens_info.raw_aperture==40);
+    wheel(-1,0); run(300); CHECK(lens_info.raw_aperture==37);
     /* Not ours any more: input is dropped, not kept for later. */
     wheel_clicks=3; value_request=1; handle_values(0); CHECK(!wheel_clicks && !value_request);
     printf(failed ? "XPan controls against a simulated Canon: %d FAILED\n":"XPan controls against a simulated Canon: all checks passed\n",failed);
