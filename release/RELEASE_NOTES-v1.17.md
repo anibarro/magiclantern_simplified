@@ -52,6 +52,11 @@ You can add them to your own LUTs with a text editor. The name is shown on the
 display, in the menu and in the watermark. The rules are under *LUT file
 metadata* in the manual, `README-XPAN.md`.
 
+### Grey halation for black and white
+On black and white film the glow around lights has no colour. With a black and
+white LUT, such as Tri-X 400, T-Max P3200 or your own, XPan's halation is now
+grey instead of red-orange. It finds out by itself.
+
 ### Your favourite LUTs in Live View
 **Custom LUT > LUTs in Live View** has an ON/OFF row for each LUT. Live View and
 the video LUT selector then step only through those that are ON. The list now
@@ -61,8 +66,6 @@ holds 64 LUTs instead of 16.
 
 - The new options were tested with a simulated camera only.
 - The film looks are calculated and have not been compared with real film.
-- XPan's halation has the reddish glow of colour film. On black and white film
-  the glow is grey, so leave it OFF with Tri-X and T-Max P3200.
 
 ## Known issue
 
@@ -120,6 +123,6 @@ aberration correction). See `README-XPAN.md` for the full manual.
 
 | File | SHA-256 |
 | --- | --- |
-| `XPan-EOSM-202-v1.17.zip` | `693feb9147121c8cba9ac7fd36ef0c04e9a681dc3eeaf66cebd381f38e1b03d6` |
+| `XPan-EOSM-202-v1.17.zip` | `04f7e75bdb67797894d71473b72548c9e8a7c1e485a833f6a92300f371c50bee` |
 
-Build `58e37351a` (`claude/elegant-goldberg-oygskp`), 2027-01-02 21:01 UTC.
+Build `bd4e95c67` (`claude/elegant-goldberg-oygskp`), 2027-01-02 21:06 UTC.
