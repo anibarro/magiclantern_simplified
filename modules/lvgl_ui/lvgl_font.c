@@ -449,6 +449,44 @@ static inline void put(uint8_t *vram, const struct clip *c, int x, int y,
     *p = lvgl_port_mix_index(colour, *p, a);
 }
 
+// A 2 bpp glyph, as our fonts are.  ML's text can be redrawn often
+// (XPan's HUD: ~120 glyphs per click of the dial), and the generic loop
+// needs several divisions per pixel, library calls on ARMv5.  The mixes
+// repeat (one colour, mostly one background), so the last one of each
+// alpha is kept.
+static void draw_bits2(uint8_t *vram, const struct clip *c, int x0, int y0,
+                       int w, int h, const uint8_t *bitmap, uint8_t fg)
+{
+    int gx1 = MAX(c->x1 - x0, 0);
+    int gx2 = MIN(c->x2 - x0, w - 1);
+    int gy1 = MAX(c->y1 - y0, 0);
+    int gy2 = MIN(c->y2 - y0, h - 1);
+    int mixed_over[3] = { -1, -1, -1 }; // background of mixed[v]
+    uint8_t mixed[3] = { 0, 0, 0 };
+    for (int gy = gy1; gy <= gy2; gy++)
+    {
+        uint8_t *p = vram + (y0 + gy) * BMPPITCH + x0 + gx1;
+        int i = gy * w + gx1;
+        for (int gx = gx1; gx <= gx2; gx++, i++, p++)
+        {
+            int v = (bitmap[i >> 2] >> (6 - 2 * (i & 3))) & 3;
+            if (v == 0)
+                continue;
+            if (v == 3)
+            {
+                *p = fg;
+                continue;
+            }
+            if (mixed_over[v] != *p)
+            {
+                mixed_over[v] = *p;
+                mixed[v] = lvgl_port_mix_index(fg, *p, v * 85);
+            }
+            *p = mixed[v];
+        }
+    }
+}
+
 static void draw_one(const struct ml_font *f, uint8_t *vram, const struct clip *c,
                      int pen_x, int cell_y, int cell_h, int gid,
                      uint8_t fg, uint8_t bg, int shadow)
@@ -482,6 +520,11 @@ static void draw_one(const struct ml_font *f, uint8_t *vram, const struct clip *
         }
     }
 
+    if (bpp == 2)
+    {
+        draw_bits2(vram, c, x0, y0, g->box_w, g->box_h, bitmap, fg);
+        return;
+    }
     for (int gy = 0; gy < g->box_h; gy++)
         for (int gx = 0; gx < g->box_w; gx++)
             put(vram, c, x0 + gx, y0 + gy, fg, glyph_alpha(bitmap, bpp, gy * g->box_w + gx));
