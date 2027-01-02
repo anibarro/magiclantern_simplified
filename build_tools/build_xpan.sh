@@ -14,6 +14,8 @@ LOG=platform/EOSM.202/$B.log
 make -C platform/EOSM.202 -j"$(nproc)" BUILD_DIR=$B ZIP_DIR=$B/zip CONFIG_QEMU=n XPAN=y \
   ${ARM_BINPATH:+ARM_BINPATH=$ARM_BINPATH} 2>&1 | tee "$LOG"
 D=platform/EOSM.202/$B
+# The menu module is Thumb code: refuse a core that can't return to it.
+python3 build_tools/check_thumb_returns.py "$D/magiclantern" "$D"/zip/ML/modules/*.mo 2>&1 | tee -a "$LOG"
 {
   echo "--- verification"
   sha256sum "$D/magiclantern.zip" "$D/autoexec.bin" "$D/magiclantern.bin"

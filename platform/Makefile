@@ -489,8 +489,15 @@ $(DIET_OBJS): $(DIETLIBC_A) | $(BUILD_DIR)
 
 # strlen.o is extracted for ML_REBOOT_OBJ only; ML itself takes
 # strlen from newlib, see NEWLIB_OBJS.
-$(BUILD_DIR)/dietlibc.a: $(filter-out $(BUILD_DIR)/strlen.o,$(DIET_OBJS)) | $(BUILD_DIR)
-	$(AR) cr $@ $^
+#
+# "ar cr" only adds or replaces members: an archive left from before the
+# list above changed keeps the old ones, and the linker takes them.  Seen on
+# EOS M: an XPan build in an old build dir still had dietlibc's strcpy and
+# strlen, and the camera crashed in the lvgl_ui menu.  So start from
+# nothing, and do it again when this file changes.
+$(BUILD_DIR)/dietlibc.a: $(filter-out $(BUILD_DIR)/strlen.o,$(DIET_OBJS)) $(PLATFORM_DIR)/Makefile | $(BUILD_DIR)
+	rm -f $@
+	$(AR) cr $@ $(filter %.o,$^)
 CFLAGS += $(CFLAGS_PLATFORM)
 
 # Now a list of files we get from newlib.  Apparently the
@@ -521,8 +528,9 @@ NEWLIB_LIBC_A=$(NEWLIB_PATH)/libc.a
 $(NEWLIB_OBJS): $(NEWLIB_LIBC_A) | $(BUILD_DIR)
 	$(AR) x $? $(NEWLIB_OBJS) --output $(BUILD_DIR)
 
-$(BUILD_DIR)/newlib-libc.a: $(NEWLIB_OBJS) | $(BUILD_DIR)
-	$(AR) cr $@ $^
+$(BUILD_DIR)/newlib-libc.a: $(NEWLIB_OBJS) $(PLATFORM_DIR)/Makefile | $(BUILD_DIR)
+	rm -f $@
+	$(AR) cr $@ $(filter %.o,$^)
 
 $(BUILD_DIR)/newlib-libm.a: $(NEWLIB_LIBM_A) | $(BUILD_DIR)
 	$(CP) $^ $@
